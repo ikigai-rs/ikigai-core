@@ -286,9 +286,10 @@ The resource is public, so it must not become a map for an attacker or a tracker
 
 - [x] Review and land the terms above in `vocabulary.ttl`, with a shape in `shapes.ttl` (ledger
       #4561). Needs a vocab publish and a manual `/ns` deploy before it is public.
-- [ ] A small helper that renders a `PracticeSet` to its Turtle, JSON-LD and `text/plain` faces,
+- [x] A small helper that renders a `PracticeSet` to its Turtle, JSON-LD and `text/plain` faces,
       so hosts do not each write the plain-text face; tests for each face, including that
-      results are words.
+      results are words (ledger #4562): `ikigai_vocab::practices`, tested by
+      `crates/ikigai-vocab/tests/practice_faces.rs`.
 - [x] Decide the reserved request name (`urn:host:practice`), the `urn:iki:practice:host:{host}`
       family and the `ik:practice` link from `urn:kernel:topology` (ledger #4561).
 - [ ] Emit `ik:practice` from `urn:kernel:topology` once a host serves its practices.

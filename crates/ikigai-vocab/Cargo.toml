@@ -49,6 +49,8 @@ futures = "0.3" # block_on for the kernel faces in tests/manifold_identity.rs
 # and walk the plan fixtures as triples. Neither enters the published library's
 # dependency graph (the crate stays dependency-free).
 oxttl = "0.2"
+# Test-only: parse the practices' JSON-LD face (tests/practice_faces.rs) back to triples.
+oxjsonld = "0.2"
 oxrdf.workspace = true
 # The conformance test (tests/conformance.rs, with `ikigai-conformance` as a dev-dependency) is
 # OUT for the 0.3.0 bump, as it was for 0.2.0: the published suite pins ikigai-core ^0.2, which

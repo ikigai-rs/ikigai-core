@@ -30,6 +30,11 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   `uncached`, `cut`, `threads`, `explain` and the dynamic space's status (`src/kernel_ops.rs`,
   `src/explain.rs`, `src/uncached.rs`, `src/dynamic.rs`): plain lines, some laid out as a
   label column and a value column.
+- **A host's practices, as text**: the `text/plain` face of `ikigai_vocab::practices::to_text`
+  (`crates/ikigai-vocab/src/practices.rs`, since 2026-11-28), which a host serves at
+  `urn:host:practice`: a header line naming the version, then one line per statement in words,
+  each ending with its check's result as a word (`Check: Pass, by scan, 2026-11-27: …`), and the
+  `Display` of its `PracticeError` refusals.
 - **Redirect answers**: the JSON body of `Representation::redirect` (`src/redirect.rs`),
   `{"status":303,"location":"…"}`, which a REPL shows as it is.
 - **Vocabulary prose**: the `rdfs:label` and `rdfs:comment` text in
@@ -78,6 +83,7 @@ until rerun, with its original date retained.
 | Error display examples | Pass | `cargo test -p ikigai-core --all-features --doc`: 192 doctests passed, including the displayed text for `Error::Gone`, `Conflict`, `RetryAfter`, `OverBudget`, `Refused` and `GaveUp` in `crates/ikigai-core/src/error.rs`. Exact strings, not comprehension or spoken output. |
 | Failure-face sentences and shared display vectors | Pass | The combined Rust command above: `crates/ikigai-vocab/tests/failure_faces.rs` (seven passed) checks give-up attempts, elapsed milliseconds and singular `1 attempt`; `failure_class_vectors.rs` (five passed, one regeneration test intentionally ignored) recomputes the display vectors in `tests/vectors/failure_class_vectors.json`. Does not cover every possible error detail. |
 | American spelling in the test's scanned files | Pass | The combined Rust command above: `crates/ikigai-core/tests/american_spelling.rs`, two tests passed. A denylist scans Markdown under `docs/` and `crates/`, root `README.md`, Rust under `crates/`, and `vocabulary.ttl`; it excludes marked quotes and its own source. It does not scan this file or `shapes.ttl`, or prove all prose uses American spelling. |
+| Practice text face: one line per statement, results as words, no escapes or markup | Pass | `cargo test -p ikigai-vocab --all-features --test practice_faces` (2026-11-28, cargo 1.99.1): 14 tests passed, including `the_text_face_is_one_line_per_statement_in_words` (the exact lines), `results_are_words_with_no_escape_or_markup` (each line holds `Check: Pass`, `Fail` or `Blocked`; no `ik:` code, control character or markup character) and `host_text_with_a_terminal_escape_or_line_break_is_refused`. Checks the strings, not how a reader hears or understands them; CI repeats it. |
 | All other error types, validation messages and kernel text faces: clarity, plain text and no color-only meaning | Blocked | No comprehensive audit of the remaining `Display` implementations, `src/check.rs`, `src/kernel_ops.rs`, `src/explain.rs`, `src/uncached.rs` or `src/dynamic.rs` was run for this update. The selected string tests above do not establish these broader rules. |
 | Redirect body explains its numeric status | Fail | Source review of `crates/ikigai-core/src/redirect.rs`: the JSON body contains `status: 303` and `location`, without words explaining 303. No host rendering was evaluated. |
 | SVG role, text alternative elements and text labels | Pass | Python `xml.etree.ElementTree` inspection of all three `docs/design/img/*.svg` files asserted `role="img"` and nonempty `title`, `desc` and `text` elements. Source inspection confirms labels are SVG text. Does not verify alternative quality, browser exposure or reading order. |
@@ -138,3 +144,4 @@ technology, if you are comfortable sharing them. Anything security-sensitive goe
 |---|---|
 | 2026-10-31 | First version. |
 | 2026-11-12 | Record checks as Pass, Fail or Blocked with scope and evidence; rerun text tests and anchor checks on main, inspect SVG structure, and correct the PDF title limitation. |
+| 2026-11-28 | List the practice text face of `ikigai_vocab::practices` and record its test (ledger #4562). |

@@ -7,6 +7,17 @@ A patch release: the delegation API below is additive public API on `Kernel` and
 
 ### Added
 
+- **A renderer for a host's practices** (ledger #4562; `docs/design/host-practices.md`).
+  `ikigai_vocab::practices` builds a `PracticeSet` of statements and checks and renders it to
+  `text/turtle` (`to_turtle`, linking the version's signature with `ik:practiceSignature`),
+  `application/ld+json` (`to_json_ld`, the same graph under an inline context copied from the
+  bundled one) and `text/plain` (`to_text`, one line per statement in words, each result a
+  word), or by media type with `render`. Every node is named by the `practice_*_iri` builders,
+  never a blank node. Every face refuses, with a `PracticeError`, a statement with no check or a
+  check with no result, a Pass or Fail without a summary and a date, a Blocked without why, and
+  host text holding a control character. It signs nothing: a host composes `urn:sign:sign`.
+  Additive: nothing persisted or emitted before changes.
+
 - **A host's published practices, as vocabulary** (ledger #4561;
   `docs/design/host-practices.md`). `ik:PracticeSet`, `ik:PracticeStatement`, `ik:PracticeCheck`,
   their properties, the `ik:PracticeArea`, `ik:CheckMethod` and `ik:CheckResult` schemes,
