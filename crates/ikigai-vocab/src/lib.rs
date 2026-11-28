@@ -46,6 +46,8 @@ pub const SHAPES: &str = include_str!("shapes.ttl");
 /// JSON/YAML that lifts to the same RDF.
 pub const CONTEXT: &str = include_str!("context.jsonld");
 
+pub mod practices;
+
 /// The conventional IRI the vocabulary is bound to by [`space`].
 pub const VOCAB_IRI: &str = "urn:ikigai:vocab";
 
