@@ -51,6 +51,9 @@
     "Mount": "ik:Mount",
     "Offer": "ik:Offer",
     "OpaqueSpace": "ik:OpaqueSpace",
+    "PracticeCheck": "ik:PracticeCheck",
+    "PracticeSet": "ik:PracticeSet",
+    "PracticeStatement": "ik:PracticeStatement",
     "Process": "ik:Process",
     "Progress": "ik:Progress",
     "Question": "ik:Question",
@@ -167,6 +170,25 @@
       "@id": "ik:chain",
       "@type": "@id"
     },
+    "checkCommand": "ik:checkCommand",
+    "checkDate": {
+      "@id": "ik:checkDate",
+      "@type": "xsd:date"
+    },
+    "checkInterval": {
+      "@id": "ik:checkInterval",
+      "@type": "xsd:duration"
+    },
+    "checkMethod": {
+      "@id": "ik:checkMethod",
+      "@type": "@id"
+    },
+    "checkResult": {
+      "@id": "ik:checkResult",
+      "@type": "@id"
+    },
+    "checkRevision": "ik:checkRevision",
+    "checkSummary": "ik:checkSummary",
     "class": {
       "@id": "ik:class",
       "@type": "@id"
@@ -242,6 +264,7 @@
       "@id": "ik:derivedAt",
       "@type": "xsd:dateTime"
     },
+    "disclosureProcess": "ik:disclosureProcess",
     "doors": "ik:doors",
     "draftAsk": "ik:draftAsk",
     "draftError": "ik:draftError",
@@ -344,6 +367,10 @@
       "@id": "ik:hangsFrom",
       "@type": "@id"
     },
+    "honoredWithin": {
+      "@id": "ik:honoredWithin",
+      "@type": "xsd:duration"
+    },
     "id": "ik:id",
     "inForce": "ik:inForce",
     "inReplyTo": {
@@ -363,6 +390,10 @@
     "jsonMode": {
       "@id": "ik:jsonMode",
       "@type": "xsd:boolean"
+    },
+    "keptFor": {
+      "@id": "ik:keptFor",
+      "@type": "xsd:duration"
     },
     "kernelStarted": {
       "@id": "ik:kernelStarted",
@@ -426,6 +457,10 @@
       "@id": "ik:needs",
       "@type": "@id"
     },
+    "neverRecorded": {
+      "@id": "ik:neverRecorded",
+      "@type": "xsd:boolean"
+    },
     "notAfter": {
       "@id": "ik:notAfter",
       "@type": "xsd:dateTime"
@@ -482,6 +517,32 @@
       "@id": "ik:pipeFrom",
       "@type": "@id"
     },
+    "practice": {
+      "@id": "ik:practice",
+      "@type": "@id"
+    },
+    "practiceArea": {
+      "@id": "ik:practiceArea",
+      "@type": "@id"
+    },
+    "practiceCheck": {
+      "@id": "ik:practiceCheck",
+      "@type": "@id"
+    },
+    "practiceConfigKey": "ik:practiceConfigKey",
+    "practiceEffective": {
+      "@id": "ik:practiceEffective",
+      "@type": "xsd:date"
+    },
+    "practiceSignature": {
+      "@id": "ik:practiceSignature",
+      "@type": "@id"
+    },
+    "practiceStatement": {
+      "@id": "ik:practiceStatement",
+      "@type": "@id"
+    },
+    "practiceSubject": "ik:practiceSubject",
     "prefix": "ik:prefix",
     "promptKind": "ik:promptKind",
     "rankedTarget": {
@@ -571,6 +632,10 @@
       "@id": "ik:rewrote",
       "@type": "@id"
     },
+    "rotatesWithin": {
+      "@id": "ik:rotatesWithin",
+      "@type": "xsd:duration"
+    },
     "routesTo": {
       "@id": "ik:routesTo",
       "@type": "@id"
@@ -654,6 +719,7 @@
       "@id": "ik:step",
       "@type": "@id"
     },
+    "storeKind": "ik:storeKind",
     "storedCallCount": {
       "@id": "ik:storedCallCount",
       "@type": "xsd:nonNegativeInteger"

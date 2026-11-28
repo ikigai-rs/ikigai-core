@@ -7,6 +7,16 @@ A patch release: the delegation API below is additive public API on `Kernel` and
 
 ### Added
 
+- **A host's published practices, as vocabulary** (ledger #4561;
+  `docs/design/host-practices.md`). `ik:PracticeSet`, `ik:PracticeStatement`, `ik:PracticeCheck`,
+  their properties, the `ik:PracticeArea`, `ik:CheckMethod` and `ik:CheckResult` schemes,
+  `ik:practice` (from a host in `urn:kernel:topology`) and `ik:practiceSignature`, with
+  `urn:ikigai:shape:practice-*` shapes that refuse a blank node and a statement whose check has
+  no result. `ikigai_vocab::PRACTICE_REQUEST` reserves `urn:host:practice`, and
+  `PRACTICE_PREFIX` with `practice_iri` and its siblings the `urn:iki:practice:host:{host}`
+  family. Additive: no existing term, shape or name changes. Public at `/ns` only after a
+  vocab publish and a `/ns` deploy.
+
 - **`Invocation::nothing_written()`** (ledger #4064, from the Sink idempotency research). A
   dispatched `Sink` or `Delete` cuts its target's thread even when it changed nothing, so a
   replayed answer invalidated every cached read of the target. An endpoint that knows the

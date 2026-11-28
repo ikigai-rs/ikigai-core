@@ -1842,6 +1842,248 @@ ik:notAfter a rdf:Property ;
     rdfs:label "notAfter" ;
     rdfs:comment "When the subject stops being valid: on an ik:Grant, the last instant it admits anything; on an ik:Credential, the last instant it authenticates. After it, a door treats the subject as absent. Optional: absent states no bound of its own, and a door's own lifetime rules still apply. Named for the X.509 validity field it mirrors. A scheduled bound, distinct from prov:invalidatedAtTime, which records when an entity WAS invalidated (a revocation, before its bound or after). Minted rather than sec:expiration, whose domain (a proof or a verification method) would type a grant as one. No domain: grants and credentials both carry it." .
 
+# ---- a host's published practices (urn:host:practice, urn:iki:practice:host:*) -
+# What a host retains and for how long, what it never records, how its keys are handled,
+# how fast revocation takes effect and how it discloses, as statements each paired with
+# the check that confirms it (docs/design/host-practices.md, ledger #4561). Named, never
+# blank (see `urn:ikigai:shape:practice-*` in shapes.ttl):
+#     urn:iki:practice:host:{host}                                      across versions
+#     urn:iki:practice:host:{host}:version:{n}                          one ik:PracticeSet
+#     urn:iki:practice:host:{host}:version:{n}:signature                its signature
+#     urn:iki:practice:host:{host}:version:{n}:statement:id:{id}        one statement
+#     urn:iki:practice:host:{host}:version:{n}:statement:id:{id}:check  its check
+# Observation (Source, Exists, Meta) records nothing per party; attribution of acts (Sink,
+# Delete) names its author. The two are separate statements, in separate areas.
+
+ik:PracticeSet a rdfs:Class ;
+    rdfs:label "PracticeSet" ;
+    rdfs:comment "One version of a host's published practices, at urn:iki:practice:host:{host}:version:{n}. prov:specializationOf the host's practices across versions (urn:iki:practice:host:{host}) and prov:wasRevisionOf the version before it. A change to what the host promises is a new version, never an edit in place; a check rerun is not." .
+
+ik:PracticeStatement a rdfs:Class ;
+    rdfs:label "PracticeStatement" ;
+    rdfs:comment "One practice a host states, in one ik:PracticeArea, with exactly one ik:PracticeCheck. Its value is read from the host's configuration (ik:practiceConfigKey), never typed as prose, so it cannot drift from what the host runs. Never served without a check result." .
+
+ik:PracticeCheck a rdfs:Class ;
+    rdfs:label "PracticeCheck" ;
+    rdfs:comment "How an ik:PracticeStatement is confirmed, and its last result: a method, the command or test, how often it reruns, and a result of Pass, Fail or Blocked with a one-sentence summary and a date. A check that has not run, or is due and has not rerun, is Blocked." .
+
+ik:practice a rdf:Property ;
+    rdfs:range rdfs:Resource ;
+    rdfs:label "practice" ;
+    rdfs:comment "From a host, or the urn:kernel:topology node that describes it, to its published practices across versions, urn:iki:practice:host:{host}, so a reader that finds the host finds its practices. No domain: a host is described by more than one kind of node." .
+
+ik:practiceStatement a rdf:Property ;
+    rdfs:domain ik:PracticeSet ;
+    rdfs:range ik:PracticeStatement ;
+    rdfs:label "practiceStatement" ;
+    rdfs:comment "A statement in this version of a host's practices. Multi-valued. Not ik:statement, a bare word another family could want." .
+
+ik:practiceCheck a rdf:Property ;
+    rdfs:domain ik:PracticeStatement ;
+    rdfs:range ik:PracticeCheck ;
+    rdfs:label "practiceCheck" ;
+    rdfs:comment "The one check that confirms a statement, at the statement's IRI followed by :check." .
+
+ik:practiceSignature a rdf:Property ;
+    rdfs:domain ik:PracticeSet ;
+    rdfs:range rdfs:Resource ;
+    rdfs:label "practiceSignature" ;
+    rdfs:comment "The signature of this version, urn:iki:practice:host:{host}:version:{n}:signature: the answer of urn:sign:sign (ikigai-sign) over the exact bytes of this version's Turtle answer, with the host's signing key. A reader verifies with urn:sign:verify and the host's published public key, so a copy is evidence without asking the host again. Its answer is a sig:Signature graph. ikigai-sign's sig: vocabulary has no property from a signed resource to its signature, which is why this one exists." .
+
+ik:practiceArea a rdf:Property ;
+    rdfs:range skos:Concept ;
+    rdfs:label "practiceArea" ;
+    rdfs:comment "What a statement is about, as one concept of ik:PracticeArea: retention, non-collection, attribution, keys, revocation or disclosure." .
+
+ik:practiceSubject a rdf:Property ;
+    rdfs:range xsd:string ;
+    rdfs:label "practiceSubject" ;
+    rdfs:comment "What a statement is about, in words: a store kind (ikigai-log segments, sessions, the ledger, an ikigai-secret store, the QUIC certificate). A kind, never a path. Not ik:about, whose domain is ik:Explanation." .
+
+ik:keptFor a rdf:Property ;
+    rdfs:range xsd:duration ;
+    rdfs:label "keptFor" ;
+    rdfs:comment "The longest a host keeps what a statement is about before deleting it." .
+
+ik:neverRecorded a rdf:Property ;
+    rdfs:range xsd:boolean ;
+    rdfs:label "neverRecorded" ;
+    rdfs:comment "True when a host keeps no record of what a statement is about, per party: only aggregate counts, published only above k contributors." .
+
+ik:rotatesWithin a rdf:Property ;
+    rdfs:range xsd:duration ;
+    rdfs:label "rotatesWithin" ;
+    rdfs:comment "The longest a key or certificate is used before it is replaced." .
+
+ik:honoredWithin a rdf:Property ;
+    rdfs:range xsd:duration ;
+    rdfs:label "honoredWithin" ;
+    rdfs:comment "The longest a revoked capability or session is still honored after revocation." .
+
+ik:storeKind a rdf:Property ;
+    rdfs:range xsd:string ;
+    rdfs:label "storeKind" ;
+    rdfs:comment "The kind and protection of a key store, in words (an OS keychain, a file encrypted at rest). Never its path, contents or a key identifier." .
+
+ik:disclosureProcess a rdf:Property ;
+    rdfs:range xsd:string ;
+    rdfs:label "disclosureProcess" ;
+    rdfs:comment "How a request for disclosure is made, who decides, what is released and in what time, in words." .
+
+ik:practiceConfigKey a rdf:Property ;
+    rdfs:range xsd:string ;
+    rdfs:label "practiceConfigKey" ;
+    rdfs:comment "The host's configuration key a statement's value is read from." .
+
+ik:practiceEffective a rdf:Property ;
+    rdfs:range xsd:date ;
+    rdfs:label "practiceEffective" ;
+    rdfs:comment "The date a version of a host's practices took effect. Earlier versions link with prov:wasRevisionOf." .
+
+ik:checkMethod a rdf:Property ;
+    rdfs:range skos:Concept ;
+    rdfs:label "checkMethod" ;
+    rdfs:comment "How a check confirms its statement, as one concept of ik:CheckMethod: test, scan, probe or review." .
+
+ik:checkResult a rdf:Property ;
+    rdfs:range skos:Concept ;
+    rdfs:label "checkResult" ;
+    rdfs:comment "A check's last result, as one concept of ik:CheckResult: Pass, Fail or Blocked. Exactly one on every check. Not ik:result, whose domain is ik:Process." .
+
+ik:checkSummary a rdf:Property ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkSummary" ;
+    rdfs:comment "A check's evidence in one sentence: what was found, never raw output, which could hold the records the check looks for. A check whose evidence is itself a resource also names it with ik:evidence." .
+
+ik:checkCommand a rdf:Property ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkCommand" ;
+    rdfs:comment "The command or test name a check runs." .
+
+ik:checkInterval a rdf:Property ;
+    rdfs:range xsd:duration ;
+    rdfs:label "checkInterval" ;
+    rdfs:comment "How often a check reruns. A check past its interval without a rerun is Blocked, with its last date kept." .
+
+ik:checkDate a rdf:Property ;
+    rdfs:range xsd:date ;
+    rdfs:label "checkDate" ;
+    rdfs:comment "The date a check last ran. Every Pass and Fail has one." .
+
+ik:checkRevision a rdf:Property ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkRevision" ;
+    rdfs:comment "The host revision a check last ran against." .
+
+ik:PracticeArea a skos:ConceptScheme ;
+    rdfs:label "PracticeArea" ;
+    rdfs:comment "The areas a host's practice statements fall in: the values of ik:practiceArea." ;
+    skos:prefLabel "Practice areas"@en ;
+    skos:hasTopConcept ik:RetentionArea , ik:NonCollectionArea , ik:AttributionArea , ik:KeyArea , ik:RevocationArea , ik:DisclosureArea .
+
+ik:RetentionArea a skos:Concept ;
+    skos:inScheme ik:PracticeArea ;
+    skos:topConceptOf ik:PracticeArea ;
+    skos:notation "retention" ;
+    skos:prefLabel "Retention"@en ;
+    skos:definition "What a host keeps, and for how long before it is deleted."@en .
+
+ik:NonCollectionArea a skos:Concept ;
+    skos:inScheme ik:PracticeArea ;
+    skos:topConceptOf ik:PracticeArea ;
+    skos:notation "non-collection" ;
+    skos:prefLabel "Non-collection"@en ;
+    skos:definition "Observation: reads, visits and browsing (Source, Exists and Meta) record nothing per party, with no principal, no per-scope capability and no identifier. Only aggregate counts are kept, published only above k contributors."@en .
+
+ik:AttributionArea a skos:Concept ;
+    skos:inScheme ik:PracticeArea ;
+    skos:topConceptOf ik:PracticeArea ;
+    skos:notation "attribution" ;
+    skos:prefLabel "Attribution"@en ;
+    skos:definition "Attribution of acts: writes, claims, closes, and grant and authority changes (Sink and Delete) name their author, as a commit does. Each store states what it keeps about authors, who may read it and for how long."@en .
+
+ik:KeyArea a skos:Concept ;
+    skos:inScheme ik:PracticeArea ;
+    skos:topConceptOf ik:PracticeArea ;
+    skos:notation "keys" ;
+    skos:prefLabel "Keys"@en ;
+    skos:definition "How a host's keys are stored, protected and rotated."@en .
+
+ik:RevocationArea a skos:Concept ;
+    skos:inScheme ik:PracticeArea ;
+    skos:topConceptOf ik:PracticeArea ;
+    skos:notation "revocation" ;
+    skos:prefLabel "Revocation"@en ;
+    skos:definition "How soon a revoked capability or session stops being honored."@en .
+
+ik:DisclosureArea a skos:Concept ;
+    skos:inScheme ik:PracticeArea ;
+    skos:topConceptOf ik:PracticeArea ;
+    skos:notation "disclosure" ;
+    skos:prefLabel "Disclosure"@en ;
+    skos:definition "How a host answers a request for disclosure."@en .
+
+ik:CheckMethod a skos:ConceptScheme ;
+    rdfs:label "CheckMethod" ;
+    rdfs:comment "How a practice check confirms its statement: the values of ik:checkMethod." ;
+    skos:prefLabel "Check methods"@en ;
+    skos:hasTopConcept ik:TestMethod , ik:ScanMethod , ik:ProbeMethod , ik:ReviewMethod .
+
+ik:TestMethod a skos:Concept ;
+    skos:inScheme ik:CheckMethod ;
+    skos:topConceptOf ik:CheckMethod ;
+    skos:notation "test" ;
+    skos:prefLabel "Test"@en ;
+    skos:definition "An automated test, usually with a test clock, run in CI."@en .
+
+ik:ScanMethod a skos:Concept ;
+    skos:inScheme ik:CheckMethod ;
+    skos:topConceptOf ik:CheckMethod ;
+    skos:notation "scan" ;
+    skos:prefLabel "Scan"@en ;
+    skos:definition "A scan of what the host actually holds, on a schedule."@en .
+
+ik:ProbeMethod a skos:Concept ;
+    skos:inScheme ik:CheckMethod ;
+    skos:topConceptOf ik:CheckMethod ;
+    skos:notation "probe" ;
+    skos:prefLabel "Probe"@en ;
+    skos:definition "A probe at startup or from a client, of what the host serves."@en .
+
+ik:ReviewMethod a skos:Concept ;
+    skos:inScheme ik:CheckMethod ;
+    skos:topConceptOf ik:CheckMethod ;
+    skos:notation "review" ;
+    skos:prefLabel "Review"@en ;
+    skos:definition "A person's review, where no test, scan or probe can confirm the statement. Not ik:Review, an archived review pass."@en .
+
+ik:CheckResult a skos:ConceptScheme ;
+    rdfs:label "CheckResult" ;
+    rdfs:comment "A practice check's result, as ACCESSIBILITY.md states one: the values of ik:checkResult. A result is a word, never a color or a code alone." ;
+    skos:prefLabel "Check results"@en ;
+    skos:hasTopConcept ik:PassResult , ik:FailResult , ik:BlockedResult .
+
+ik:PassResult a skos:Concept ;
+    skos:inScheme ik:CheckResult ;
+    skos:topConceptOf ik:CheckResult ;
+    skos:notation "Pass" ;
+    skos:prefLabel "Pass"@en ;
+    skos:definition "The check ran and confirmed the statement, within the scope it states."@en .
+
+ik:FailResult a skos:Concept ;
+    skos:inScheme ik:CheckResult ;
+    skos:topConceptOf ik:CheckResult ;
+    skos:notation "Fail" ;
+    skos:prefLabel "Fail"@en ;
+    skos:definition "The check ran and the host does not do what the statement says. Served as Fail, never hidden, until the statement is fixed or withdrawn in a new version."@en .
+
+ik:BlockedResult a skos:Concept ;
+    skos:inScheme ik:CheckResult ;
+    skos:topConceptOf ik:CheckResult ;
+    skos:notation "Blocked" ;
+    skos:prefLabel "Blocked"@en ;
+    skos:definition "The check has not run, or is due and has not rerun; the summary says why."@en .
+
 # ---- processes (a plan as a graph) -------------------------------------------
 # A plan is a DAG of requests with single-assignment names: each ik:Step issues one
 # verb against one IRI with named ik:Argument nodes; the edges are pipe (ik:pipeFrom),

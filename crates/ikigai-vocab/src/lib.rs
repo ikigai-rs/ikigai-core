@@ -52,6 +52,61 @@ pub const VOCAB_IRI: &str = "urn:ikigai:vocab";
 /// The name [`space`] claims: `urn:iki:space:vocab`.
 pub const SPACE_ID: &str = "urn:iki:space:vocab";
 
+/// The request name a host serves its published practices at (docs/design/host-practices.md,
+/// ledger #4561): a Source answering the current [`practice_version_iri`], readable with no
+/// capability. Reserved here; no endpoint in core binds it.
+pub const PRACTICE_REQUEST: &str = "urn:host:practice";
+
+/// The family a host's practices are named under, born under the `urn:iki:` root:
+///
+/// ```text
+/// urn:iki:practice:host:{host}                                       across versions
+/// urn:iki:practice:host:{host}:version:{n}                           one ik:PracticeSet
+/// urn:iki:practice:host:{host}:version:{n}:signature                 urn:sign:sign over it
+/// urn:iki:practice:host:{host}:version:{n}:statement:id:{id}         one ik:PracticeStatement
+/// urn:iki:practice:host:{host}:version:{n}:statement:id:{id}:check   its ik:PracticeCheck
+/// ```
+///
+/// `urn:iki:practice:host:{host}` is also the thread a host cuts when its configuration
+/// changes or a check reruns. `urn:kernel:topology` links a host to it with `ik:practice`.
+pub const PRACTICE_PREFIX: &str = "urn:iki:practice:host:";
+
+/// One segment of the practice family: a name ([`ikigai_core::encode_name`]) with `:` also
+/// encoded, so a host name or statement id cannot reach into the family's own keys
+/// (`a:version:9` is one host, not host `a` at version 9). Injective: `%` is already `%25`.
+fn practice_segment(s: &str) -> String {
+    name_fragment(s).replace(':', "%3A")
+}
+
+/// `urn:iki:practice:host:{host}`: a host's practices across versions.
+pub fn practice_iri(host: &str) -> String {
+    format!("{PRACTICE_PREFIX}{}", practice_segment(host))
+}
+
+/// `urn:iki:practice:host:{host}:version:{n}`: one version, an `ik:PracticeSet`.
+pub fn practice_version_iri(host: &str, version: u64) -> String {
+    format!("{}:version:{version}", practice_iri(host))
+}
+
+/// `…:version:{n}:signature`: the version's signature, `urn:sign:sign` over its Turtle.
+pub fn practice_signature_iri(host: &str, version: u64) -> String {
+    format!("{}:signature", practice_version_iri(host, version))
+}
+
+/// `…:version:{n}:statement:id:{id}`: one statement, `{id}` stable across versions.
+pub fn practice_statement_iri(host: &str, version: u64, id: &str) -> String {
+    format!(
+        "{}:statement:id:{}",
+        practice_version_iri(host, version),
+        practice_segment(id)
+    )
+}
+
+/// `…:version:{n}:statement:id:{id}:check`: that statement's check.
+pub fn practice_check_iri(host: &str, version: u64, id: &str) -> String {
+    format!("{}:check", practice_statement_iri(host, version, id))
+}
+
 /// The plan IRI scheme — the one place it is coded, so the engine that emits a plan, the
 /// validator that reads one, and the fixtures that pin the shape agree on every IRI.
 ///

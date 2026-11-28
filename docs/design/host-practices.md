@@ -1,6 +1,7 @@
 # A host's published practices as a resource
 
-Status: proposed. Design note only; no runtime, vocabulary or wire change. Evidence is core
+Status: vocabulary landed (ledger #4561): the terms, the shapes and the reserved names below are
+in `ikigai-vocab`; no runtime serves the resource yet. Originally a design note; evidence is core
 [`b09fcea`](https://github.com/ikigai-rs/ikigai-core/tree/b09fcea6c07568e73bb566cef285db7535d815a0).
 Ledger #4512. Source: Brian, 2026-11-27, from a policy paper on accountable agents: a service
 publishes what it retains and for how long, how its keys are handled and rotated, and how it
@@ -44,15 +45,16 @@ out. A host must never publish a practice it would fail.
 ## Proposed resource
 
 `urn:host:practice`, a Source each host serves, answering `Source` with the current statements
-and `Meta` with its ordinary description. The request name is illustrative, subject to vocabulary
-review. What it answers is named stably (see "Names" below): the host's practices across versions
+and `Meta` with its ordinary description. The request name is reserved as
+`ikigai_vocab::PRACTICE_REQUEST`, and the family below as `PRACTICE_PREFIX`, with builders for
+each name (ledger #4561). What it answers is named stably (see "Names" below): the host's practices across versions
 are `urn:iki:practice:host:{host}`, and the current version is
 `urn:iki:practice:host:{host}:version:{n}`.
 
 Why a resource rather than only the host's `Meta`: `Meta` describes an endpoint's contract (its
 verbs, inputs and faces), and a host is many endpoints with no single one to describe. Practices
 are facts about the deployment, not a contract of any one endpoint. `urn:kernel:topology` may
-link to it with one proposed property, `ik:practice`, whose object is
+link to it with one property, `ik:practice`, whose object is
 `urn:iki:practice:host:{host}`, so a reader that finds the host finds its practices.
 
 Faces:
@@ -101,7 +103,8 @@ Result rules, borrowed from ACCESSIBILITY.md:
 | Retention | ikigai-log segments are kept for at most *D*, then deleted. | Scan: list segment files and fail if any is older than *D* plus the sweep interval. Test: with a test clock, write a segment, advance past *D*, run the sweep, assert it is gone. |
 | Retention | Sessions expire after *D* idle and *M* absolute, and are then removed from storage. | Test: create a session, advance a test clock past each bound, assert the door refuses it and the store holds no record. Scan: count stored sessions older than *M*; must be zero. |
 | Retention | Ledger items and comments are kept for *D* (or indefinitely, said as such). | Scan: oldest item's age against *D*; a stated "indefinitely" is checked by stating it, and is reviewed. |
-| Non-collection | Nothing records which principal made which request; only aggregate counts are kept. | Test: run a request under a capability naming a principal, then scan every log segment, trace sink and metrics store for that principal IRI; any hit is Fail. Scan, on each release: the log's column set contains no `principal=` and no `cap=urn:cap:principal:` column. Today's finding above says this is Fail until the log is changed. |
+| Non-collection (observation) | Reads, visits and browsing (Source, Exists and Meta) record nothing per party: no principal, no per-scope capability, no identifier; an anonymous caller is `anon`. Only aggregate counts are kept. | Test: run a Source, an Exists and a Meta under a capability naming a principal, then scan every log segment, trace sink and metrics store for that principal IRI and its scopes; any hit is Fail. Scan, on each release: the log writes no `principal=` and no `cap=urn:cap:principal:` column for an observation. Today's finding above says this is Fail until the log is changed. |
+| Attribution (acts) | Writes, claims, closes, and grant and authority changes (Sink and Delete) name their author, as a commit does; this store keeps *what* about authors, readable by *whom*, for *D*. | Test: a Sink and a Delete under a capability naming a principal are recorded with that author, and an observation in the same run is not. Review: the stated readers and *D* match the store's configuration. |
 | Non-collection | Aggregate counts are not broken down finer than *k* parties. | Test: a count with fewer than *k* contributors is suppressed or merged in every face. |
 | Keys | Each ikigai-secret store's kind and protection (for example, an OS keychain, or a file encrypted at rest), never its path or contents. | Probe at startup: the host compares the served kind with the store it actually opened, and refuses to serve the statement on mismatch. Scan: no key material or key identifier in any log segment. |
 | Keys | The QUIC certificate rotates at least every *R*; the private key never leaves the host. | Probe: read the served certificate's validity window from a client and fail if its age exceeds *R* or its remaining life is under the renewal margin. Review: the key file's permissions and that no export path exists. |
@@ -123,6 +126,7 @@ is by a named key.
 | One version of them (an `ik:PracticeSet`) | `urn:iki:practice:host:{host}:version:{n}` |
 | One statement in that version | `urn:iki:practice:host:{host}:version:{n}:statement:id:{id}` |
 | That statement's check | `urn:iki:practice:host:{host}:version:{n}:statement:id:{id}:check` |
+| That version's signature | `urn:iki:practice:host:{host}:version:{n}:signature` |
 
 `{host}` is the host's name, `{n}` a version number that only increases, and `{id}` a short,
 stable name for the statement (`log-retention`, `principal-noncollection`) that keeps its value
@@ -144,8 +148,10 @@ host promises and a rerun only reports on it.
     prov:specializationOf <urn:iki:practice:host:example> ;
     prov:wasRevisionOf <urn:iki:practice:host:example:version:1> ;
     ik:practiceEffective "2026-11-27"^^xsd:date ;
+    ik:practiceSignature <urn:iki:practice:host:example:version:2:signature> ;
     ik:practiceStatement <urn:iki:practice:host:example:version:2:statement:id:log-retention> ,
-        <urn:iki:practice:host:example:version:2:statement:id:principal-noncollection> .
+        <urn:iki:practice:host:example:version:2:statement:id:observation-noncollection> ,
+        <urn:iki:practice:host:example:version:2:statement:id:ledger-attribution> .
 
 <urn:iki:practice:host:example:version:2:statement:id:log-retention> a ik:PracticeStatement ;
     ik:practiceArea ik:RetentionArea ;
@@ -160,28 +166,47 @@ host promises and a rerun only reports on it.
     ik:checkInterval "P1D"^^xsd:duration ;
     ik:checkResult ik:PassResult ;
     ik:checkSummary "no segment older than 31 days" ;
-    ik:checkDate "2026-11-27"^^xsd:date .
+    ik:checkDate "2026-11-27"^^xsd:date ;
+    ik:checkRevision "e9fa2b5" .
 
-<urn:iki:practice:host:example:version:2:statement:id:principal-noncollection> a ik:PracticeStatement ;
+<urn:iki:practice:host:example:version:2:statement:id:observation-noncollection> a ik:PracticeStatement ;
     ik:practiceArea ik:NonCollectionArea ;
-    ik:practiceSubject "which principal made which request" ;
+    ik:practiceSubject "which party read, visited or browsed what" ;
     ik:neverRecorded true ;
-    ik:practiceCheck <urn:iki:practice:host:example:version:2:statement:id:principal-noncollection:check> .
+    ik:practiceCheck <urn:iki:practice:host:example:version:2:statement:id:observation-noncollection:check> .
 
-<urn:iki:practice:host:example:version:2:statement:id:principal-noncollection:check> a ik:PracticeCheck ;
+<urn:iki:practice:host:example:version:2:statement:id:observation-noncollection:check> a ik:PracticeCheck ;
     ik:checkMethod ik:TestMethod ;
     ik:checkResult ik:FailResult ;
-    ik:checkSummary "the log writes a principal column per request" .
+    ik:checkSummary "the log writes a principal column for every read" ;
+    ik:checkDate "2026-11-27"^^xsd:date .
+
+<urn:iki:practice:host:example:version:2:statement:id:ledger-attribution> a ik:PracticeStatement ;
+    ik:practiceArea ik:AttributionArea ;
+    ik:practiceSubject "the author of each ledger write, claim and close" ;
+    ik:keptFor "P365D"^^xsd:duration ;
+    ik:practiceConfigKey "ledger.retention" ;
+    ik:practiceCheck <urn:iki:practice:host:example:version:2:statement:id:ledger-attribution:check> .
+
+<urn:iki:practice:host:example:version:2:statement:id:ledger-attribution:check> a ik:PracticeCheck ;
+    ik:checkMethod ik:ReviewMethod ;
+    ik:checkResult ik:BlockedResult ;
+    ik:checkSummary "no review has run yet" .
 ```
 
-The second statement is what a host would serve if it published today: a Fail, stated as one.
+This example is `crates/ikigai-vocab/tests/fixtures/practices-example.ttl`, and
+`tests/practices.rs` checks it against the shapes. The second statement is what a host would
+serve if it published today: a Fail, stated as one, with its date. The third is the attribution
+half, which names authors by design and says so; its review has not run, so it is Blocked.
 A check whose evidence is itself a resource (a CI run, a published test report) also names it
 with `ik:evidence <…>`; the summary stays a sentence, and states a result, never raw scan
 output.
 
-## Proposed vocabulary
+## Vocabulary
 
-Proposed only; none is added to `vocabulary.ttl` by this note.
+Landed in `vocabulary.ttl` (ledger #4561), with the JSON-LD context regenerated. Two terms were
+added beyond the first draft: `ik:AttributionArea`, for the attribution half of non-collection
+(decision 1 below), and `ik:practiceSignature` (decision 2).
 
 | Term | Kind | Meaning |
 |---|---|---|
@@ -190,7 +215,8 @@ Proposed only; none is added to `vocabulary.ttl` by this note.
 | `ik:PracticeCheck` | class | How a statement is confirmed, and its last result. |
 | `ik:practice` | property | From a host or topology to its practices, `urn:iki:practice:host:{host}`. |
 | `ik:practiceStatement`, `ik:practiceCheck` | properties | Set version to statement; statement to check. |
-| `ik:practiceArea` | property | A concept of the scheme `ik:PracticeArea`: `ik:RetentionArea`, `ik:NonCollectionArea`, `ik:KeyArea`, `ik:RevocationArea`, `ik:DisclosureArea`. |
+| `ik:practiceSignature` | property | From a version to its signature, `urn:iki:practice:host:{host}:version:{n}:signature`. |
+| `ik:practiceArea` | property | A concept of the scheme `ik:PracticeArea`: `ik:RetentionArea`, `ik:NonCollectionArea` (observation), `ik:AttributionArea` (acts), `ik:KeyArea`, `ik:RevocationArea`, `ik:DisclosureArea`. |
 | `ik:practiceSubject` | property | What the statement is about, as a store kind in words (`xsd:string`). |
 | `ik:keptFor`, `ik:neverRecorded`, `ik:rotatesWithin`, `ik:honoredWithin`, `ik:storeKind`, `ik:disclosureProcess` | properties | The claim. Durations are `xsd:duration`. |
 | `ik:practiceConfigKey` | property | The configuration key the value is read from. |
@@ -213,6 +239,7 @@ subject.
 | A check's result | `ik:checkResult` | `ik:result` | `ik:result` has `rdfs:domain ik:Process` (a plan's answering step), so every check would be inferred an `ik:Process`. |
 | A review check's method | `ik:ReviewMethod` | `ik:Review` | `ik:Review` is already a class, an archived LLM review pass; using it as a method value would make a published class a method too. The other methods take the same `…Method` form, so none is a bare word. |
 | The result's evidence as words | `ik:checkSummary` | `ik:evidence` with a literal | `ik:evidence` has `rdfs:range rdfs:Resource` and means a resource by IRI. It is reused, with an IRI, where a check's evidence is a resource; the sentence gets its own property. |
+| A version's signature | `ik:practiceSignature` | a `sig:` term from ikigai-sign | ikigai-sign's vocabulary ([`dc84225`](https://github.com/ikigai-rs/ikigai-sign/blob/dc8422505b76ec526b2d55e2337cab138a4ade97/src/vocabulary.ttl)) has `sig:Signature`, `sig:algorithm`, `sig:signer`, `sig:value` and `sig:contentHash`, all describing the signature graph itself; none links a signed resource to its signature. The signature resource's answer is still a `sig:Signature` graph, so a reader uses `sig:` from there on. |
 
 The other slots were renamed type first, so none is a bare word another family could want next:
 `ik:statement` → `ik:practiceStatement`, `ik:checkedBy` → `ik:practiceCheck`, `ik:area` →
@@ -222,12 +249,14 @@ The other slots were renamed type first, so none is a bare word another family c
 `ik:checkRevision`. The area, method and result values are concepts of a singular scheme each,
 named like `ik:LayerKinds`'s values (`ik:TalkKind`): qualifier, then the scheme's type. A scheme
 and its property differ only in case (`ik:CheckResult`, `ik:checkResult`), as `ik:FailureClass`
-and `ik:failureClass` do. None of the chosen names is declared in `vocabulary.ttl` today, in any
-case.
+and `ik:failureClass` do. None of the chosen names was declared in `vocabulary.ttl` before, in
+any case.
 
-A shape in `shapes.ttl` would require every statement to have exactly one check with a result,
-every Pass or Fail to have a summary and a date, and every version, statement and check to be an
-IRI, never a blank node.
+The shapes in `shapes.ttl` (`urn:ikigai:shape:practice-*`) require every statement to have
+exactly one check with exactly one result, in one area; every Pass or Fail to have a summary and
+a date; and every version, statement and check to be an IRI, never a blank node. Each shape
+also targets the subjects of the property only its class carries, so an untyped blank node is
+refused too.
 
 ## Adherence over time
 
@@ -255,12 +284,14 @@ The resource is public, so it must not become a map for an attacker or a tracker
 
 ### ikigai-core and ikigai-vocab
 
-- [ ] Review and land the terms above in `vocabulary.ttl`, with a shape in `shapes.ttl`.
+- [x] Review and land the terms above in `vocabulary.ttl`, with a shape in `shapes.ttl` (ledger
+      #4561). Needs a vocab publish and a manual `/ns` deploy before it is public.
 - [ ] A small helper that renders a `PracticeSet` to its Turtle, JSON-LD and `text/plain` faces,
       so hosts do not each write the plain-text face; tests for each face, including that
       results are words.
-- [ ] Decide the reserved request name (`urn:host:practice`), the `urn:iki:practice:host:{host}`
-      family and the `ik:practice` link from `urn:kernel:topology`.
+- [x] Decide the reserved request name (`urn:host:practice`), the `urn:iki:practice:host:{host}`
+      family and the `ik:practice` link from `urn:kernel:topology` (ledger #4561).
+- [ ] Emit `ik:practice` from `urn:kernel:topology` once a host serves its practices.
 
 ### ikigai-log (a library each host configures)
 
@@ -297,11 +328,37 @@ The resource is public, so it must not become a map for an attacker or a tracker
 - [ ] Serve `urn:host:practice` with the same checks as the `ikigai` binary, and the ledger #4507
       revocation test for both doors.
 
+## Decided
+
+1. Whether "aggregate counts only" is compatible with a ledger, whose items necessarily name who
+   wrote them. DECIDED:
+
+   > **Decided (Brian, 2026-11-28): attribute WRITES only.** A host's practice has two parts.
+   > OBSERVATION (Source, Exists and Meta: reads, visits, browsing) records nothing per party: no
+   > principal, no per-scope capability, no identifier; an anonymous caller is `anon`; only
+   > aggregate counts are kept, published only above *k* contributors. ATTRIBUTION OF ACTS (Sink
+   > and Delete: writes, claims, closes, grant and authority changes) names its author, the way a
+   > commit names its author, because it is part of what the author chose to do; each store
+   > states what it keeps about authors, who may read it and for how long. This is a property of
+   > the product, not an operator setting.
+
+   So the non-collection statement is two: `ik:NonCollectionArea` for observation and
+   `ik:AttributionArea` for acts, each with its own check.
+
+2. Whether a check result should be signed by the host's key, so a copy of the resource is
+   evidence without asking the host again. DECIDED:
+
+   > **Signed (Brian, 2026-11-28).** Every answer is signed by the host key, so a copy is
+   > evidence without asking the host again. Signing is a COMPOSITION, not new code: serve
+   > `urn:iki:practice:host:{host}:version:{n}:signature`, the result of `urn:sign:sign`
+   > (ikigai-sign) over the exact bytes of that version's Turtle answer with `key=` the host's
+   > signing key (held by ikigai-secret, resolved through the kernel). It hangs on the same
+   > thread as the answer, so a check rerun recomputes it. The Turtle answer links its
+   > signature; a reader verifies with `urn:sign:verify` and the host's published public key.
+   > Never write signing or canonicalization code of your own.
+
+   The link is `ik:practiceSignature`.
+
 ## Open questions
 
-- Whether "aggregate counts only" is compatible with a ledger, whose items necessarily name who
-  wrote them. The proposal: the statement is per store, and the ledger's says what it keeps
-  about authors and for how long.
-- Whether a check result should be signed by the host's key, so a copy of the resource is
-  evidence without asking the host again.
 - Who reruns review checks, and how often, when no CI job can.
