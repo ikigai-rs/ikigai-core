@@ -1,9 +1,8 @@
 # Changelog
 
-## 0.5.2 (unreleased)
+## 0.5.3 (unreleased)
 
-A patch release: the delegation API below is additive public API on `Kernel` and
-`Invocation`. No wire, cache-key or behavior change for a kernel with no grants.
+A patch release: one additive module in `ikigai-vocab`. No wire, cache-key or behavior change.
 
 ### Added
 
@@ -17,6 +16,13 @@ A patch release: the delegation API below is additive public API on `Kernel` and
   check with no result, a Pass or Fail without a summary and a date, a Blocked without why, and
   host text holding a control character. It signs nothing: a host composes `urn:sign:sign`.
   Additive: nothing persisted or emitted before changes.
+
+## 0.5.2 (2026-11-28)
+
+A patch release: the delegation API below is additive public API on `Kernel` and
+`Invocation`. No wire, cache-key or behavior change for a kernel with no grants.
+
+### Added
 
 - **A host's published practices, as vocabulary** (ledger #4561;
   `docs/design/host-practices.md`). `ik:PracticeSet`, `ik:PracticeStatement`, `ik:PracticeCheck`,
