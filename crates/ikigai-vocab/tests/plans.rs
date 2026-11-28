@@ -126,7 +126,11 @@ fn declared_terms() -> (BTreeSet<String>, BTreeSet<String>) {
         let Some((name, tail)) = rest.split_once(' ') else {
             continue;
         };
-        if tail.starts_with("a rdf:Property") || tail.starts_with("a rdfs:Class") {
+        // A skos:Concept is declared too: the practice shapes name concepts in sh:in.
+        if tail.starts_with("a rdf:Property")
+            || tail.starts_with("a rdfs:Class")
+            || tail.starts_with("a skos:Concept")
+        {
             all.insert(name.to_string());
             if in_process_section {
                 process.insert(name.to_string());
