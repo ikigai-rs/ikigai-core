@@ -3,8 +3,8 @@
 //!
 //! Three concerns live here, and keeping them apart is the whole design:
 //!
-//! 1. **Validity** — golden-thread edges ([`Thread`] generations) and the time
-//!    deadline on [`Expiry::At`]. This decides whether an entry is *correct* to
+//! 1. **Validity** — golden threads (no [`Thread`] an entry hangs from cut since it
+//!    was stored) and the time deadline on [`Expiry::At`]. This decides whether an entry is *correct* to
 //!    serve, and nothing else in this module may override it.
 //! 2. **Admission and eviction** — [`CachePolicy`]. This decides whether an entry is
 //!    *worth keeping*. A policy can never make the kernel serve something stale: it
@@ -29,15 +29,16 @@
 //!
 //! # The lost-cut race
 //!
-//! A cache entry pins each of its golden threads to the generation that thread held
-//! *when the entry was stored*. Reading those generations after the invocation
-//! returns is wrong, and silently so:
+//! A cache entry is valid while no thread in its set has been cut *since the entry was
+//! stored*: it records the cut sequence at its store, and each thread's last cut is
+//! compared against it (ledger #4581; before, it pinned one generation per thread).
+//! Taking that sequence after the invocation returns is wrong, and silently so:
 //!
 //! - t0 — a read begins; the endpoint observes state S.
-//! - t1 — a `Sink` cuts thread T, bumping its generation 5 → 6.
+//! - t1 — a `Sink` cuts thread T, as cut number 6.
 //! - t2 — the read returns a representation built from S, which is now stale.
-//! - t3 — the store pins T at **6**, and the stale representation is filed as valid
-//!   against the very cut that should have invalidated it.
+//! - t3 — the store records sequence **6**, and the stale representation is filed as
+//!   valid against the very cut that should have invalidated it.
 //!
 //! The entry then stays "fresh" until some future, unrelated cut. [`ReprCache`]
 //! closes this with a **cut sequence**: every cut takes the next number from one
@@ -59,9 +60,9 @@
 //!   in between may have been forgotten, and the store is declined rather than
 //!   guessed at.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +70,7 @@ use crate::body::Body;
 use crate::error::Error;
 use crate::repr::{Expiry, Provenance, Representation, Stale, Thread, Time};
 use crate::request::RequestId;
+use crate::thread_set::{lookup, Handle, Interned, ThreadSet};
 use crate::uncached::Declined;
 
 /// How many recent cuts the race check remembers. A store whose snapshot predates
@@ -108,7 +110,11 @@ pub(crate) const CACHED_FAILURES: usize = 1024;
 ///   at, and its memory and retry pools, deadline and time left, may decide whether an
 ///   answer is produced, never what it is. A depth refusal, `OverBudget`, `Timeout` and
 ///   `GaveUp` are never stored, even with a stated failure expiry; a stored answer
-///   records the depth it consumed and is served only where it fits.
+///   records the depth it consumed and is served only where it fits. With
+///   [`Kernel::with_clean_reuse`](crate::Kernel::with_clean_reuse) on (off by default,
+///   ledger #4581), a CLEAN answer is served at any depth within the budget: depth then
+///   decides whether an answer is produced from the cache or refused, and still never
+///   what a clean answer is.
 /// - **The clock reaches content only through an expiry or a named instant.** A live
 ///   read states how long it holds, judged on the kernel's clock; a temporal corridor's
 ///   identity in the chain fingerprint is its name and the instant its clock read
@@ -148,6 +154,11 @@ impl CacheKey {
 /// `(thread, generation)` records the generation that thread held when the entry was
 /// stored. The entry is valid only while every thread is still at that generation —
 /// cut any of them and it is stale.
+///
+/// The public shape of an entry, kept as 0.1.112 published it. Since 0.5.4 the cache
+/// itself judges an entry by the cut sequence it was stored at against each thread's last
+/// cut (ledger #4581), which says the same thing: a thread's generation is how many times
+/// it has been cut, so it moves exactly when a cut is recorded.
 ///
 /// `Serialize`/`Deserialize` are derived because everything inside already is, and
 /// keeping the door open for an ejected cache costs nothing here. **Serializing one
@@ -189,6 +200,62 @@ impl CacheEntry {
     }
 }
 
+/// What an answer records about the depth its computation ran at (ledger #3792, #4581).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DepthFacts {
+    /// δ: the deepest level any part of the computation reached, minus `at`.
+    pub(crate) consumed: u32,
+    /// The depth it was computed at.
+    pub(crate) at: u32,
+    /// **Clean**: no [`Error::DepthExceeded`] occurred anywhere in the computation,
+    /// including inside the computation of every cached entry it hit.
+    pub(crate) clean: bool,
+}
+
+impl DepthFacts {
+    /// What the public [`ReprCache::store`] records: it issued nothing, so δ = 0, and
+    /// nothing in it was refused.
+    pub(crate) const ISSUED_NOTHING: DepthFacts = DepthFacts {
+        consumed: 0,
+        at: 0,
+        clean: true,
+    };
+}
+
+/// Where a lookup may reuse an entry, by depth (ledger #3792, #4581). The kernel's budget
+/// check runs before any lookup, so `at <= max_depth` always holds here.
+///
+/// - **Clean reuse off** (the default, [`Kernel::with_clean_reuse`](crate::Kernel::with_clean_reuse)):
+///   served only where `at + δ ≤ max_depth`, i.e. `δ ≤ room`.
+/// - **Clean reuse on**: a clean entry is served at any depth; an entry that is not clean
+///   only at the depth it was computed at.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Admit {
+    /// The nesting budget left at the lookup's depth: `max_depth - at`.
+    pub(crate) room: u32,
+    /// The lookup's depth.
+    pub(crate) at: u32,
+    /// Whether clean reuse is on.
+    pub(crate) clean_reuse: bool,
+}
+
+impl Admit {
+    /// No depth limit: what a lookup outside any nesting (a kernel operation) uses.
+    pub(crate) const ANYWHERE: Admit = Admit {
+        room: u32::MAX,
+        at: 0,
+        clean_reuse: false,
+    };
+
+    fn admits(self, consumed: u32, at: u32, clean: bool) -> bool {
+        if self.clean_reuse {
+            clean || at == self.at
+        } else {
+            consumed <= self.room
+        }
+    }
+}
+
 /// What the cache actually holds for one key: [`CacheEntry`]'s fields over a body that
 /// can be read again (ledger #2237). Private, so the public entry keeps its 0.1.112
 /// shape (ledger #2261).
@@ -204,6 +271,14 @@ impl CacheEntry {
 /// serves every depth it fits. The public [`CacheEntry`] does not carry it (adding a field
 /// would break its 0.1.112 shape), and an entry stored through the public
 /// [`store`](ReprCache::store) records δ = 0, the claim that it issued nothing.
+///
+/// ★ **And whether it is clean, and the depth it was computed at** (ledger #4581): clean
+/// when no [`Error::DepthExceeded`](crate::Error::DepthExceeded) occurred anywhere in its
+/// computation, a hit counting its entry's bit. That is the rule above with clean reuse
+/// off, the default. With [`Kernel::with_clean_reuse`](crate::Kernel::with_clean_reuse)
+/// on, a clean entry is served at any depth within the budget, and one that is not clean
+/// only at the depth it was computed at ([`Admit`]). An entry stored through the public
+/// `store` is clean, the claim its δ = 0 already makes. The example below is the default.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -245,13 +320,20 @@ struct Slot {
     incoming: Option<Provenance>,
     target: String,
     representation: Representation<Body>,
-    edges: Vec<(Thread, u64)>,
+    /// The cut sequence it is known valid at (ledger #4581): no thread in its
+    /// representation's set was cut after it. Set at the store, and moved forward by a
+    /// hit whose check found nothing cut, so the next hit is one comparison again.
+    valid_at: u64,
     cost_millis: Option<u64>,
     hits: u64,
     stored_tick: u64,
     last_used_tick: u64,
     /// The depth its computation consumed, δ (above).
     consumed: u32,
+    /// The depth it was computed at, and whether its computation met no depth refusal
+    /// anywhere: what [`Admit`] reads when clean reuse is on (ledger #4581).
+    at: u32,
+    clean: bool,
     /// The constraint-totals row of the endpoint that computed it, which a hit on it
     /// credits (`crate::constraint`); [`NO_ROW`](crate::constraint::NO_ROW) when it was
     /// stored through the public [`store`](ReprCache::store).
@@ -266,10 +348,16 @@ struct FailedSlot {
     error: Error,
     until: Time,
     threads: BTreeSet<Thread>,
-    edges: Vec<(Thread, u64)>,
+    /// `threads`, shared and interned: what its validity is judged on.
+    set: ThreadSet,
+    /// The cut sequence it is known valid at, as for an entry ([`Slot`]).
+    valid_at: u64,
     /// The depth the failed computation consumed, δ, as for an entry ([`Slot`]): a
     /// failure is served only where a fresh evaluation would get as far.
     consumed: u32,
+    /// The depth it was computed at and whether it is clean, as for an entry.
+    at: u32,
+    clean: bool,
     /// The constraint-totals row of the endpoint that failed, as for an entry.
     row: u32,
 }
@@ -283,6 +371,7 @@ pub(crate) struct CachedFailure {
     pub(crate) until: Time,
     pub(crate) threads: BTreeSet<Thread>,
     pub(crate) consumed: u32,
+    pub(crate) clean: bool,
     pub(crate) row: u32,
 }
 
@@ -337,9 +426,9 @@ impl Answer {
 /// What the kernel's lookup found (ledger #2534): an answer to serve, a stale answer to
 /// offer the endpoint for revalidation, or nothing.
 enum Lookup {
-    /// A live entry, answered in the face asked for, with the depth it consumed and the
-    /// constraint-totals row that computed it.
-    Hit((Answer, u32, u32)),
+    /// A live entry, answered in the face asked for, with the depth it consumed, the
+    /// constraint-totals row that computed it, and whether it is clean.
+    Hit((Answer, u32, u32, bool)),
     /// An entry expired by time only, carrying an origin validator: kept, and offered.
     /// Shared: the kernel's resolution path and its `Revalidate` wrapper each hold one
     /// pointer to it.
@@ -364,6 +453,9 @@ pub(crate) struct Offer {
     /// "still valid" serves that computation's body, so its refreshed entry keeps at least
     /// this δ, whatever the revalidating invocation itself issued.
     pub(crate) consumed: u32,
+    /// Whether the stored answer's computation was clean ([`DepthFacts`]): a refreshed
+    /// entry is clean only if it was too.
+    pub(crate) clean: bool,
 }
 
 impl Offer {
@@ -390,6 +482,7 @@ impl Offer {
             stored: Mutex::new(stored),
             stored_tick: 0,
             consumed: 0,
+            clean: true,
         }
     }
 }
@@ -427,7 +520,7 @@ impl Slot {
             bytes: self.bytes(),
             cost_millis: self.cost_millis,
             hits: self.hits,
-            threads: self.edges.len(),
+            threads: self.representation.thread_set().len(),
             stored_tick: self.stored_tick,
             last_used_tick: self.last_used_tick,
         }
@@ -492,8 +585,8 @@ pub struct CacheRow {
 
 /// Whether a resident entry would be served, and if not, why not.
 ///
-/// A cut is LAZY: it bumps a generation and leaves every entry pinned to the old
-/// one resident until a read finds it stale and evicts it. So "what the cache holds"
+/// A cut is LAZY: it records the thread's last cut and leaves every entry stored
+/// before it resident until a read finds it stale and evicts it. So "what the cache holds"
 /// and "what the cache would serve" differ right after every edit, and a readout that
 /// listed rows without saying which was which read like the edit had invalidated
 /// nothing (ledger #612). Stale rows are still worth listing — they occupy the bound
@@ -509,8 +602,8 @@ pub struct CacheRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EntryState {
-    /// Every golden thread still stands at its pinned generation and any deadline is
-    /// still ahead: a read is served from this entry.
+    /// No golden thread it hangs from has been cut since it was stored, and any deadline
+    /// is still ahead: a read is served from this entry.
     Live,
     /// A thread it depends on was cut since it was stored: the next read evicts it
     /// and recomputes.
@@ -1196,7 +1289,7 @@ fn argmin<T: Ord>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CutSnapshot(u64);
 
-/// The kernel's representation cache: valid entries, thread generations, and the
+/// The kernel's representation cache: valid entries, each thread's last cut, and the
 /// bounded cut log that makes the race check possible.
 pub struct ReprCache {
     state: Mutex<CacheState>,
@@ -1219,14 +1312,15 @@ pub struct ReprCache {
 struct CacheState {
     entries: HashMap<CacheKey, Slot>,
     /// Failures answered with a stated expiry (ledger #2657), beside the entries and
-    /// judged by the same rules: every edge at its pinned generation, the deadline
-    /// in the future. Apart from `entries` so a failure is never a `CacheEntry`, never
+    /// judged by the same rules: no thread it hangs from cut since it was stored, the
+    /// deadline in the future. Apart from `entries` so a failure is never a `CacheEntry`, never
     /// counted against the byte bound, and never handed to a [`CachePolicy`].
     failures: HashMap<CacheKey, FailedSlot>,
-    /// Current generation of each golden thread (absent ⇒ generation 0).
-    generations: HashMap<Thread, u64>,
-    /// The most recent cuts, oldest first, as `(thread, sequence)`.
-    cuts: VecDeque<(Thread, u64)>,
+    /// Each cut thread's LAST cut, by name (ledger #4581). An entry is valid while every
+    /// thread in its set was last cut at or before the entry's `valid_at`.
+    last_cut: HashMap<Thread, LastCut>,
+    /// The most recent cuts, oldest first. See [`Logged`].
+    cuts: VecDeque<Logged>,
     /// The highest cut sequence no longer retained in `cuts`. A snapshot older than
     /// this cannot be checked, so a store against it is declined.
     horizon: u64,
@@ -1239,8 +1333,8 @@ struct CacheState {
     bytes: usize,
     /// Lifetime representation removals, excluding replacements and failures.
     evictions: u64,
-    /// The size `generations` must exceed before the next sweep: twice what the last
-    /// sweep kept (`0` before any sweep). See `sweep_generations`.
+    /// The size `last_cut` must exceed before the next sweep: twice what the last
+    /// sweep kept (`0` before any sweep). See `sweep_last_cuts`.
     sweep_at: usize,
     /// How many sweeps scanned the entries, so a test can count them.
     #[cfg(test)]
@@ -1260,7 +1354,7 @@ impl ReprCache {
             state: Mutex::new(CacheState {
                 entries: HashMap::new(),
                 failures: HashMap::new(),
-                generations: HashMap::new(),
+                last_cut: HashMap::new(),
                 cuts: VecDeque::new(),
                 horizon: 0,
                 seq: 0,
@@ -1313,8 +1407,8 @@ impl ReprCache {
         buffer: bool,
         incoming: Option<&Provenance>,
     ) -> Option<Answer> {
-        match self.lookup(key, now, buffer, incoming, false, u32::MAX) {
-            Lookup::Hit((answer, _, _)) => Some(answer),
+        match self.lookup(key, now, buffer, incoming, false, Admit::ANYWHERE) {
+            Lookup::Hit((answer, ..)) => Some(answer),
             Lookup::Offer(_) | Lookup::Miss => None,
         }
     }
@@ -1326,10 +1420,11 @@ impl ReprCache {
     /// deadline) or [`discard`](Self::discard)s it. A cut entry is never offered: it is
     /// evicted, as every stale entry was before.
     ///
-    /// `room` is the nesting budget left at the lookup's depth (`max_depth - depth`): an
-    /// entry whose computation consumed more ([`Slot`]'s δ) is neither served nor offered
-    /// nor evicted, so the request evaluates afresh (ledger #3792). A hit answers with the
-    /// entry's δ and the constraint-totals row that computed it.
+    /// `admit` says where by depth an entry may be reused ([`Admit`]): with clean reuse
+    /// off, an entry whose computation consumed more than the budget left at the lookup's
+    /// depth ([`Slot`]'s δ) is neither served nor offered nor evicted, so the request
+    /// evaluates afresh (ledger #3792). A hit answers with the entry's δ, the
+    /// constraint-totals row that computed it, and whether it is clean (ledger #4581).
     pub(crate) fn get_or_offer(
         &self,
         key: &CacheKey,
@@ -1337,9 +1432,9 @@ impl ReprCache {
         buffer: bool,
         incoming: Option<&Provenance>,
         offer: &mut Option<Arc<Offer>>,
-        room: u32,
-    ) -> Option<(Answer, u32, u32)> {
-        match self.lookup(key, now, buffer, incoming, true, room) {
+        admit: Admit,
+    ) -> Option<(Answer, u32, u32, bool)> {
+        match self.lookup(key, now, buffer, incoming, true, admit) {
             Lookup::Hit(answer) => Some(answer),
             Lookup::Offer(stale) => {
                 *offer = Some(stale);
@@ -1356,7 +1451,7 @@ impl ReprCache {
         buffer: bool,
         incoming: Option<&Provenance>,
         offer: bool,
-        room: u32,
+        admit: Admit,
     ) -> Lookup {
         let served = self.serve_or_offer(
             key,
@@ -1364,24 +1459,34 @@ impl ReprCache {
             |entry| {
                 // Effective expiry/threads already include the upstream. They cannot
                 // be reused under a different upstream, even when the bytes match.
-                // Nor deeper than the budget left fits what the computation consumed.
-                if entry.incoming.as_ref() != incoming || entry.consumed > room {
+                // Nor at a depth the admission rule does not reuse it at.
+                if entry.incoming.as_ref() != incoming
+                    || !admit.admits(entry.consumed, entry.at, entry.clean)
+                {
                     return None;
                 }
                 let stored = &entry.representation;
                 if buffer {
                     if let Some(copy) = stored.copied() {
-                        return Some((Answer::Buffer(copy), entry.consumed, entry.row));
+                        return Some((
+                            Answer::Buffer(copy),
+                            entry.consumed,
+                            entry.row,
+                            entry.clean,
+                        ));
                     }
                 }
                 stored
                     .share()
-                    .map(|body| (Answer::Body(body), entry.consumed, entry.row))
+                    .map(|body| (Answer::Body(body), entry.consumed, entry.row, entry.clean))
             },
             |entry| {
                 // An offer is an answer too: only under the upstream it was stored under,
                 // and only where it fits.
-                if !offer || entry.incoming.as_ref() != incoming || entry.consumed > room {
+                if !offer
+                    || entry.incoming.as_ref() != incoming
+                    || !admit.admits(entry.consumed, entry.at, entry.clean)
+                {
                     return None;
                 }
                 let stored = entry.representation.share()?;
@@ -1394,6 +1499,7 @@ impl ReprCache {
                     stored: Mutex::new(stored),
                     stored_tick: entry.stored_tick,
                     consumed: entry.consumed,
+                    clean: entry.clean,
                 }))
             },
         );
@@ -1428,8 +1534,8 @@ impl ReprCache {
     /// The one serving path behind every face: a stale entry is evicted, and a valid one
     /// counts a hit only when `face` can answer from it.
     ///
-    /// ★ One exception (ledger #2534): an entry expired BY TIME ONLY (every golden thread
-    /// at its pinned generation) that carries an origin validator is NOT evicted. Its body
+    /// ★ One exception (ledger #2534): an entry expired BY TIME ONLY (no golden thread
+    /// it hangs from cut since it was stored) that carries an origin validator is NOT evicted. Its body
     /// and validator are what lets the endpoint ask the origin "has it changed?", so it
     /// stays until the kernel's revalidation refreshes or discards it (or the policy
     /// evicts it). It is never served as it is: a face sees only a live entry.
@@ -1464,9 +1570,13 @@ impl ReprCache {
                 };
                 state.tick += 1;
                 let tick = state.tick;
+                let seq = state.seq;
                 let entry = state.entries.get_mut(key).expect("entry present");
                 entry.hits += 1;
                 entry.last_used_tick = tick;
+                // Its check just showed no thread in its set was cut up to now, under this
+                // lock, so no cut came in between: the next hit is one comparison.
+                entry.valid_at = seq;
                 Served::Hit(answer)
             }
             EntryState::Expired if entry.representation.origin_validator().is_some() => {
@@ -1527,7 +1637,7 @@ impl ReprCache {
             taken,
             cost_millis,
             None,
-            0,
+            DepthFacts::ISSUED_NOTHING,
             crate::constraint::NO_ROW,
         )
         .is_ok()
@@ -1543,9 +1653,9 @@ impl ReprCache {
     /// over the byte budget was cloned in full and then thrown away, so it cost twice its
     /// size (ledger #1734, measured 832 MB against 509 MB on a store dump).
     ///
-    /// `consumed` is the depth the computation consumed, δ ([`Slot`], ledger #3792), and
-    /// `row` the constraint-totals row of the endpoint that computed it, which a hit
-    /// credits.
+    /// `depth` is what the computation recorded about depth ([`DepthFacts`]: δ, ledger
+    /// #3792, the depth it ran at and whether it was clean, ledger #4581), and `row` the
+    /// constraint-totals row of the endpoint that computed it, which a hit credits.
     #[allow(clippy::too_many_arguments)] // the key, the answer, its facts, its race check
     pub(crate) fn store_outcome(
         &self,
@@ -1555,7 +1665,7 @@ impl ReprCache {
         taken: CutSnapshot,
         cost_millis: Option<u64>,
         incoming: Option<&Provenance>,
-        consumed: u32,
+        depth: DepthFacts,
         row: u32,
     ) -> Result<(), Declined> {
         // A one-shot body cannot be read again, so there is nothing to keep. The kernel
@@ -1567,18 +1677,17 @@ impl ReprCache {
         let mut state = self.state.lock().expect("cache lock");
 
         // ★ THE RACE CHECK. The representation was built from state observed before
-        // any of this; if a thread it depends on moved in the meantime, what came
-        // back is already stale and must not be filed against the post-cut
-        // generation. Declining is free — the next read recomputes.
-        if state.cut_since(representation.threads(), taken) {
+        // any of this; if a thread it depends on was cut in the meantime, what came
+        // back is already stale and must not be filed as valid after that cut.
+        // Declining is free — the next read recomputes.
+        let threads = representation.thread_set();
+        if state.cut_since(threads, taken) {
             return Err(Declined::CutInFlight);
         }
 
-        let edges: Vec<(Thread, u64)> = representation
-            .threads()
-            .iter()
-            .map(|thread| (thread.clone(), state.generation_of(thread)))
-            .collect();
+        // Valid as of now: the race check above showed nothing it depends on was cut
+        // since the snapshot, and this lock holds every later cut off.
+        let valid_at = state.seq;
         state.tick += 1;
         // The candidate's facts are exactly what `CacheEntry::facts` would report for
         // the entry below, read off the borrowed answer: nothing is copied until the
@@ -1590,7 +1699,7 @@ impl ReprCache {
             bytes: body_size(&representation.bytes),
             cost_millis,
             hits: 0,
-            threads: edges.len(),
+            threads: threads.len(),
             stored_tick: state.tick,
             last_used_tick: state.tick,
         };
@@ -1619,12 +1728,14 @@ impl ReprCache {
             incoming: incoming.cloned(),
             target,
             representation: representation.share().ok_or(Declined::Policy)?,
-            edges,
+            valid_at,
             cost_millis,
             hits: 0,
             stored_tick: state.tick,
             last_used_tick: state.tick,
-            consumed,
+            consumed: depth.consumed,
+            at: depth.at,
+            clean: depth.clean,
             row,
         };
         let bytes = entry.bytes();
@@ -1635,7 +1746,7 @@ impl ReprCache {
         }
         state.bytes = state.bytes.saturating_add(bytes);
         self.enforce_bound(&mut state);
-        state.sweep_generations(self.policy.capacity().max_entries);
+        state.sweep_last_cuts(self.policy.capacity().max_entries);
         Ok(())
     }
 
@@ -1654,17 +1765,15 @@ impl ReprCache {
         threads: &BTreeSet<Thread>,
         taken: CutSnapshot,
         incoming: Option<&Provenance>,
-        consumed: u32,
+        depth: DepthFacts,
         row: u32,
     ) -> Result<(), Declined> {
+        let set = ThreadSet::from_names(threads);
         let mut state = self.state.lock().expect("cache lock");
-        if state.cut_since(threads, taken) {
+        if state.cut_since(&set, taken) {
             return Err(Declined::CutInFlight);
         }
-        let edges = threads
-            .iter()
-            .map(|thread| (thread.clone(), state.generation_of(thread)))
-            .collect();
+        let valid_at = state.seq;
         if state.failures.len() >= CACHED_FAILURES && !state.failures.contains_key(&key) {
             if let Some(soonest) = state
                 .failures
@@ -1684,8 +1793,11 @@ impl ReprCache {
                 error: error.clone(),
                 until,
                 threads: threads.clone(),
-                edges,
-                consumed,
+                set,
+                valid_at,
+                consumed: depth.consumed,
+                at: depth.at,
+                clean: depth.clean,
                 row,
             },
         );
@@ -1700,24 +1812,28 @@ impl ReprCache {
 
     /// The failure cached under `key`, if it is still to be served as of `now` (and was
     /// stored under the same upstream); a stale one is forgotten. `None` on a
-    /// clock-free kernel, which can never tell a deadline has not passed. Nor where its
-    /// computation's δ does not fit the `room` left (ledger #3792), as for an entry.
+    /// clock-free kernel, which can never tell a deadline has not passed. Nor at a depth
+    /// `admit` does not reuse it at (ledger #3792, #4581), as for an entry.
     pub(crate) fn get_failure(
         &self,
         key: &CacheKey,
         now: Option<Time>,
         incoming: Option<&Provenance>,
-        room: u32,
+        admit: Admit,
     ) -> Option<CachedFailure> {
         let mut state = self.state.lock().expect("cache lock");
         let slot = state.failures.get(key)?;
         match state.failure_state(slot, now) {
-            EntryState::Live if slot.incoming.as_ref() == incoming && slot.consumed <= room => {
+            EntryState::Live
+                if slot.incoming.as_ref() == incoming
+                    && admit.admits(slot.consumed, slot.at, slot.clean) =>
+            {
                 Some(CachedFailure {
                     error: slot.error.clone(),
                     until: slot.until,
                     threads: slot.threads.clone(),
                     consumed: slot.consumed,
+                    clean: slot.clean,
                     row: slot.row,
                 })
             }
@@ -1747,12 +1863,12 @@ impl ReprCache {
         rows
     }
 
-    /// Cut a golden thread: bump its generation (invalidating every entry pinned to
-    /// an earlier one) and record the cut so an in-flight request cannot file a
-    /// result that predates it.
+    /// Cut a golden thread: record it as the thread's last cut (invalidating every entry
+    /// stored before it that hangs from the thread) and log it, so an in-flight request
+    /// cannot file a result that predates it.
     pub fn cut(&self, thread: Thread) {
         let mut state = self.state.lock().expect("cache lock");
-        let seq = state.record_cut(thread);
+        let (seq, _, _) = state.record_cut(thread);
         // Published last: a snapshot that sees this value has seen the record above.
         self.cut_seq.store(seq, Ordering::Release);
     }
@@ -1771,10 +1887,10 @@ impl ReprCache {
         observe: impl FnOnce(u64, &[Dependent<'_>]) -> R,
     ) -> R {
         let mut state = self.state.lock().expect("cache lock");
-        let seq = state.record_cut(thread.clone());
+        let (seq, handle, previous) = state.record_cut(thread);
         self.cut_seq.store(seq, Ordering::Release);
-        // Judged against the generation BEFORE this cut: `record_cut` just moved it.
-        let dependents = state.dependents_before(&thread);
+        // Judged against the thread's PREVIOUS cut: `record_cut` just replaced it.
+        let dependents = state.dependents_before(handle.as_ref(), previous);
         observe(seq, &dependents)
     }
 
@@ -1843,7 +1959,7 @@ impl ReprCache {
                 target: entry.target.clone(),
                 media_type: entry.representation.repr_type.media_type.clone(),
                 bytes: entry.bytes(),
-                threads: entry.edges.len(),
+                threads: entry.representation.thread_set().len(),
                 scope: key.scope,
                 state: state.state_of(entry, now),
             })
@@ -1864,23 +1980,23 @@ impl ReprCache {
                     target: entry.target.clone(),
                     media_type: entry.representation.repr_type.media_type.clone(),
                     bytes: entry.bytes(),
-                    threads: entry.edges.len(),
+                    threads: entry.representation.thread_set().len(),
                     scope: key.scope,
                     state: state.state_of(entry, now),
                 },
                 threads: entry
-                    .edges
+                    .representation
+                    .thread_set()
                     .iter()
-                    .map(|(thread, _)| thread.as_str().to_string())
+                    .map(|thread| thread.thread().as_str().to_string())
                     .collect(),
             })
             .collect()
     }
 
     /// What a cut of `thread` would recompute, as of `now`: every resident entry
-    /// that hangs from it AND would be served right now. A live entry's every edge
-    /// stands at its pinned generation, so its edge on `thread` is current and a cut
-    /// makes it stale; an entry already stale (cut by another thread, or expired) is
+    /// that hangs from it AND would be served right now. A live entry has had no thread
+    /// cut since it was stored, so a cut of `thread` makes it stale; an entry already stale (cut by another thread, or expired) is
     /// recomputed on its next read whatever happens to `thread`, so a cut changes
     /// nothing for it and it is not listed. Read-only.
     pub(crate) fn dependents_at(&self, thread: &Thread, now: Option<Time>) -> Vec<EntryEdges> {
@@ -1893,9 +2009,10 @@ impl ReprCache {
     }
 
     /// How many times `thread` has been cut, as tracked (`0` for a thread never cut,
-    /// or one swept because nothing pinned it — see `sweep_generations`).
+    /// or one swept because nothing held it — see `sweep_last_cuts`).
     pub(crate) fn generation(&self, thread: &Thread) -> u64 {
-        self.state.lock().expect("cache lock").generation_of(thread)
+        let state = self.state.lock().expect("cache lock");
+        state.last_cut.get(thread).map_or(0, |last| last.count)
     }
 
     /// One row per entry for `urn:kernel:cache`: the IRI it was resolved from, its
@@ -1911,7 +2028,7 @@ impl ReprCache {
                     entry.target.clone(),
                     entry.representation.repr_type.media_type.clone(),
                     entry.bytes(),
-                    entry.edges.len(),
+                    entry.representation.thread_set().len(),
                 )
             })
             .collect()
@@ -1923,9 +2040,9 @@ impl ReprCache {
     pub fn generation_rows(&self) -> Vec<(String, u64)> {
         let state = self.state.lock().expect("cache lock");
         state
-            .generations
+            .last_cut
             .iter()
-            .map(|(thread, generation)| (thread.as_str().to_string(), *generation))
+            .map(|(thread, last)| (thread.as_str().to_string(), last.count))
             .collect()
     }
 
@@ -1976,6 +2093,31 @@ pub(crate) struct EntryEdges {
     pub(crate) threads: Vec<String>,
 }
 
+/// One thread's last cut (ledger #4581): the sequence of its latest cut, how many times it
+/// has been cut (which `urn:kernel:threads` reports), and a WEAK handle on the thread as it
+/// was interned at that cut, which the sweep asks first whether any set still holds it.
+///
+/// Weak, not strong: the intern table is process-wide, so a strong handle here would keep
+/// the name alive for every OTHER cache in the process too, and two kernels cutting the
+/// same names would each hold the other's alive, so neither sweep could forget one.
+#[derive(Debug)]
+struct LastCut {
+    handle: Weak<Interned>,
+    seq: u64,
+    count: u64,
+}
+
+/// One cut in the bounded log the race check and validity read: its sequence, the cut
+/// thread by name, and a WEAK handle on it. Weak, so the log keeps no name alive and the
+/// sweep can forget a thread nothing holds; while the handle lives it answers membership
+/// by id, and once it has died the name is looked up again ([`CacheState::logged_in`]).
+#[derive(Debug)]
+struct Logged {
+    handle: Weak<Interned>,
+    thread: Thread,
+    seq: u64,
+}
+
 /// One resident entry that depended on a thread being cut, as the kernel's cut
 /// listeners see it (`crate::listen`). Borrowed from the entry: it lives only as
 /// long as the cut holds the cache lock, so building it allocates nothing.
@@ -1986,56 +2128,108 @@ pub(crate) struct Dependent<'a> {
     /// The fingerprint of the capability it was computed under — the partition a
     /// listener's authority is matched against.
     pub(crate) capability: u64,
-    /// Whether THIS cut invalidated it: its edge on the thread was pinned at the
-    /// generation this cut moved, so it was stored since the thread's previous cut.
-    /// An entry stored before that previous cut is still a dependent (its reader was
-    /// handed the thread's name) but this cut changed nothing for it. Judged on the
-    /// cut thread's edge alone, deliberately: checking every other edge would cost a
-    /// generation lookup per edge per dependent under the lock, and an entry some
-    /// OTHER thread already made stale is listed as invalidated here, which only
-    /// ever over-reports something that needs recomputing anyway.
+    /// Whether THIS cut invalidated it: it was known valid since the thread's previous
+    /// cut. An entry stored before that previous cut is still a dependent (its reader
+    /// was handed the thread's name) but this cut changed nothing for it. Judged on the
+    /// cut thread alone, deliberately: checking every other thread would cost a lookup
+    /// per thread per dependent under the lock, and an entry some OTHER thread already
+    /// made stale is listed as invalidated here, which only ever over-reports something
+    /// that needs recomputing anyway.
     pub(crate) live: bool,
 }
 
 impl CacheState {
-    /// Bump `thread`'s generation and log the cut; returns its sequence.
-    fn record_cut(&mut self, thread: Thread) -> u64 {
-        *self.generations.entry(thread.clone()).or_insert(0) += 1;
+    /// Record a cut of `thread` as the next sequence and log it; returns the sequence,
+    /// the thread's handle, and the sequence of its previous cut (`0` if none is tracked).
+    fn record_cut(&mut self, thread: Thread) -> (u64, Option<Handle>, u64) {
+        // The thread's live handle, if any set holds it. None means no set contains the
+        // thread, so nothing needs its id: a set that takes the name later is stored after
+        // this cut, and the race check finds the cut by name.
+        let handle = lookup(thread.as_str());
+        let weak = handle.as_ref().map_or_else(Weak::new, Arc::downgrade);
         self.seq += 1;
         let seq = self.seq;
+        let last = self
+            .last_cut
+            .entry(thread.clone())
+            .or_insert_with(|| LastCut {
+                handle: Weak::new(),
+                seq: 0,
+                count: 0,
+            });
+        let previous = std::mem::replace(&mut last.seq, seq);
+        last.count += 1;
+        last.handle = weak.clone();
         if self.cuts.len() >= CUT_LOG {
-            if let Some((_, forgotten)) = self.cuts.pop_front() {
-                self.horizon = forgotten;
+            if let Some(forgotten) = self.cuts.pop_front() {
+                self.horizon = forgotten.seq;
             }
         }
-        self.cuts.push_back((thread, seq));
-        seq
+        self.cuts.push_back(Logged {
+            handle: weak,
+            thread,
+            seq,
+        });
+        (seq, handle, previous)
     }
 
-    /// Every resident entry with an edge on `thread`, judged against the generation
-    /// the thread held before the cut just recorded (`record_cut` bumped it by one): one
-    /// pass over the edges, one generation lookup in all, no allocation per entry.
-    fn dependents_before(&self, thread: &Thread) -> Vec<Dependent<'_>> {
-        let current = self.generation_of(thread).saturating_sub(1);
+    /// Every resident entry whose set holds `thread`, judged against the thread's cut
+    /// before the one just recorded (`previous`): one membership test per entry, no
+    /// allocation per entry.
+    fn dependents_before(&self, thread: Option<&Handle>, previous: u64) -> Vec<Dependent<'_>> {
+        // No live handle: no set holds the thread, so no entry depends on it.
+        let Some(thread) = thread else {
+            return Vec::new();
+        };
         self.entries
             .iter()
-            .filter_map(|(key, entry)| {
-                let (_, pinned) = entry.edges.iter().find(|(t, _)| t == thread)?;
-                Some(Dependent {
-                    target: &entry.target,
-                    capability: key.capability,
-                    live: *pinned == current,
-                })
+            .filter(|(_, entry)| entry.representation.thread_set().contains_id(thread.id()))
+            .map(|(key, entry)| Dependent {
+                target: &entry.target,
+                capability: key.capability,
+                // Known valid since the thread's previous cut: this cut invalidated it.
+                live: entry.valid_at >= previous,
             })
             .collect()
     }
 
-    fn generation_of(&self, thread: &Thread) -> u64 {
-        self.generations.get(thread).copied().unwrap_or(0)
+    /// Whether a logged cut is of a thread in `set`. The log holds the cut thread weakly:
+    /// while that handle lives, every set containing the thread holds its id. Once it
+    /// has died, a set that contains the name holds a handle interned since, so the name
+    /// is looked up afresh; no live handle means no set contains it.
+    fn logged_in(set: &ThreadSet, logged: &Logged) -> bool {
+        match logged.handle.upgrade() {
+            Some(handle) => set.contains_id(handle.id()),
+            None => lookup(logged.thread.as_str()).is_some_and(|h| set.contains_id(h.id())),
+        }
     }
 
-    /// Whether an entry is valid *right now*: every golden-thread edge is still at
-    /// its pinned generation, and any deadline is still in the future. The single
+    /// Whether any thread in `set` was cut after sequence `since`: one comparison when
+    /// nothing was cut since; otherwise the cheaper of the cuts logged since (each a
+    /// membership test) and the set's members (each a last-cut lookup). The log answers
+    /// only while it still holds every cut since `since` (`since >= horizon`).
+    fn cut_after(&self, set: &ThreadSet, since: u64) -> bool {
+        if set.is_empty() || self.seq <= since {
+            return false;
+        }
+        let recent = self.seq - since;
+        if since >= self.horizon && recent <= set.len() as u64 {
+            return self
+                .cuts
+                .iter()
+                .rev()
+                .take_while(|logged| logged.seq > since)
+                .any(|logged| Self::logged_in(set, logged));
+        }
+        set.iter().any(|thread| {
+            self.last_cut
+                .get(thread.thread())
+                .is_some_and(|last| last.seq > since)
+        })
+    }
+
+    /// Whether an entry is valid *right now*: no golden thread it hangs from has been cut
+    /// since it was stored, and any deadline is still in the future. The single
     /// source of truth behind both [`ReprCache::get`] and [`ReprCache::probe`], so
     /// the serving path and the read-only probe can never disagree.
     fn is_valid(&self, entry: &Slot, now: Option<Time>) -> bool {
@@ -2045,11 +2239,7 @@ impl CacheState {
     /// [`is_valid`](Self::is_valid), saying which half failed — a cut edge is
     /// reported ahead of a passed deadline, since the cut is the one an edit caused.
     fn state_of(&self, entry: &Slot, now: Option<Time>) -> EntryState {
-        let edges_current = entry
-            .edges
-            .iter()
-            .all(|(thread, generation)| self.generation_of(thread) == *generation);
-        if !edges_current {
+        if self.cut_after(entry.representation.thread_set(), entry.valid_at) {
             return EntryState::Cut;
         }
         match entry.representation.expiry {
@@ -2061,11 +2251,7 @@ impl CacheState {
     /// [`state_of`](Self::state_of) for a cached failure: cut first, then its
     /// deadline, which a clock-free kernel always reads as passed.
     fn failure_state(&self, slot: &FailedSlot, now: Option<Time>) -> EntryState {
-        if !slot
-            .edges
-            .iter()
-            .all(|(thread, generation)| self.generation_of(thread) == *generation)
-        {
+        if self.cut_after(&slot.set, slot.valid_at) {
             return EntryState::Cut;
         }
         if now.is_some_and(|now| now < slot.until) {
@@ -2077,7 +2263,7 @@ impl CacheState {
 
     /// Whether any of `threads` was cut after `taken` — or whether the log can no
     /// longer answer, in which case the answer is yes.
-    fn cut_since(&self, threads: &BTreeSet<Thread>, taken: CutSnapshot) -> bool {
+    fn cut_since(&self, threads: &ThreadSet, taken: CutSnapshot) -> bool {
         if threads.is_empty() {
             // Nothing to invalidate: a thread-free entry (pure computation) cannot
             // be raced by a cut at all.
@@ -2089,47 +2275,42 @@ impl CacheState {
         self.cuts
             .iter()
             .rev()
-            .take_while(|(_, seq)| *seq > taken.0)
-            .any(|(thread, _)| threads.contains(thread))
+            .take_while(|logged| logged.seq > taken.0)
+            .any(|logged| Self::logged_in(threads, logged))
     }
 
-    /// Forget the generations of threads no resident entry depends on.
+    /// Forget the last cut of every thread no set holds.
     ///
-    /// The generation map is keyed by thread NAME, and a name can derive from caller
-    /// input (a mutating verb auto-cuts a thread named after its target), so it is
-    /// the same exhaustion vector as the entry map with a different key. Forgetting
-    /// is safe exactly when nothing pins the thread: a generation number is only ever
-    /// compared against an entry's pin, so a thread nobody pins can start again from
-    /// zero without making any entry look fresher than it is. Pins are taken under
-    /// this same lock, so no in-flight request can pin across a sweep — and the race
-    /// check reads the cut log, not this map.
+    /// The map is keyed by thread, and a thread name can derive from caller input (a
+    /// mutating verb auto-cuts a thread named after its target), so it is the same
+    /// exhaustion vector as the entry map with a different key. Forgetting is safe
+    /// exactly when no SET holds the thread (ledger #4581): a last cut is only ever
+    /// compared for a member of a resident entry's set, and every set holds a handle on
+    /// each of its members, so a thread no live handle names is one no entry, in-flight
+    /// request or held representation can contain. A set that takes the name later is
+    /// stored valid after every cut forgotten here; the race check reads the cut log, not
+    /// this map. Liveness is the process-wide table's, never another cache's: this map
+    /// holds its handles weakly.
     ///
-    /// The sweep costs one pass over every resident edge. When the threads still
-    /// pinned alone exceed the base watermark, a sweep cannot bring the map under it,
-    /// so the next sweep waits until the map holds twice what this one kept (ledger
-    /// #707). Without that, every store repeated the pass and shrank nothing: 1.85 ms
-    /// a store under the lock at 4096 entries of 8 cut threads, against 0.3 µs.
-    fn sweep_generations(&mut self, max_entries: usize) {
+    /// The sweep costs one pass over the map, not over the entries' threads. When the
+    /// threads still held alone exceed the base watermark, a sweep cannot bring the map
+    /// under it, so the next sweep waits until the map holds twice what this one kept
+    /// (ledger #707).
+    fn sweep_last_cuts(&mut self, max_entries: usize) {
         let watermark = max_entries.saturating_mul(2).max(1024).max(self.sweep_at);
-        if self.generations.len() <= watermark {
+        if self.last_cut.len() <= watermark {
             return;
         }
         #[cfg(test)]
         {
             self.sweeps += 1;
         }
-        let live: HashSet<Thread> = self
-            .entries
-            .values()
-            .flat_map(|entry| entry.edges.iter().map(|(thread, _)| thread.clone()))
-            .chain(
-                self.failures
-                    .values()
-                    .flat_map(|slot| slot.edges.iter().map(|(thread, _)| thread.clone())),
-            )
-            .collect();
-        self.generations.retain(|thread, _| live.contains(thread));
-        self.sweep_at = self.generations.len().saturating_mul(2);
+        // The handle as of the last cut answers first; a thread no set held then may be
+        // held now (an entry stored after the cut), so a dead one is looked up by name.
+        self.last_cut.retain(|thread, last| {
+            last.handle.strong_count() > 0 || lookup(thread.as_str()).is_some()
+        });
+        self.sweep_at = self.last_cut.len().saturating_mul(2);
     }
 }
 
@@ -2170,7 +2351,7 @@ mod tests {
                 cache.snapshot(),
                 None,
                 Some(&up),
-                0,
+                DepthFacts::ISSUED_NOTHING,
                 crate::constraint::NO_ROW,
             )
             .unwrap();
@@ -2237,6 +2418,174 @@ mod tests {
             ),
             "cuts it can no longer see must be assumed hostile"
         );
+    }
+
+    /// An entry that outlives the cut log (more cuts since its store than `CUT_LOG`
+    /// retains) is judged by its own threads' last cuts instead (ledger #4581), and still
+    /// served exactly while none of them was cut.
+    #[test]
+    fn an_entry_older_than_the_cut_log_is_judged_by_its_threads() {
+        let cache = ReprCache::default();
+        assert!(cache.store(
+            key(1),
+            "urn:test:a".into(),
+            threaded(8, "urn:data:state"),
+            cache.snapshot(),
+            None
+        ));
+        for n in 0..(CUT_LOG + 10) {
+            cache.cut(Thread::new(format!("urn:data:other:{n}")));
+        }
+        assert!(cache.probe(&key(1), None), "nothing it hangs from was cut");
+        assert!(cache.get(&key(1), None).is_some(), "and a hit serves it");
+        cache.cut(Thread::new("urn:data:state"));
+        assert!(
+            !cache.probe(&key(1), None),
+            "its own thread's cut still reaches it"
+        );
+    }
+
+    /// The cut log holds a cut thread weakly. When nothing held the thread, its handle
+    /// dies once the sweep forgets its last cut, and a set interning the name afterwards
+    /// gets a NEW id. A store raced by that cut must still be declined: the log matches
+    /// a dead handle by name (ledger #4581).
+    #[test]
+    fn a_logged_cut_whose_handle_died_still_races_a_store_by_name() {
+        let cache = ReprCache::new(Arc::new(Lru::with_bound(CacheBound::new(4, 1 << 20))));
+        let taken = cache.snapshot();
+        let old = crate::thread_set::intern("urn:data:raced").id();
+        cache.cut(Thread::new("urn:data:raced"));
+        for n in 0..1_100 {
+            cache.cut(Thread::new(format!("urn:data:noise:{n}")));
+        }
+        // A store runs the sweep: nothing holds `urn:data:raced`, so it is forgotten.
+        assert!(cache.store(key(2), "urn:test:b".into(), repr(8), cache.snapshot(), None));
+        assert!(crate::thread_set::lookup("urn:data:raced").is_none());
+        let answer = threaded(8, "urn:data:raced");
+        assert_ne!(crate::thread_set::intern("urn:data:raced").id(), old);
+        assert!(
+            !cache.store(key(1), "urn:test:a".into(), answer, taken, None),
+            "a cut after the snapshot declines the store, whatever id the name has now"
+        );
+    }
+
+    /// The admission rule by depth (ledger #3792, #4581), at a budget of 4. Off: served
+    /// where `at + δ ≤ 4`. On: a clean entry at any depth, one that is not clean only at
+    /// the depth it was computed at, and an entry stored through the public `store` is
+    /// clean. The same rule for a cached failure, which carries its own clean bit.
+    #[test]
+    fn clean_reuse_admits_a_clean_entry_anywhere_and_any_other_only_at_its_own_depth() {
+        const MAX: u32 = 4;
+        let on = |at: u32| Admit {
+            room: MAX - at,
+            at,
+            clean_reuse: true,
+        };
+        let off = |at: u32| Admit {
+            room: MAX - at,
+            at,
+            clean_reuse: false,
+        };
+        let cache = ReprCache::default();
+        let store = |k: u8, depth: DepthFacts| {
+            cache
+                .store_outcome(
+                    key(k),
+                    format!("urn:test:{k}"),
+                    &repr(8).into_body(),
+                    cache.snapshot(),
+                    None,
+                    None,
+                    depth,
+                    crate::constraint::NO_ROW,
+                )
+                .unwrap();
+        };
+        let hit = |k: u8, admit: Admit| {
+            cache
+                .get_or_offer(&key(k), None, true, None, &mut None, admit)
+                .map(|(_, consumed, _, clean)| (consumed, clean))
+        };
+        store(
+            1,
+            DepthFacts {
+                consumed: 5,
+                at: 0,
+                clean: true,
+            },
+        );
+        store(
+            2,
+            DepthFacts {
+                consumed: 5,
+                at: 2,
+                clean: false,
+            },
+        );
+        assert!(cache.store(key(3), "urn:test:3".into(), repr(8), cache.snapshot(), None));
+
+        assert_eq!(hit(1, off(0)), None, "0 + 5 > 4: today's rule refuses it");
+        for at in 0..=MAX {
+            assert_eq!(
+                hit(1, on(at)),
+                Some((5, true)),
+                "clean: served at depth {at}"
+            );
+            assert_eq!(hit(3, on(at)), Some((0, true)), "the public store is clean");
+        }
+        assert_eq!(
+            hit(2, on(2)),
+            Some((5, false)),
+            "unclean: served at its own depth"
+        );
+        for at in [0, 1, 3, 4] {
+            assert_eq!(hit(2, on(at)), None, "unclean: a miss at depth {at}");
+        }
+        assert_eq!(hit(2, off(2)), None, "off, 2 + 5 > 4");
+
+        let now = Some(Time::from_millis(1));
+        let until = Time::from_millis(100);
+        let fail = |k: u8, depth: DepthFacts| {
+            cache
+                .store_failure(
+                    key(k),
+                    format!("urn:test:{k}"),
+                    &Error::Conflict("no".into()),
+                    until,
+                    &BTreeSet::new(),
+                    cache.snapshot(),
+                    None,
+                    depth,
+                    crate::constraint::NO_ROW,
+                )
+                .unwrap();
+        };
+        fail(
+            10,
+            DepthFacts {
+                consumed: 5,
+                at: 0,
+                clean: true,
+            },
+        );
+        fail(
+            11,
+            DepthFacts {
+                consumed: 5,
+                at: 2,
+                clean: false,
+            },
+        );
+        let failed = |k: u8, admit: Admit| {
+            cache
+                .get_failure(&key(k), now, None, admit)
+                .map(|failure| failure.clean)
+        };
+        assert_eq!(failed(10, off(0)), None);
+        assert_eq!(failed(10, on(4)), Some(true));
+        assert_eq!(failed(11, on(2)), Some(false));
+        assert_eq!(failed(11, on(1)), None);
+        assert_eq!(failed(11, on(3)), None);
     }
 
     #[test]
@@ -2677,7 +3026,7 @@ mod tests {
         assert!(cache.store(key(1), "a".into(), validated(), cache.snapshot(), None));
         let mut offer = None;
         assert!(cache
-            .get_or_offer(&key(1), later, true, None, &mut offer, u32::MAX)
+            .get_or_offer(&key(1), later, true, None, &mut offer, Admit::ANYWHERE)
             .is_none());
         assert!(offer.is_some());
         assert_eq!(cache.evictions(), 0, "offering retains the entry");
@@ -2686,7 +3035,7 @@ mod tests {
         assert_eq!(cache.evictions(), 1);
         assert!(cache.store(key(1), "a".into(), validated(), cache.snapshot(), None));
         assert!(cache
-            .get_or_offer(&key(1), later, true, None, &mut offer, u32::MAX)
+            .get_or_offer(&key(1), later, true, None, &mut offer, Admit::ANYWHERE)
             .is_none());
         assert!(cache.store(key(1), "a".into(), repr(8), cache.snapshot(), None));
         cache.discard(&key(1), &offer);
@@ -2859,6 +3208,29 @@ mod tests {
         assert_eq!(rows[0], ("urn:data:pinned".to_string(), 1));
         // …and the entry that pins it is still valid, which is what makes it safe.
         assert!(cache.probe(&key(1), None));
+    }
+
+    /// Two caches in one process that cut the same names must each still forget them
+    /// (ledger #4581). Interned handles are process-wide, so a last-cut table that held
+    /// them strongly kept every name the OTHER cache had cut alive, and neither sweep
+    /// could ever forget one: the exhaustion the sweep exists to stop.
+    #[test]
+    fn a_sweep_is_not_held_up_by_another_cache_cutting_the_same_names() {
+        let a = ReprCache::new(Arc::new(Lru::with_bound(CacheBound::new(4, 1 << 20))));
+        let b = ReprCache::new(Arc::new(Lru::with_bound(CacheBound::new(4, 1 << 20))));
+        for n in 0..2100 {
+            let name = format!("urn:data:shared-flood:{n}");
+            a.cut(Thread::new(name.clone()));
+            b.cut(Thread::new(name));
+        }
+        assert!(a.store(key(1), "a".into(), repr(8), a.snapshot(), None));
+        assert!(b.store(key(1), "b".into(), repr(8), b.snapshot(), None));
+        assert!(
+            a.generation_rows().is_empty() && b.generation_rows().is_empty(),
+            "each sweep forgets what no set holds: {} and {} kept",
+            a.generation_rows().len(),
+            b.generation_rows().len()
+        );
     }
 
     #[test]

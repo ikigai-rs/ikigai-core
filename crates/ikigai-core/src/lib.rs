@@ -149,6 +149,7 @@ mod spill;
 pub mod stream;
 #[cfg(feature = "testkit")]
 pub mod testkit;
+mod thread_set;
 mod topology;
 mod uncached;
 mod verb;

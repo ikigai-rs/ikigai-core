@@ -847,6 +847,10 @@ pub struct Kernel {
     /// [`with_max_depth`](Self::with_max_depth) for what it does and does not
     /// bound.
     max_depth: u32,
+    /// Whether a CLEAN cached answer is reused at any depth within the budget, not only
+    /// where its depth consumed still fits (ledger #4581); see
+    /// [`with_clean_reuse`](Self::with_clean_reuse). Off by default.
+    clean_reuse: bool,
     /// The longest a failure with a stated expiry is cached for (ledger #2657); see
     /// [`with_failure_ceiling`](Self::with_failure_ceiling).
     failure_ceiling: std::time::Duration,
@@ -2101,6 +2105,7 @@ impl Kernel {
             aliases: None,
             subclass_closure: BTreeMap::new(),
             max_depth: DEFAULT_MAX_DEPTH,
+            clean_reuse: false,
             failure_ceiling: DEFAULT_FAILURE_CEILING,
             retry: None,
             memory: crate::run::MemoryLimits::default(),
@@ -2997,6 +3002,11 @@ impl Kernel {
     /// that swallows one and returns a cacheable fallback is forced uncacheable,
     /// so a refusal at the bound is never served to a shallower request.
     ///
+    /// A cached answer records the depth its computation consumed, δ (ledger #3792). By
+    /// default it is served at depth `n` only where `n + δ ≤ max_depth`, so a warm cache
+    /// needs the same budget a cold evaluation does. [`with_clean_reuse`](Self::with_clean_reuse)
+    /// relaxes that for answers whose computation met no refusal.
+    ///
     /// ```
     /// use std::sync::Arc;
     /// use futures::executor::block_on;
@@ -3024,6 +3034,76 @@ impl Kernel {
     /// ```
     pub fn with_max_depth(mut self, max_depth: u32) -> Self {
         self.max_depth = max_depth;
+        self
+    }
+
+    /// Reuse a **clean** cached answer at any depth within the nesting budget (builder;
+    /// ledger #4581). **Off by default**, which keeps the rule of
+    /// [`with_max_depth`](Self::with_max_depth) exactly: an entry is served at depth `n`
+    /// only where `n + δ ≤ max_depth`.
+    ///
+    /// An answer is clean when no [`Error::DepthExceeded`] occurred anywhere in its
+    /// computation, including inside the computation of every cached entry it hit, and
+    /// whether or not an endpoint caught the refusal. With this on:
+    ///
+    /// - a clean entry is served at any depth `n ≤ max_depth`;
+    /// - an entry that is not clean is served only at the depth it was computed at;
+    /// - the budget check still comes first: a request deeper than `max_depth` is refused
+    ///   before the cache is consulted, so no stack goes deeper than the budget.
+    ///
+    /// So a warm cache can answer a request that a cold evaluation at the same budget
+    /// would refuse. The budget a chain needs drops to the depth of what is not yet
+    /// cached. δ is still recorded; it stays the depth a cold evaluation would need.
+    ///
+    /// What is not established, and why this is off by default: that a reused answer is
+    /// always what a fresh evaluation would give across requests. An endpoint that CATCHES
+    /// a `DepthExceeded` and answers anyway branches on depth, and with this on, whether a
+    /// sibling it reads is a refusal or a cached value depends on what is cached. Such an
+    /// answer is never stored (it is uncacheable, R4.5), but the answer itself can differ
+    /// with cache contents (`tests/clean_reuse.rs`).
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use futures::executor::block_on;
+    /// use ikigai_core::{
+    ///     AsyncFnEndpoint, Capability, EndpointSpace, Error, Iri, Kernel, ReprType,
+    ///     Representation, Request, UriTemplate, Verb,
+    /// };
+    ///
+    /// // `urn:chain:{n}` sources `urn:chain:{n-1}`, down to a leaf at 0: δ = n.
+    /// let level = || AsyncFnEndpoint::new("level", |inv| {
+    ///     let n: u32 = inv.bindings.get("n").unwrap().parse().unwrap();
+    ///     Box::pin(async move {
+    ///         if n == 0 {
+    ///             return Ok(Representation::new(ReprType::new("text/plain"), b"leaf".to_vec()).cacheable());
+    ///         }
+    ///         let below = Iri::parse(format!("urn:chain:{}", n - 1)).unwrap();
+    ///         Ok(inv.source(&below).await?.cacheable())
+    ///     })
+    /// });
+    /// let build = |clean_reuse: bool| {
+    ///     let space = EndpointSpace::new().bind(UriTemplate::parse("urn:chain:{n}").unwrap(), level());
+    ///     Kernel::new(Arc::new(space)).with_max_depth(2).with_clean_reuse(clean_reuse)
+    /// };
+    /// let source = |kernel: &Kernel, n: u32| {
+    ///     let target = Iri::parse(format!("urn:chain:{n}")).unwrap();
+    ///     block_on(kernel.issue(Request::new(Verb::Source, target), &Capability::root()))
+    /// };
+    /// // Built level by level, each request computes one level over a hit on the one below.
+    /// let reusing = build(true);
+    /// for n in 0..=10 {
+    ///     assert!(source(&reusing, n).is_ok());
+    /// }
+    /// // Off: level 3's hit on level 2 (δ = 2) at depth 1 does not fit a budget of 2, and
+    /// // the cold evaluation below it is refused.
+    /// let fitting = build(false);
+    /// for n in 0..=2 {
+    ///     assert!(source(&fitting, n).is_ok());
+    /// }
+    /// assert!(matches!(source(&fitting, 3), Err(Error::DepthExceeded { .. })));
+    /// ```
+    pub fn with_clean_reuse(mut self, clean_reuse: bool) -> Self {
+        self.clean_reuse = clean_reuse;
         self
     }
 
@@ -3413,8 +3493,14 @@ impl Kernel {
         // ★ A HIT ONLY WHERE IT FITS (ledger #3792): the budget left at this depth must
         // cover the depth the stored computation consumed, or a fresh evaluation would be
         // refused below and the entry is a miss here. Checked before this function is
-        // reached: `depth <= max_depth`.
-        let room = self.max_depth.saturating_sub(depth);
+        // reached: `depth <= max_depth`. With clean reuse on (ledger #4581), a CLEAN entry
+        // is served at any depth instead, and one that is not clean only at the depth it
+        // was computed at (`Admit`).
+        let admit = crate::cache::Admit {
+            room: self.max_depth.saturating_sub(depth),
+            at: depth,
+            clean_reuse: self.clean_reuse,
+        };
         let Hit {
             trace,
             request,
@@ -3437,7 +3523,7 @@ impl Kernel {
             })
         };
         if self.cache.has_failures() {
-            if let Some(cached) = self.cache.get_failure(&key, started, incoming, room) {
+            if let Some(cached) = self.cache.get_failure(&key, started, incoming, admit) {
                 if trace.is_some() {
                     let mut notes = vec![
                         (FAILED_NOTE.to_string(), cached.error.kind().to_string()),
@@ -3458,18 +3544,21 @@ impl Kernel {
                         threads: cached.threads,
                         failure_until: Some(cached.until),
                         reach: depth + cached.consumed,
+                        clean: cached.clean,
                     };
                 }
                 return Some(Err(cached.error));
             }
         }
-        let (cached, consumed, stored_row) = self
+        let (cached, consumed, stored_row, clean) = self
             .cache
-            .get_or_offer(&key, started, buffer, incoming, offer, room)?;
+            .get_or_offer(&key, started, buffer, incoming, offer, admit)?;
         // A hit at depth `d` for an entry that consumed δ reaches `d + δ`: what the
-        // issuing invocation's own δ counts (ledger #3792).
+        // issuing invocation's own δ counts (ledger #3792). And it is clean exactly when
+        // the stored computation was (ledger #4581).
         if let Some(failed) = failed {
             failed.reach = depth + consumed;
+            failed.clean = clean;
         }
         // A stored `Replay` is collected by a buffer caller under the run's pool,
         // admitted here only for such a hit: a buffer hit admits nothing.
@@ -3520,7 +3609,11 @@ impl Kernel {
                 &depended,
                 taken,
                 incoming,
-                depended.reach.saturating_sub(invocation.depth()),
+                crate::cache::DepthFacts {
+                    consumed: depended.reach.saturating_sub(invocation.depth()),
+                    at: invocation.depth(),
+                    clean: depended.clean,
+                },
                 row,
             );
         }
@@ -3546,7 +3639,7 @@ impl Kernel {
         depended: &Dependencies,
         taken: crate::cache::CutSnapshot,
         incoming: Option<&Provenance>,
-        consumed: u32,
+        depth: crate::cache::DepthFacts,
         row: u32,
     ) -> Option<Time> {
         let stated = stated?;
@@ -3599,7 +3692,7 @@ impl Kernel {
                 &threads,
                 taken,
                 incoming,
-                consumed,
+                depth,
                 row,
             )
             .ok()?;
@@ -4708,6 +4801,7 @@ impl Kernel {
         run: &'a crate::run::IssueContext,
         pool: &'a mut Option<crate::MemoryBudget>,
         reach: &'a mut u32,
+        clean: &'a mut bool,
     ) -> MetaAnswering<'a> {
         Box::pin(async move {
             // Selection-driven Meta: the renderer emits the endpoint's description in its
@@ -4761,6 +4855,7 @@ impl Kernel {
                         .transrept_meta(&description, &target, &policy, &invocation)
                         .await?;
                     *reach = invocation.reach();
+                    *clean = invocation.is_clean();
                     rendered
                 }
             };
@@ -4875,8 +4970,7 @@ impl Kernel {
                 }
             };
         let representation = if let Some(incoming) = &incoming {
-            let mut threads = representation.threads().clone();
-            threads.extend(incoming.threads.iter().cloned());
+            let threads = representation.thread_set().with_names(&incoming.threads);
             let expiry = representation.expiry.most_restrictive(incoming.expiry);
             representation.with_expiry(expiry).with_threads(threads)
         } else {
@@ -4901,8 +4995,9 @@ impl Kernel {
                 taken,
                 self.elapsed_since(started),
                 incoming.as_ref(),
-                // A kernel operation issues no sub-request: it consumes no depth.
-                0,
+                // A kernel operation issues no sub-request: it consumes no depth, and
+                // nothing in it can be refused for depth.
+                crate::cache::DepthFacts::ISSUED_NOTHING,
                 // Nor is it a constraint: introspection, not throughput.
                 crate::constraint::NO_ROW,
             ) {
@@ -5450,6 +5545,8 @@ impl Kernel {
         // The deepest level this computation reached, absolute (ledger #3792): its own
         // depth, raised by every sub-request it issued, a hit counting its entry's δ.
         let mut reach = depth;
+        // Whether no depth refusal occurred anywhere in this computation (ledger #4581).
+        let mut clean = true;
         let mut nothing_written = false;
         let representation = if request.verb == Verb::Meta {
             self.meta_answering(
@@ -5474,6 +5571,7 @@ impl Kernel {
                 &run,
                 &mut pool,
                 &mut reach,
+                &mut clean,
             )
             .await?
         } else {
@@ -5529,6 +5627,7 @@ impl Kernel {
             let representation = match endpoint.invoke_body(&invocation).await {
                 Ok(representation) => {
                     reach = invocation.reach();
+                    clean = invocation.is_clean();
                     representation
                 }
                 // ★ A FAILURE CARRIES ITS DEPENDENCIES (ledger #611). What this
@@ -5638,8 +5737,12 @@ impl Kernel {
             // Golden threads propagate too: the result depends on its own declared
             // threads plus those of every sub-resource it resolved, so cutting any
             // of them invalidates this composite.
-            let mut threads = representation.threads().clone();
-            threads.extend(invocation.dependency_threads());
+            //
+            // Shared, not copied (ledger #4581): a composite over one sub-request holds that
+            // child's set, and the union below and the target name each cost O(log S).
+            let mut threads = representation
+                .thread_set()
+                .union(&invocation.dependency_threads());
             // ★ THE DUAL OF THE AUTO-CUT. A cacheable answer to `Source` or `Exists`
             // hangs from the thread named after its own CANONICAL target — the very
             // name the mutating-verb cut below fires on — whether or not the
@@ -5670,7 +5773,7 @@ impl Kernel {
             // non-empty thread set — and sharing the set behind an `Arc`
             // (`repr.rs`) took all of it back, to 0–10 ns under main.
             if effective != Expiry::Always {
-                threads.insert(Thread::from(request.target.as_str()));
+                threads = threads.with_name(request.target.as_str());
             }
             // …and from the pipe: an upstream stage's provenance folds in the same
             // way, so a transform over a piped input is no more cacheable than that
@@ -5679,7 +5782,7 @@ impl Kernel {
             if let Some(incoming) = &incoming {
                 upstream = incoming.expiry;
                 effective = effective.most_restrictive(incoming.expiry);
-                threads.extend(incoming.threads.iter().cloned());
+                threads = threads.with_names(&incoming.threads);
             }
             // Every cause of an `Always`, not the first: an endpoint that declared
             // none AND joined a volatile source has two things to fix, and naming
@@ -5732,6 +5835,8 @@ impl Kernel {
         // only where `depth + consumed <= max_depth`. An answer of "still valid" to an
         // offer serves the offered computation's body, so it keeps that one's δ too.
         let consumed = (reach - depth).max(offer.as_ref().map_or(0, |offer| offer.consumed));
+        // …and is clean only if the offered computation was too (ledger #4581).
+        let clean = clean && offer.as_ref().is_none_or(|offer| offer.clean);
         // What this computation adds to its totals row (ledger #4096): set below once
         // the store has said whether it kept the answer, and why not.
         let mut tally = crate::constraint::Tally::row(row);
@@ -5776,7 +5881,11 @@ impl Kernel {
                     taken,
                     self.elapsed_since(started),
                     incoming.as_ref(),
-                    consumed,
+                    crate::cache::DepthFacts {
+                        consumed,
+                        at: depth,
+                        clean,
+                    },
                     row,
                 ) {
                     // Remember what the fingerprint meant, for the readout. Off the
@@ -5807,6 +5916,7 @@ impl Kernel {
         // How deep this computation went, for the invocation that issued it (ledger #3792).
         if let Some(failed) = failed {
             failed.reach = reach;
+            failed.clean = clean;
         }
 
         // Computed (not served from cache) — record after the invocation completes.

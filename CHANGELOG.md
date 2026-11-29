@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.4 (unreleased)
+## 0.5.5 (unreleased)
 
 A patch release: additive descriptions of fixed delegation grants in Meta and the catalog.
 A kernel with no grants serves the same descriptions as before.
@@ -19,7 +19,51 @@ A kernel with no grants serves the same descriptions as before.
   face writes one `ik:Delegation` node per door, `urn:ikigai:endpoint:{id}:delegation:{door}`.
   Needs a vocabulary publish and an `/ns` deploy.
 
-## 0.5.3 (unreleased)
+## 0.5.4 (2026-11-29)
+
+A patch release: how the kernel carries golden threads changes, and what they mean does not, and
+one additive builder. No public shape, wire or cache-key change, and no behavior change unless a
+host turns the new builder on.
+
+### Added
+
+- **`Kernel::with_clean_reuse(bool)`, off by default** (ledger #4581). Each cache entry (and each
+  cached failure) now records whether its computation was **clean** (no `DepthExceeded` anywhere
+  in it, a hit counting its entry's bit, a caught refusal counting too) and the depth it was
+  computed at. With the switch on, a clean entry is served at any depth within the nesting budget,
+  not only where `n + δ ≤ max_depth`, and one that is not clean only at its own depth; the budget
+  check still comes first. A chain of any height then builds under a small budget, one level per
+  request over a clean hit: on the chain benchmark, 32,000 levels under a budget of 8, at the same
+  per-request cost. Off, the rule is exactly today's. Two facts the switch rests on, pinned in
+  `tests/clean_reuse.rs`: every stored entry is clean today (a composite that catches a refusal
+  is uncacheable, R4.5), and with the switch on an answer that catches a refusal can depend on
+  what is cached, which is why it is off by default.
+
+### Changed
+
+- **Golden-thread sets are shared, not copied** (ledger #4581; `docs/design/golden-thread-cost.md`
+  §3.A). A cacheable answer carries the full closure of the threads beneath it, as before, but as
+  a persistent set of interned thread names behind an `Arc`: a composite over one sub-request
+  holds its child's set and adds its own name in O(log S) instead of copying all S. Names are
+  interned process-wide to never-reused 64-bit ids held by reference-counted handles, and the
+  table forgets a name only when nothing holds it, so a set outside the cache (an in-flight
+  request's, a held representation's) can never carry an id the table has forgotten. On the chain
+  benchmark (`examples/thread_chain.rs`) a stored miss at depth 8,000 goes from 1.52 ms to 41 µs.
+  `Representation::threads()` keeps its signature and meaning, built from the shared set the first
+  time it is asked for.
+- **A cache hit with nothing cut since its store is one comparison** (ledger #4581, the second
+  half of §3.A). An entry no longer pins one generation per thread: it records the cut sequence
+  it is valid at, and the generations table becomes each thread's last cut. A hit compares the
+  sequence; after cuts, it checks the cheaper of the cuts logged since (each a membership test)
+  and its own threads (each a lookup), then moves its sequence forward so the next hit is one
+  comparison again. A store no longer copies its threads into edges. On the chain benchmark a
+  stored miss is flat with depth (about 3.8 µs from 1,000 to 32,000 levels), and so is a hit after
+  a cut (about 0.6 µs, from 47 µs at 8,000). The cut log and the last-cut table hold each cut thread weakly,
+  and the sweep forgets a thread's last cut once no set holds it, a pass over the table instead of
+  over every entry's threads, never held up by another kernel in the process cutting the same
+  names. `urn:kernel:threads` still reports how many times each thread was cut.
+
+## 0.5.3 (2026-11-29)
 
 A patch release: one additive module in `ikigai-vocab`. No wire, cache-key or behavior change.
 
