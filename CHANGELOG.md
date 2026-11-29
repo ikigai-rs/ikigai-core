@@ -16,8 +16,17 @@ public shape, wire, cache-key or behavior change.
   request's, a held representation's) can never carry an id the table has forgotten. On the chain
   benchmark (`examples/thread_chain.rs`) a stored miss at depth 8,000 goes from 1.52 ms to 41 µs.
   `Representation::threads()` keeps its signature and meaning, built from the shared set the first
-  time it is asked for. Each cache entry still pins one generation per thread; that goes in the
-  next change.
+  time it is asked for.
+- **A cache hit with nothing cut since its store is one comparison** (ledger #4581, the second
+  half of §3.A). An entry no longer pins one generation per thread: it records the cut sequence
+  it is valid at, and the generations table becomes each thread's last cut. A hit compares the
+  sequence; after cuts, it checks the cheaper of the cuts logged since (each a membership test)
+  and its own threads (each a lookup), then moves its sequence forward so the next hit is one
+  comparison again. A store no longer copies its threads into edges. On the chain benchmark a
+  stored miss is flat with depth (about 3.8 µs from 1,000 to 32,000 levels), and so is a hit after
+  a cut (about 0.6 µs, from 47 µs at 8,000). The cut log holds each cut thread weakly and the
+  sweep forgets a thread's last cut once nothing else holds it, a pass over the table instead of
+  over every entry's threads. `urn:kernel:threads` still reports how many times each thread was cut.
 
 ## 0.5.3 (2026-11-29)
 
