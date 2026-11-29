@@ -524,11 +524,11 @@ chain's height. The cold unstored chain is refused at 8, as it must be.
 
 ## 8. Merging two sets built apart
 
-**Status:** proposed, 2026-11-29. A design spike after ledger #4581: nothing in core's behavior
-changes with this section. Its deliverables are this section, the benchmark
-`crates/ikigai-core/examples/thread_fan_in.rs` and two pins in `tests/thread_sets.rs` (§8.2.6). A
-prototype of the recommendation (§8.4) is on the branch `spike/thread-set-witness-prototype`,
-two commits over this one, and is not part of this change.
+**Status:** built, 2026-11-29 (ledger #4591), after a design spike that followed ledger #4581.
+The spike delivered this section, the benchmark `crates/ikigai-core/examples/thread_fan_in.rs`
+and two pins in `tests/thread_sets.rs` (§8.2.6). Its recommendation (§8.4), containment witnesses
+with a chain of bases, is now in `crates/ikigai-core/src/thread_set.rs`; §8.4 gives what was built
+and its measurements.
 
 After §7 a chain is flat, because each level adds one thread to one child's set. The open
 question was the other merge: a composite that reads two sub-answers whose sets were built
@@ -868,6 +868,35 @@ prototype's first rows ran warm (5.42 µs; an earlier run of the first commit ga
 `thread_set.rs` and its tests. There is no public shape change and no migration. It carries the
 benchmark's acceptance bar: the accumulators' per-request columns are flat, and the build column
 grows linearly.
+
+**Built** (ledger #4591, release 0.5.6). The prototype's two commits, made production code in
+`thread_set.rs`: the limits are the named constants `PARTS`, `BASES` and `DELTA` (six, six and
+sixteen), each with its reason, and the soundness and weak-handle invariants of §8.2.5 are stated
+at the code that upholds them. The unit tests check every step of three seeded random runs of
+4,000 unions and insertions against a `BTreeSet` oracle, and also check each result's canonical
+shape and, by upgrading in the test only, every fact its witness states. They count both kinds of
+shortcut. They also pin that every accumulator union after the first two is answered by a
+witness at strides 1, 3 and six, and that a witness keeps no dead set's names interned. The oracle
+composition and the race, sweep, accessor and eviction pins of `tests/thread_sets.rs` pass
+unchanged.
+
+Measured on the built code (`thread_fan_in`, one run, release, Apple silicon):
+
+| size | disjoint, interleaved | disjoint, contiguous | ladder, one order | ladder, crossed | accumulator | accumulator, build | accumulator, stride 3 |
+|-----:|----------------------:|---------------------:|------------------:|----------------:|------------:|-------------------:|---------------------:|
+| 1,000 | 58.3 µs | 3.19 µs | 8.45 µs | 7.28 µs | 9.80 µs | 10 ms | 16.1 µs |
+| 2,000 | 120 µs | 3.49 µs | 5.69 µs | 5.51 µs | 8.37 µs | 15 ms | 16.4 µs |
+| 4,000 | 276 µs | 4.17 µs | 5.42 µs | 5.42 µs | 7.82 µs | 32 ms | 15.9 µs |
+| 8,000 | 606 µs | 3.81 µs | 5.54 µs | 5.32 µs | 8.36 µs | 64 ms | 16.4 µs |
+| 16,000 | 1.26 ms | 4.30 µs | 5.20 µs | 5.53 µs | 8.16 µs | 130 ms | 15.2 µs |
+
+Against 0.5.5 in the same session (2,000 to 8,000; 0.5.5 has no witnesses): the accumulator was
+58.7 to 269 µs a request and its build 63 to 967 ms, the stride-3 one 94.4 to 517 µs. The ladders
+were 4.78 to 5.29 µs, so carrying witnesses costs them 5 to 19%, within the 10 to 20% §8.3
+expected. `thread_chain` (stored miss, hit after a cut): 4.10 µs and 0.58 µs at 8,000 levels
+against 3.94 µs and 0.61 µs, a 4% miss cost, under the 5 to 10% expected; 7.34 µs and 1.12 µs
+at 1,000 levels against 8.13 µs and 1.32 µs, where the first rows run warm and the difference
+is noise.
 
 Keep the cone (§8.2.6) as the structural next step. It holds, removes every merge, and its
 acceptance pins are in place with this change. It costs a rewrite of §7.2 and an O(cone) cut, so
