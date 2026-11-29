@@ -38,9 +38,8 @@ THREAD_CHAIN_DEPTHS=1000,2000,4000,8000,16000,32000 \
 What the table shows:
 
 - **A miss costs about 170 to 205 ns per thread it carries.** That is linear in depth, from
-  172 µs at 1,000 levels to 6.6 ms at 32,000. The item measured about 190 ns on an M5 Max
-  (3.2 to 3.3 ms at 32,000). The slope is the same, and the absolute numbers differ by
-  machine and by cache bound.
+  172 µs at 1,000 levels to 6.6 ms at 32,000. Both measurements are linear, but the slopes
+  are not the same (§1.2).
 - **Depth alone costs nothing.** Unstored answers carry no threads (an `Always` answer gets no
   thread of its own name, §2), and each invocation costs about 1.1 µs at every depth.
 - **A hit is linear too, once anything has been cut.** Before any cut the generations table
@@ -60,6 +59,42 @@ The memory figure in the item (235 million thread memberships across 24,582 entr
 arithmetic follows from §2: each entry holds its own copy of its closure, so total memory
 is the sum of the closure sizes, which is quadratic in a chain and worse under fan-in. The
 benchmark keeps its memory bounded on purpose (64 entries × depth edges).
+
+### 1.2 The slope is about twice the item's
+
+The item's own figures imply about 74 to 92 ns per thread at 1,000 levels and 100 to 103 ns
+at 32,000 (3.2 to 3.3 ms). The 190 ns it states does not follow from its numbers. This
+benchmark measures about 170 ns at 1,000 levels and 205 ns at 32,000, which is 1.7 to 2
+times the implied slope. It is close to the stated 190 ns, but that is not a reason to
+treat the two as the same.
+
+Two causes the shape of this benchmark could add were measured and ruled out. Both
+variants were one-line edits to the example, run on the same machine and not committed:
+
+| depth | as committed | fresh answer | cache bound 2^20 |
+|------:|-------------:|-------------:|-----------------:|
+| 1,000 | 172 µs | 168 µs | 156 µs |
+| 2,000 | 348 µs | 327 µs | 316 µs |
+| 4,000 | 678 µs | 690 µs | 656 µs |
+| 8,000 | 1.44 ms | 1.45 ms | not run |
+
+- **The pass-through shape is not the cause.** Each level here passes its child's
+  representation through, so `kernel.rs` (around line 5636) clones the child's S threads
+  as the answer's own and then unions S duplicates from `dependency_threads()`. The "fresh
+  answer" variant returns a new `Representation` with no threads of its own instead
+  (`let _ = child; Representation::new(.., b"level".to_vec())`). It costs the same within
+  noise: inserting a duplicate into a `BTreeSet` only searches, and the remaining copies
+  (the sub-request record, `dependency_threads()` and the store's edges) are the same in
+  both shapes.
+- **Eviction is a small part.** At a bound of 64 entries, every store evicts an entry and
+  frees its S edges. With the bound raised so that nothing is evicted, a miss is about 7%
+  cheaper.
+
+What remains is what this benchmark cannot see: the item's harness (its endpoint shape,
+its thread names, and whether its "per request" included the build), and the machine (an
+M5 Pro here, an M5 Max there). The gap does not change anything below. Either slope is
+linear in S, the profile is the same copies, and every option is judged by its asymptotic
+cost, not by its constant.
 
 ## 2. How invalidation works today
 
@@ -124,8 +159,9 @@ These are the invariants that must survive. The tests in §5 check each of them.
 - **C4 (no policy makes a cut entry serve).** Eviction and admission (`CachePolicy`) may
   drop entries freely. Dropping one must never stop a cut from reaching its dependents.
 - **C5 (observability).** `urn:kernel:cache`'s thread readout (`cache_graph.rs`),
-  `dependents_at` and the cut listeners (`listen.rs`, `cut_with`) must still name every
-  dependent of a cut.
+  `dependents_at` and the cut listeners must still name every dependent of a cut. The
+  listeners are registered in `listen.rs`; the dependents they are handed come from
+  `ReprCache::cut_with` in `cache.rs` (around line 1768), through `dependents_before`.
 - **C6 (public shapes).** `Representation::threads() -> &BTreeSet<Thread>`,
   `Provenance::threads`, and `CacheEntry::edges: Vec<(Thread, u64)>` are public (the 0.1.112
   shape, #2261). A change either keeps their meaning (the full closure) or is a breaking
@@ -149,10 +185,15 @@ are equivalent, because a generation moves exactly when a cut is recorded.
   each request costs O(log S) instead of O(S). `dependency_threads()` becomes an `Arc`
   clone, and the store keeps the `Arc` instead of building a `Vec`.
 - **Hits.** An entry is valid iff no thread in its set was cut after `s_e`. If the global
-  sequence still equals `s_e`, the hit is O(1). Otherwise the check walks whichever is
-  smaller: the cuts in the log since `s_e`, each tested for membership in O(log S), or the
-  set, each id tested against `last_cut`. On a host where few cuts happen between reads,
-  that is a handful of lookups instead of S.
+  sequence still equals `s_e`, the hit is O(1). Otherwise, when `s_e >= horizon` (every cut
+  since the store is still in the bounded log), the check walks whichever is smaller: the
+  cuts in the log since `s_e`, each tested for membership in O(log S), or the set, each id
+  tested against `last_cut`. When `s_e < horizon`, the log has forgotten some of those
+  cuts, so only the set walk is available: O(S), as today. On a host where few cuts happen
+  between reads, that is a handful of lookups instead of S. An entry that outlives 4,096
+  cuts (`CUT_LOG`) would pay S at every hit, unless a set walk that finds nothing cut
+  advances `s_e` to the current sequence. That is sound under the cache lock, because the
+  walk has just shown that no thread in the set was cut up to that sequence.
 - **Memory.** Chain-shaped dependencies share almost everything: O(D log D) in total instead
   of O(D²). Fan-in of large *overlapping* sets that were built separately shares less,
   because a persistent union cannot recognize equal subtrees it did not create. The 28 GB
@@ -160,16 +201,39 @@ are equivalent, because a generation moves exactly when a cut is recorded.
   `u32` instead of a cloned `String` plus a `u64`), not asymptotically.
 - **Invariants.** None change. Every entry still carries its full closure, now shared. C1
   holds by construction, since the set is the same set. C2 is the same membership test
-  against the same log. C3 is unchanged: a name interns to the same id. C4 is unaffected,
+  against the same log. C3 is unchanged, *provided* a name interns to the same id for as
+  long as any set holds it (the intern table's lifetime, below). C4 is unaffected,
   because entries are still independent. For C5, listeners and the readout iterate a set
   as before.
 - **What it costs.** C6 is the friction. `threads()` returns `&BTreeSet<Thread>`, so either
   the representation materializes a `BTreeSet` lazily (a `OnceLock` on `Facts`, paid only by
   callers of the public accessor) or the accessor moves to an iterator in a breaking
   release. `CacheEntry::edges` is built on demand for the public `get`, where it costs what
-  it costs today. The interning table must be swept like `generations` is today, and an id
-  must never be reused while any set holds it, which is what the existing sweep already
-  computes.
+  it costs today. The interning table is the harder part, covered next.
+- **The intern table's lifetime.** The table has to be bounded, because names derive from
+  caller input (the same exhaustion vector `sweep_generations` guards against). It is
+  *not* safe to sweep it by the existing liveness rule. That rule counts only resident
+  entries' edges. It is safe today only because the two checks that see thread sets
+  outside the cache compare thread *names*: the race check (`cut_since` walks the cut log
+  by name) and piped provenance (a `Provenance`'s names, read when it is piped in). With
+  ids, a set outside the cache can carry an id the sweep has forgotten. That set may be
+  an in-flight request's dependency set, or a `Representation` a caller holds and later
+  pipes in. A later cut of that name interns it afresh under a *new* id, and the old set
+  never matches it. The dependent misses the cut (a lost cut, breaking C1 and C2), and it
+  is served without any error.
+
+  So the table must not forget an id while *any* set references it, including in-flight
+  sets, `Representation`s and `Provenance` outside the cache. The mechanism this note
+  proposes is **reference-counted handles with a weak intern table**. A set holds
+  `Arc<Interned { id, name }>` handles. The table maps a name to a `Weak<Interned>`. Ids
+  come from a 64-bit counter that is never reused. Interning a name upgrades the weak
+  handle if any set still holds it, and a name gets a new id only when no set anywhere can
+  hold the old one. The table drops a name when its weak handle is dead, and `last_cut` and
+  the cut log stay keyed by *name*. A cut of a name with no live handle then needs no id at
+  all, because no set can contain it. A log walk resolves each logged name through the
+  table before testing membership, and a dead handle means "no set holds it". The
+  alternative, keeping every id for the life of the process, is unbounded and is rejected
+  for the same reason the generation sweep exists.
 
 ### 3.B One edge per cached dependency (a DAG)
 
@@ -227,9 +291,45 @@ time. Validity stays lazy and per entry, with O(own) edges.
   that is acceptable. A cut-storm is the new failure mode: a leaf read by everything cuts
   everything in one call, and does so under the cache lock. C6: `threads()` stops meaning
   the closure, as in B.
+- **Name-level propagation over-cuts, which breaks C1's "no more".** A `CacheKey` is the
+  request's content-addressed id (its target with its arguments), a capability
+  fingerprint and a scope fingerprint (`cache.rs`, around line 118). The index, though, is
+  keyed by name. A derived cut of B is a cut of thread B, so it drops *every*
+  entry of B under every capability and argument set, including entries that never read
+  T. Today a cut of T drops only the entries whose own closure holds T. Keeping C1 exact
+  would mean keying the index by `CacheKey` rather than name, and that is 3.B's
+  entry-level graph, with 3.B's eviction coupling. Accepting the over-cut is a weakening of
+  the contract (R4.1) that would have to be stated, not an implementation detail.
+- **Derived cuts look like writes.** Each derived cut of B goes through `record_cut` and
+  so reaches `cut_with`. Every cut listener whose spec matches B then sees a cut of B, and
+  `dependents_at` reports it, although nothing wrote B. A listener that treats a cut as
+  "B was written" (a change feed, a replication hook) now fires for every read-dependency
+  of B as well. Derived cuts would need to be marked, or delivered only to listeners that
+  ask for them, and C5's readout would need to say which cuts were derived.
+- **A watcher's cut of a declared external thread must enter the index.** A watcher cuts a
+  name such as `file:///etc/x` that is not any endpoint's canonical name; an endpoint
+  declared it with `depends_on`. Under 3.C, the declaring entry keeps that thread as one
+  of its own edges, so the entry itself is dropped. Its parents, though, hang only from
+  their own names. They are reached only if the declaring entry's store also records
+  `file:///etc/x → declaring name` in the index. The same holds for every thread an entry
+  carries that is not a child's name: declared threads, the threads a miss or a cached
+  failure carried, and piped provenance. Each of them becomes an index edge to the
+  storing name, or the parents miss the cut.
+- **Cycles.** The name graph can be cyclic even though no single request recurses. A
+  sources B under one argument set and B sources A under another, or a name reads itself
+  under a different scope. Propagation must be a traversal with a visited set, cutting
+  each name at most once per original cut. A naive recursive walk would loop under the
+  cache lock.
+- **The cut log fills.** A cut that reaches k names uses k of `CUT_LOG`'s 4,096 slots. A
+  wide cut pushes `horizon` past the snapshots of requests in flight, and each of those
+  stores is then declined (`cut_since` answers "yes" below the horizon). That is safe, but
+  a cut-storm becomes a cache-wide store outage as well as a recomputation.
 - **Verdict.** This is the only option that is asymptotically right for fan-in, and the only
   one that fixes the 28 GB case. It also moves the most correctness into new bookkeeping
-  that every cut depends on. It is not recommended as the first step (§4).
+  that every cut depends on. As specified, at name level, it also over-cuts (C1's "no
+  more"), and it turns read dependencies into cuts that listeners see as writes. It is
+  not recommended as the first step (§4). If it is ever built, the index is keyed by
+  `CacheKey` or the over-cut is written into R4.1.
 
 ### 3.D Not options, but noted
 
@@ -244,13 +344,20 @@ time. Validity stays lazy and per entry, with O(own) edges.
 last-cut sequence.** Defer 3.C until a real workload shows fan-in at a scale where 3.A's
 constant factor is not enough.
 
+The review of this note (ledger #4578, on PR 383) corrected 3.A's intern-table lifetime and
+added the over-cut, derived-cut, external-thread and cycle costs to 3.C. Neither change
+alters the direction. The first makes 3.A's first PR somewhat larger (handles and a weak
+table instead of a plain sweep). The second makes 3.C costlier than this note first said.
+
 The reasons, in order:
 
 1. **It cannot change the cut set.** Every entry carries exactly the set it carries today,
    only shared. Correctness is "the set is the same set", which a differential test can
    check directly (§5). 3.B and 3.C both replace "each entry knows its closure" with a
    structure that must be complete for a cut to reach anything. That is the property every
-   module's caching rests on, and it is the riskiest thing to rebuild in core.
+   module's caching rests on, and it is the riskiest thing to rebuild in core. 3.C at
+   name level also drops more than today, so it would change the cut set even if built
+   correctly.
 2. **It removes the measured cost in the measured shape.** The chain is a per-request O(S)
    copy, about 175 ns × S. Under 3.A that becomes O(log S) per merge and an `Arc` clone per
    completion and store. A hit becomes O(1) when nothing was cut since the store, and
@@ -263,15 +370,23 @@ is in three places:
 
 - the public accessors (C6): keep `threads()` and `CacheEntry::edges` with their meaning,
   materialized on demand, so a module recompiles unchanged;
-- the intern table's lifetime: an id reused while a set still holds it would alias two
-  names, which is a silent wrong hit. Sweep ids only by the existing liveness rule and never
-  recycle within a process;
+- the intern table's lifetime. Two failures are silent. An id reused while a set still holds
+  it aliases two names, so a cut of one drops dependents of the other and a cut of the
+  other is missed. An id forgotten while a set *outside the cache* still holds it (an
+  in-flight request's set, or a held `Representation` or `Provenance` that is piped in
+  later) makes a later cut of that name miss the dependent. The existing liveness rule
+  counts only resident entries, so it is not enough. Ids come from a counter that never
+  repeats, sets hold reference-counted handles, the table holds weak ones and forgets a
+  name only when no handle is alive, and `last_cut` and the cut log stay keyed by name
+  (§3.A);
 - the move from generations to last-cut sequences: equivalent in principle, but `cut_since`,
   `sweep_generations`, cached failures, revalidation and the `CUT_LOG` horizon all read
   generations today, and each needs porting under its existing pins.
 
 Land it in two PRs. First, interning and the `Arc`-shared set with the *same* per-entry
-`(id, generation)` edges: the copies go, the edges stay, and the risk is low. Second, the
+`(id, generation)` edges: the copies go and the edges stay. The intern table's lifetime
+(handles, weak table, name-keyed log) belongs in this first PR, because the first set that
+holds an id outside the cache already needs it. Second, the
 last-cut validity, which is what makes hits O(1). Re-run this benchmark after each.
 
 ## 5. What would prove the cut set is unchanged
@@ -288,6 +403,19 @@ last-cut validity, which is what makes hits O(1). Re-run this benchmark after ea
   "no more, no less".
 - **Race pins on the new path.** A cut of a leaf thread between snapshot and store declines
   the store (R4.2), at depth 1 and at depth 1,000.
+- **Sets held across a sweep (new).** These pins guard the intern table's lifetime (§3.A).
+  - *Piped provenance held across a sweep is still cut.* Resolve a cacheable answer that
+    depends on T and keep its `Representation` outside the cache. Evict its entry, so that
+    no resident entry pins T, then force a sweep by cutting more distinct unrelated names
+    than the watermark. Cut T, then issue a request that pipes the held representation in.
+    The composite must carry T, a store whose snapshot predates the cut of T must be
+    declined, and a later cut of T must drop the stored composite.
+  - *An in-flight set held across a sweep is still cut.* A request reads a child that
+    depends on T and then waits on a gate. While it waits, evict the child, force a sweep
+    and cut T. Release the gate: the store must be declined.
+  - Both can be written against today's code, where they are expected to pass because the
+    checks compare names. Neither was written or run in this spike. Landing them *before*
+    the migration makes them regression pins, not only tests of the new code.
 - **A pin per public accessor.** `threads()`, `Provenance::threads` and `CacheEntry::edges`
   read the same sets before and after.
 - **The benchmark itself, as the before and after.** The acceptance bar is a stored miss that
