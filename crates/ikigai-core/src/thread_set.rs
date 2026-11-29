@@ -24,6 +24,13 @@
 //!   operands share (`Arc::ptr_eq`), so a union of two sets derived from a common one costs
 //!   the difference, not the size.
 //!
+//! - **Witnesses** (`docs/design/golden-thread-cost.md` §8, a PROTOTYPE). The result of a
+//!   top-level union or insertion remembers, by address, a few sets it is known to contain and
+//!   a set it is a small delta over. A union asks them first: an operand known to contain the
+//!   other is the answer, and an operand known to contain the other's basis needs only the
+//!   other's delta. That is what an accumulator needs, whose new input holds members it
+//!   already has but none of its nodes. The witness is never read for membership.
+//!
 //! Correctness rests on one rule: **a set holds a handle for every member**, so any name a
 //! live set contains interns to that set's id. Membership by name is then "intern the name
 //! and test the id", and a cut log that holds the handles of the names it records tests
@@ -143,6 +150,34 @@ struct Node {
     len: usize,
     left: ThreadSet,
     right: ThreadSet,
+    /// What is known about how the set rooted here was made, when it was the result of a
+    /// top-level union or insertion. Only ever a shortcut: never consulted for membership.
+    witness: Option<Box<Witness>>,
+}
+
+/// How many known subsets a set remembers.
+const PARTS: usize = 6;
+
+/// The most members a basis delta holds.
+const DELTA: usize = 8;
+
+/// Facts about a set that are true by construction, because sets are immutable: the sets it
+/// is known to contain, and a basis it is known to be a small delta over. A `Weak` is never
+/// upgraded here, only compared by address: holding it keeps its allocation, so no other set
+/// can ever have that address, and the fact it records stays true whether or not the set it
+/// names is still alive.
+#[derive(Debug, Default)]
+struct Witness {
+    /// Sets this one contains.
+    parts: Vec<Weak<Node>>,
+    /// This set is exactly `basis ∪ delta`.
+    basis: Option<(Weak<Node>, Vec<Handle>)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many unions this thread answered from witnesses.
+    static SHORTCUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A persistent set of golden threads, shared by reference: cloning it is one atomic
@@ -164,7 +199,123 @@ impl ThreadSet {
             len,
             left,
             right,
+            witness: None,
         })))
+    }
+
+    /// The address this set's root lives at, if it has one.
+    fn addr(&self) -> Option<*const Node> {
+        self.0.as_ref().map(Arc::as_ptr)
+    }
+
+    fn witness(&self) -> Option<&Witness> {
+        self.0.as_ref().and_then(|node| node.witness.as_deref())
+    }
+
+    /// Whether this set is known to contain the set at `addr` (itself included).
+    fn knows(&self, addr: *const Node) -> bool {
+        if self.addr() == Some(addr) {
+            return true;
+        }
+        self.witness().is_some_and(|w| {
+            w.parts.iter().any(|part| part.as_ptr() == addr)
+                || w.basis
+                    .as_ref()
+                    .is_some_and(|(base, _)| base.as_ptr() == addr)
+        })
+    }
+
+    /// This set with the witness `witness` on its root. The members are unchanged; when the
+    /// root is not shared yet it is moved, not copied.
+    fn witnessed(self, witness: Witness) -> ThreadSet {
+        let Some(node) = self.0 else {
+            return self;
+        };
+        let node = match Arc::try_unwrap(node) {
+            Ok(mut node) => {
+                node.witness = Some(Box::new(witness));
+                node
+            }
+            Err(shared) => Node {
+                item: Arc::clone(&shared.item),
+                priority: shared.priority,
+                len: shared.len,
+                left: shared.left.clone(),
+                right: shared.right.clone(),
+                witness: Some(Box::new(witness)),
+            },
+        };
+        ThreadSet(Some(Arc::new(node)))
+    }
+
+    /// The parts a set made from `operands` knows: the operands, then what each knows,
+    /// without repeats, at most [`PARTS`].
+    fn parts_of(operands: &[&ThreadSet]) -> Vec<Weak<Node>> {
+        let mut parts: Vec<Weak<Node>> = Vec::with_capacity(PARTS);
+        let push = |weak: Weak<Node>, parts: &mut Vec<Weak<Node>>| {
+            if parts.len() < PARTS && !parts.iter().any(|p| p.as_ptr() == weak.as_ptr()) {
+                parts.push(weak);
+            }
+        };
+        for operand in operands {
+            if let Some(node) = &operand.0 {
+                push(Arc::downgrade(node), &mut parts);
+            }
+        }
+        for operand in operands {
+            if let Some(w) = operand.witness() {
+                for part in &w.parts {
+                    push(part.clone(), &mut parts);
+                }
+                if let Some((base, _)) = &w.basis {
+                    push(base.clone(), &mut parts);
+                }
+            }
+        }
+        parts
+    }
+
+    /// The members of a small set, for a basis delta.
+    fn small(&self) -> Option<Vec<Handle>> {
+        (self.len() <= DELTA).then(|| self.iter().cloned().collect())
+    }
+
+    /// The union, from what the witnesses know, when that is enough: `Some` only when the
+    /// answer is one operand, or one operand plus a small delta.
+    fn known_union(&self, other: &ThreadSet) -> Option<ThreadSet> {
+        let known = self.known_union_inner(other);
+        #[cfg(test)]
+        if known.is_some() {
+            SHORTCUTS.with(|count| count.set(count.get() + 1));
+        }
+        known
+    }
+
+    fn known_union_inner(&self, other: &ThreadSet) -> Option<ThreadSet> {
+        let (Some(a), Some(b)) = (other.addr(), self.addr()) else {
+            return None;
+        };
+        if self.knows(a) {
+            return Some(self.clone());
+        }
+        if other.knows(b) {
+            return Some(other.clone());
+        }
+        // other = base ∪ delta and self ⊇ base, so self ∪ other = self ∪ delta.
+        for (big, small) in [(self, other), (other, self)] {
+            if let Some((base, delta)) = small.witness().and_then(|w| w.basis.as_ref()) {
+                if big.knows(base.as_ptr()) {
+                    let joined = delta.iter().fold(big.clone(), |set, h| set.insert(h));
+                    if joined.same(big) {
+                        return Some(big.clone());
+                    }
+                    let basis = Some((Arc::downgrade(big.0.as_ref()?), delta.clone()));
+                    let parts = ThreadSet::parts_of(&[big, small]);
+                    return Some(joined.witnessed(Witness { parts, basis }));
+                }
+            }
+        }
+        None
     }
 
     /// `node`, reusing `original` when nothing below it changed.
@@ -232,8 +383,47 @@ impl ThreadSet {
         }
     }
 
-    /// The union of the two sets, sharing every subtree that one of them contributes whole.
+    /// The union of the two sets, sharing every subtree that one of them contributes whole,
+    /// and skipping the walk when the witnesses already know the answer.
     pub(crate) fn union(&self, other: &ThreadSet) -> ThreadSet {
+        match (&self.0, &other.0) {
+            (None, _) => return other.clone(),
+            (_, None) => return self.clone(),
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => return self.clone(),
+            _ => {}
+        }
+        if let Some(known) = self.known_union(other) {
+            return known;
+        }
+        let out = self.union_tree(other);
+        if out.same(self) || out.same(other) {
+            return out;
+        }
+        let basis = if let Some(delta) = other.small() {
+            self.0.as_ref().map(|n| (Arc::downgrade(n), delta))
+        } else if let Some(delta) = self.small() {
+            other.0.as_ref().map(|n| (Arc::downgrade(n), delta))
+        } else {
+            None
+        };
+        let parts = ThreadSet::parts_of(&[self, other]);
+        out.witnessed(Witness { parts, basis })
+    }
+
+    /// `item` inserted, with no witness.
+    fn insert(&self, item: &Handle) -> ThreadSet {
+        if self.contains_id(item.id) {
+            return self.clone();
+        }
+        self.union_tree(&ThreadSet::node(
+            Arc::clone(item),
+            ThreadSet::new(),
+            ThreadSet::new(),
+        ))
+    }
+
+    /// The union itself: the join-based algorithm.
+    fn union_tree(&self, other: &ThreadSet) -> ThreadSet {
         let (a, b) = match (&self.0, &other.0) {
             (None, _) => return other.clone(),
             (_, None) => return self.clone(),
@@ -249,17 +439,35 @@ impl ThreadSet {
         };
         let (top, rest) = if a_first { (a, &other) } else { (b, &self) };
         let (less, more) = rest.split(top.item.id);
-        let left = top.left.union(&less);
-        let right = top.right.union(&more);
+        let left = top.left.union_tree(&less);
+        let right = top.right.union_tree(&more);
         ThreadSet::rebuild(top, left, right)
     }
 
     /// This set with `item` in it.
     pub(crate) fn with(&self, item: Handle) -> ThreadSet {
-        if self.contains_id(item.id) {
-            return self.clone();
+        self.with_all(std::iter::once(item))
+    }
+
+    /// This set with every handle in `items`, witnessed as a delta over this one.
+    fn with_all(&self, items: impl IntoIterator<Item = Handle>) -> ThreadSet {
+        let mut added = Vec::new();
+        let mut out = self.clone();
+        for item in items {
+            let next = out.insert(&item);
+            if !next.same(&out) {
+                added.push(item);
+                out = next;
+            }
         }
-        self.union(&ThreadSet::node(item, ThreadSet::new(), ThreadSet::new()))
+        if added.is_empty() || self.is_empty() {
+            return out;
+        }
+        let basis = (added.len() <= DELTA)
+            .then(|| self.0.as_ref().map(|n| (Arc::downgrade(n), added)))
+            .flatten();
+        let parts = ThreadSet::parts_of(&[self]);
+        out.witnessed(Witness { parts, basis })
     }
 
     /// This set with the thread named `name` in it.
@@ -269,9 +477,7 @@ impl ThreadSet {
 
     /// This set with every thread in `names` in it.
     pub(crate) fn with_names<'a>(&self, names: impl IntoIterator<Item = &'a Thread>) -> ThreadSet {
-        names
-            .into_iter()
-            .fold(self.clone(), |set, thread| set.with_name(thread.as_str()))
+        self.with_all(names.into_iter().map(|thread| intern(thread.as_str())))
     }
 
     /// The set of `names`.
@@ -413,6 +619,88 @@ mod tests {
             out
         }
         assert_eq!(shape(&forward), shape(&backward));
+    }
+
+    #[test]
+    fn witnessed_unions_are_the_set_union() {
+        // Random unions and insertions over a pool, with the accumulator pattern mixed in so
+        // the witness shortcuts fire, against a `BTreeSet` oracle after every step.
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let mut pool: Vec<(ThreadSet, BTreeSet<String>)> =
+            vec![(ThreadSet::new(), BTreeSet::new())];
+        let mut fresh = 0u32;
+        SHORTCUTS.with(|c| c.set(0));
+        for _ in 0..4_000 {
+            let (set, oracle) = match next(4) {
+                0 => {
+                    let (s, o) = &pool[next(pool.len())];
+                    let name = format!("urn:test:thread-set:w:{}", next(300));
+                    let mut o = o.clone();
+                    o.insert(name.clone());
+                    (s.with_name(&name), o)
+                }
+                1 => {
+                    // A fresh name on the newest set: chains, so bases are recent.
+                    let (s, o) = pool.last().unwrap();
+                    fresh += 1;
+                    let name = format!("urn:test:thread-set:w:f{fresh}");
+                    let mut o = o.clone();
+                    o.insert(name.clone());
+                    (s.with_name(&name), o)
+                }
+                _ => {
+                    let at = pool.len().saturating_sub(1 + next(8));
+                    let (a, oa) = &pool[at];
+                    let (b, ob) = &pool[next(pool.len())];
+                    let (s, o) = if next(2) == 0 {
+                        (a.union(b), oa)
+                    } else {
+                        (b.union(a), oa)
+                    };
+                    (s, o.union(ob).cloned().collect())
+                }
+            };
+            assert_eq!(names(&set), oracle.iter().cloned().collect::<Vec<_>>());
+            assert_eq!(set.len(), oracle.len());
+            pool.push((set, oracle));
+            if pool.len() > 64 {
+                pool.remove(next(32));
+            }
+        }
+        assert!(
+            SHORTCUTS.with(|c| c.get()) > 100,
+            "the shortcuts were exercised"
+        );
+    }
+
+    #[test]
+    fn an_accumulator_over_a_chain_is_known_without_a_walk() {
+        // acc(k) = acc(k-1) ∪ seq(k), where seq(k) = seq(k-1) + one: acc(k-1) knows
+        // seq(k-1), so the union is acc(k-1) plus seq(k)'s one new thread.
+        SHORTCUTS.with(|c| c.set(0));
+        let mut seq = ThreadSet::new();
+        let mut acc = ThreadSet::new();
+        for k in 0..500 {
+            seq = seq.with_name(&format!("urn:test:thread-set:acc:s{k}"));
+            acc = acc
+                .union(&seq)
+                .with_name(&format!("urn:test:thread-set:acc:a{k}"));
+        }
+        assert_eq!(acc.len(), 1_000);
+        assert!(
+            SHORTCUTS.with(|c| c.get()) >= 498,
+            "every union after the first two"
+        );
+        let next = seq.with_name("urn:test:thread-set:acc:s500");
+        let (_, delta) = next.witness().unwrap().basis.as_ref().unwrap();
+        assert_eq!(delta.len(), 1);
+        assert!(acc.knows(next.witness().unwrap().basis.as_ref().unwrap().0.as_ptr()));
     }
 
     #[test]
