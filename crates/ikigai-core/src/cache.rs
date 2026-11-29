@@ -69,6 +69,7 @@ use crate::body::Body;
 use crate::error::Error;
 use crate::repr::{Expiry, Provenance, Representation, Stale, Thread, Time};
 use crate::request::RequestId;
+use crate::thread_set::{intern, lookup, Handle, ThreadSet};
 use crate::uncached::Declined;
 
 /// How many recent cuts the race check remembers. A store whose snapshot predates
@@ -245,7 +246,9 @@ struct Slot {
     incoming: Option<Provenance>,
     target: String,
     representation: Representation<Body>,
-    edges: Vec<(Thread, u64)>,
+    /// One `(thread, generation)` per thread its representation's set holds, the thread
+    /// by its interned handle (ledger #4581).
+    edges: Vec<(Handle, u64)>,
     cost_millis: Option<u64>,
     hits: u64,
     stored_tick: u64,
@@ -266,7 +269,7 @@ struct FailedSlot {
     error: Error,
     until: Time,
     threads: BTreeSet<Thread>,
-    edges: Vec<(Thread, u64)>,
+    edges: Vec<(Handle, u64)>,
     /// The depth the failed computation consumed, δ, as for an entry ([`Slot`]): a
     /// failure is served only where a fresh evaluation would get as far.
     consumed: u32,
@@ -1223,10 +1226,14 @@ struct CacheState {
     /// in the future. Apart from `entries` so a failure is never a `CacheEntry`, never
     /// counted against the byte bound, and never handed to a [`CachePolicy`].
     failures: HashMap<CacheKey, FailedSlot>,
-    /// Current generation of each golden thread (absent ⇒ generation 0).
-    generations: HashMap<Thread, u64>,
-    /// The most recent cuts, oldest first, as `(thread, sequence)`.
-    cuts: VecDeque<(Thread, u64)>,
+    /// Current generation of each golden thread (absent ⇒ generation 0), by interned id,
+    /// holding the thread's handle (ledger #4581): while a generation is tracked, its name
+    /// interns to the id it is tracked under.
+    generations: HashMap<u64, (Handle, u64)>,
+    /// The most recent cuts, oldest first, as `(thread, sequence)`. Each holds the cut
+    /// thread's handle, so every set that contains the thread while the cut is retained
+    /// holds the same id, and the race check tests membership by id without the table.
+    cuts: VecDeque<(Handle, u64)>,
     /// The highest cut sequence no longer retained in `cuts`. A snapshot older than
     /// this cannot be checked, so a store against it is declined.
     horizon: u64,
@@ -1570,14 +1577,14 @@ impl ReprCache {
         // any of this; if a thread it depends on moved in the meantime, what came
         // back is already stale and must not be filed against the post-cut
         // generation. Declining is free — the next read recomputes.
-        if state.cut_since(representation.threads(), taken) {
+        let threads = representation.thread_set();
+        if state.cut_since(threads, taken) {
             return Err(Declined::CutInFlight);
         }
 
-        let edges: Vec<(Thread, u64)> = representation
-            .threads()
+        let edges: Vec<(Handle, u64)> = threads
             .iter()
-            .map(|thread| (thread.clone(), state.generation_of(thread)))
+            .map(|thread| (Arc::clone(thread), state.generation_of(thread)))
             .collect();
         state.tick += 1;
         // The candidate's facts are exactly what `CacheEntry::facts` would report for
@@ -1657,13 +1664,14 @@ impl ReprCache {
         consumed: u32,
         row: u32,
     ) -> Result<(), Declined> {
+        let set = ThreadSet::from_names(threads);
         let mut state = self.state.lock().expect("cache lock");
-        if state.cut_since(threads, taken) {
+        if state.cut_since(&set, taken) {
             return Err(Declined::CutInFlight);
         }
-        let edges = threads
+        let edges = set
             .iter()
-            .map(|thread| (thread.clone(), state.generation_of(thread)))
+            .map(|thread| (Arc::clone(thread), state.generation_of(thread)))
             .collect();
         if state.failures.len() >= CACHED_FAILURES && !state.failures.contains_key(&key) {
             if let Some(soonest) = state
@@ -1752,7 +1760,7 @@ impl ReprCache {
     /// result that predates it.
     pub fn cut(&self, thread: Thread) {
         let mut state = self.state.lock().expect("cache lock");
-        let seq = state.record_cut(thread);
+        let (seq, _) = state.record_cut(thread);
         // Published last: a snapshot that sees this value has seen the record above.
         self.cut_seq.store(seq, Ordering::Release);
     }
@@ -1771,10 +1779,10 @@ impl ReprCache {
         observe: impl FnOnce(u64, &[Dependent<'_>]) -> R,
     ) -> R {
         let mut state = self.state.lock().expect("cache lock");
-        let seq = state.record_cut(thread.clone());
+        let (seq, handle) = state.record_cut(thread);
         self.cut_seq.store(seq, Ordering::Release);
         // Judged against the generation BEFORE this cut: `record_cut` just moved it.
-        let dependents = state.dependents_before(&thread);
+        let dependents = state.dependents_before(&handle);
         observe(seq, &dependents)
     }
 
@@ -1871,7 +1879,7 @@ impl ReprCache {
                 threads: entry
                     .edges
                     .iter()
-                    .map(|(thread, _)| thread.as_str().to_string())
+                    .map(|(thread, _)| thread.thread().as_str().to_string())
                     .collect(),
             })
             .collect()
@@ -1895,7 +1903,14 @@ impl ReprCache {
     /// How many times `thread` has been cut, as tracked (`0` for a thread never cut,
     /// or one swept because nothing pinned it — see `sweep_generations`).
     pub(crate) fn generation(&self, thread: &Thread) -> u64 {
-        self.state.lock().expect("cache lock").generation_of(thread)
+        // A name no handle is alive for has no tracked generation (a tracked one holds it).
+        let Some(handle) = lookup(thread.as_str()) else {
+            return 0;
+        };
+        self.state
+            .lock()
+            .expect("cache lock")
+            .generation_of(&handle)
     }
 
     /// One row per entry for `urn:kernel:cache`: the IRI it was resolved from, its
@@ -1924,8 +1939,8 @@ impl ReprCache {
         let state = self.state.lock().expect("cache lock");
         state
             .generations
-            .iter()
-            .map(|(thread, generation)| (thread.as_str().to_string(), *generation))
+            .values()
+            .map(|(thread, generation)| (thread.thread().as_str().to_string(), *generation))
             .collect()
     }
 
@@ -1998,9 +2013,14 @@ pub(crate) struct Dependent<'a> {
 }
 
 impl CacheState {
-    /// Bump `thread`'s generation and log the cut; returns its sequence.
-    fn record_cut(&mut self, thread: Thread) -> u64 {
-        *self.generations.entry(thread.clone()).or_insert(0) += 1;
+    /// Bump `thread`'s generation and log the cut; returns its sequence and the thread's
+    /// handle.
+    fn record_cut(&mut self, thread: Thread) -> (u64, Handle) {
+        let handle = intern(thread.as_str());
+        self.generations
+            .entry(handle.id())
+            .or_insert_with(|| (Arc::clone(&handle), 0))
+            .1 += 1;
         self.seq += 1;
         let seq = self.seq;
         if self.cuts.len() >= CUT_LOG {
@@ -2008,19 +2028,19 @@ impl CacheState {
                 self.horizon = forgotten;
             }
         }
-        self.cuts.push_back((thread, seq));
-        seq
+        self.cuts.push_back((Arc::clone(&handle), seq));
+        (seq, handle)
     }
 
     /// Every resident entry with an edge on `thread`, judged against the generation
     /// the thread held before the cut just recorded (`record_cut` bumped it by one): one
     /// pass over the edges, one generation lookup in all, no allocation per entry.
-    fn dependents_before(&self, thread: &Thread) -> Vec<Dependent<'_>> {
+    fn dependents_before(&self, thread: &Handle) -> Vec<Dependent<'_>> {
         let current = self.generation_of(thread).saturating_sub(1);
         self.entries
             .iter()
             .filter_map(|(key, entry)| {
-                let (_, pinned) = entry.edges.iter().find(|(t, _)| t == thread)?;
+                let (_, pinned) = entry.edges.iter().find(|(t, _)| t.id() == thread.id())?;
                 Some(Dependent {
                     target: &entry.target,
                     capability: key.capability,
@@ -2030,8 +2050,10 @@ impl CacheState {
             .collect()
     }
 
-    fn generation_of(&self, thread: &Thread) -> u64 {
-        self.generations.get(thread).copied().unwrap_or(0)
+    fn generation_of(&self, thread: &Handle) -> u64 {
+        self.generations
+            .get(&thread.id())
+            .map_or(0, |(_, generation)| *generation)
     }
 
     /// Whether an entry is valid *right now*: every golden-thread edge is still at
@@ -2077,7 +2099,7 @@ impl CacheState {
 
     /// Whether any of `threads` was cut after `taken` — or whether the log can no
     /// longer answer, in which case the answer is yes.
-    fn cut_since(&self, threads: &BTreeSet<Thread>, taken: CutSnapshot) -> bool {
+    fn cut_since(&self, threads: &ThreadSet, taken: CutSnapshot) -> bool {
         if threads.is_empty() {
             // Nothing to invalidate: a thread-free entry (pure computation) cannot
             // be raced by a cut at all.
@@ -2090,7 +2112,7 @@ impl CacheState {
             .iter()
             .rev()
             .take_while(|(_, seq)| *seq > taken.0)
-            .any(|(thread, _)| threads.contains(thread))
+            .any(|(thread, _)| threads.contains_id(thread.id()))
     }
 
     /// Forget the generations of threads no resident entry depends on.
@@ -2118,17 +2140,17 @@ impl CacheState {
         {
             self.sweeps += 1;
         }
-        let live: HashSet<Thread> = self
+        let live: HashSet<u64> = self
             .entries
             .values()
-            .flat_map(|entry| entry.edges.iter().map(|(thread, _)| thread.clone()))
+            .flat_map(|entry| entry.edges.iter().map(|(thread, _)| thread.id()))
             .chain(
                 self.failures
                     .values()
-                    .flat_map(|slot| slot.edges.iter().map(|(thread, _)| thread.clone())),
+                    .flat_map(|slot| slot.edges.iter().map(|(thread, _)| thread.id())),
             )
             .collect();
-        self.generations.retain(|thread, _| live.contains(thread));
+        self.generations.retain(|id, _| live.contains(id));
         self.sweep_at = self.generations.len().saturating_mul(2);
     }
 }

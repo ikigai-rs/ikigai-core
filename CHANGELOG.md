@@ -1,6 +1,25 @@
 # Changelog
 
-## 0.5.3 (unreleased)
+## 0.5.4 (unreleased)
+
+A patch release: how the kernel carries golden threads changes, and what they mean does not. No
+public shape, wire, cache-key or behavior change.
+
+### Changed
+
+- **Golden-thread sets are shared, not copied** (ledger #4581; `docs/design/golden-thread-cost.md`
+  §3.A). A cacheable answer carries the full closure of the threads beneath it, as before, but as
+  a persistent set of interned thread names behind an `Arc`: a composite over one sub-request
+  holds its child's set and adds its own name in O(log S) instead of copying all S. Names are
+  interned process-wide to never-reused 64-bit ids held by reference-counted handles, and the
+  table forgets a name only when nothing holds it, so a set outside the cache (an in-flight
+  request's, a held representation's) can never carry an id the table has forgotten. On the chain
+  benchmark (`examples/thread_chain.rs`) a stored miss at depth 8,000 goes from 1.52 ms to 41 µs.
+  `Representation::threads()` keeps its signature and meaning, built from the shared set the first
+  time it is asked for. Each cache entry still pins one generation per thread; that goes in the
+  next change.
+
+## 0.5.3 (2026-11-29)
 
 A patch release: one additive module in `ikigai-vocab`. No wire, cache-key or behavior change.
 

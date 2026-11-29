@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -8,6 +8,7 @@ use crate::body::Body;
 use crate::content::ContentId;
 use crate::hashing::{feed_bytes, feed_str};
 use crate::media::{media_type_essence, push_parameter_value};
+use crate::thread_set::ThreadSet;
 
 /// A **golden thread**: a named validity token a cached representation can depend
 /// on.
@@ -329,9 +330,16 @@ pub struct Representation<B = Vec<u8>> {
 
 /// What a representation carries for the kernel and never across a wire: its golden
 /// threads, its [`Origin`], and an endpoint-supplied uncached reason.
+///
+/// The threads are a shared [`ThreadSet`] (ledger #4581): a composite over one sub-request
+/// holds its child's set plus its own name, not a copy of everything beneath it. The
+/// public face, [`Representation::threads`]'s `&BTreeSet<Thread>`, is built from it the
+/// first time it is asked for and kept beside it (`public`), so only a caller of that
+/// accessor pays for it. Every change to `threads` resets `public`.
 #[derive(Clone, Debug, Default)]
 struct Facts {
-    threads: BTreeSet<Thread>,
+    threads: ThreadSet,
+    public: OnceLock<BTreeSet<Thread>>,
     origin: Origin,
     uncached_reason: Option<UncachedReason>,
 }
@@ -407,7 +415,8 @@ impl Representation<Vec<u8>> {
         let mut answer = Representation::new(ReprType::new(""), Vec::new());
         answer.expiry = Expiry::At(until);
         answer.facts = Some(Arc::new(Facts {
-            threads: BTreeSet::new(),
+            threads: ThreadSet::new(),
+            public: OnceLock::new(),
             origin: Origin {
                 validator: None,
                 revalidated: true,
@@ -620,11 +629,12 @@ impl<B> Representation<B> {
     /// propagate up through composition automatically, so a composer need only
     /// resolve its parts.
     pub fn depends_on(mut self, thread: impl Into<Thread>) -> Self {
-        // Copy-on-write: a set shared with a cache entry is cloned before it is
-        // grown, a set this representation owns alone is grown in place.
-        Arc::make_mut(self.facts.get_or_insert_with(Default::default))
-            .threads
-            .insert(thread.into());
+        // Copy-on-write: facts shared with a cache entry are cloned before they change;
+        // the set itself is persistent, so growing it shares what it held.
+        let thread = thread.into();
+        let facts = Arc::make_mut(self.facts.get_or_insert_with(Default::default));
+        facts.threads = facts.threads.with_name(thread.as_str());
+        facts.public = OnceLock::new();
         self
     }
 
@@ -657,16 +667,26 @@ impl<B> Representation<B> {
             .is_some_and(|facts| facts.origin.revalidated)
     }
 
-    /// The golden threads this representation depends on.
+    /// The golden threads this representation depends on: the full closure, by name.
+    ///
+    /// Built from the shared set the first time it is asked for, and kept, so a second
+    /// call on the same representation (or a clone of it) costs nothing (ledger #4581).
     pub fn threads(&self) -> &BTreeSet<Thread> {
-        self.facts
-            .as_deref()
-            .map_or(&NO_THREADS, |facts| &facts.threads)
+        self.facts.as_deref().map_or(&NO_THREADS, |facts| {
+            facts.public.get_or_init(|| facts.threads.to_btree())
+        })
+    }
+
+    /// The shared thread set (kernel use): what the kernel unions and stores without
+    /// building the public face.
+    pub(crate) fn thread_set(&self) -> &ThreadSet {
+        static EMPTY: ThreadSet = ThreadSet::new();
+        self.facts.as_deref().map_or(&EMPTY, |facts| &facts.threads)
     }
 
     /// Replace the thread set (kernel use: install the effective set after
     /// unioning in dependency threads). An empty set is stored as nothing.
-    pub(crate) fn with_threads(mut self, threads: BTreeSet<Thread>) -> Self {
+    pub(crate) fn with_threads(mut self, threads: ThreadSet) -> Self {
         let origin = self
             .facts
             .as_deref()
@@ -680,6 +700,7 @@ impl<B> Representation<B> {
             (!threads.is_empty() || !origin.is_empty() || uncached_reason.is_some()).then(|| {
                 Arc::new(Facts {
                     threads,
+                    public: OnceLock::new(),
                     origin,
                     uncached_reason,
                 })
@@ -705,7 +726,7 @@ mod tests {
         assert_eq!(decoded.uncached_reason(), Some(UncachedReason::Declared));
         let converted = mounted
             .into_body()
-            .with_threads(BTreeSet::new())
+            .with_threads(ThreadSet::new())
             .into_buffer()
             .unwrap();
         assert_eq!(converted.uncached_reason(), Some(UncachedReason::Mounted));

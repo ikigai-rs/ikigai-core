@@ -439,3 +439,28 @@ last-cut validity, which is what makes hits O(1). Re-run this benchmark after ea
   at its top. That is one reason 3.B is rejected. Under 3.A and today's scheme, the bound
   only caps memory: a chain deeper than 4,096 levels evicts its own bottom and still hits at
   its top. It does not deserve its own item on this evidence.
+
+## 7. As built (ledger #4581)
+
+### 7.1 Shared sets (the first PR)
+
+`crates/ikigai-core/src/thread_set.rs`. One departure from §3.A and one detail it left open:
+
+- **The cut log and the generations table hold handles, not names.** §3.A kept both keyed by
+  name, so that a cut of a name with no live handle needs no id. They hold the cut thread's
+  `Handle` instead (the generations table by id, with the handle beside the count). The effect
+  is the same, and it is cheaper: while a cut is retained in the log, its name interns to the
+  id the log holds, so every set that contains the thread in that window holds that id, and the
+  race check tests membership by id without touching the intern table. A cut of a name nothing
+  holds interns it, and the log keeps it alive until the cut leaves the log (at most `CUT_LOG`
+  names). The generation sweep forgets an id exactly as it forgot a name.
+- **The set is a treap whose priority is a hash of the id**, so its shape is a function of its
+  members. Union is the join-based algorithm and stops at any subtree both operands share; on
+  equal roots the larger operand keeps the root, so a union with a subset returns the larger set
+  whole.
+- **The intern table is process-wide**, sharded 16 ways, because `Representation::depends_on`
+  runs before any kernel sees the representation.
+
+The §5 differential test is an oracle, not a second implementation behind a `testkit` switch:
+`tests/thread_sets.rs` computes every answer and closure from the composition alone, so the same
+test runs unchanged before and after each PR, and the kernel carries no dead representation.
