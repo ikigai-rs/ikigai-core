@@ -105,6 +105,8 @@ fn draft() -> Vec<Triple> {
     parse(&format!("{PREFIXES}{}", blocks[0]))
 }
 
+// A tripwire: it asserts the terms are ABSENT, so it fails the day they are published. The
+// publish task flips it to read them from VOCABULARY (see the note's "Tasks per emitter").
 #[test]
 fn today_the_standing_is_not_in_the_graph() {
     let vocabulary = parse(VOCABULARY);

@@ -1,6 +1,6 @@
 # Claim asserters: who asserted each claim, and in what standing
 
-**Status:** proposed (ledger #4511). A design note only: nothing in the vocabulary, the kernel or
+**Status:** accepted, with the decisions at the end (ledger #4511, 2026-11-29); the terms are not yet published. A design note only: nothing in the vocabulary, the kernel or
 any module changes here, and the terms below are a draft. Publishing them is a vocabulary change,
 so it needs a vocab publish and an `ikigai-rs.dev/ns` deploy, which are Brian's. Written on
 2026-11-27 against core main at
@@ -321,11 +321,30 @@ Nothing persisted or emitted changes with this note. When the terms are publishe
 - The vocabulary's `owl:versionInfo` moves with the crate release that publishes the terms, and
   the `@context` is regenerated with them.
 
-## Open decisions for Brian
+## Decisions (Brian, 2026-11-29)
 
-1. The names: `ik:asserterRole` and the `…Asserter` concepts, or a shorter `ik:assertedAs`.
-2. Whether `third-party` should split into a directory (checked the subject) and an external
-   issuer (asserted about the subject). The paper's directory is the first, a VC issuer the
-   second. This note keeps one value until an emitter needs the distinction.
-3. Whether the layer host should refuse a sent `ik:asserterRole` (as drafted) or admit it from a
-   participant whose grant allows a stated standing, for a reviewer writing through a tool.
+1. **The names stay as drafted:** `ik:asserterRole`, the scheme `ik:AsserterRole` and the
+   `…Asserter` concepts. The link to `prov:Role` and the vocabulary's case-pair pattern matter
+   more than a shorter name. `ik:assertedAs` reads better as a sentence but loses both.
+2. **`third-party` stays one value for now.** When an emitter needs the difference between a
+   directory (checked the subject) and an external issuer (asserted about it), the two are added
+   as `skos:narrower` concepts of `ik:ThirdPartyAsserter`, so a record that says `third-party`
+   stays correct instead of becoming ambiguous.
+3. **The layer host refuses a sent `ik:asserterRole`**, as drafted, and derives the role from
+   the entry's class and its sender. If a case appears where one entry class is written in two
+   standings, a grant may admit only the roles it names, and the record then says the role was
+   stated rather than stamped, so a reader can tell the two apart.
+4. **`crates/ikigai-vocab/tests/asserter_roles.rs` stays in the tree.** It keeps the draft held
+   to the vocabulary's conventions and keeps the collision check running until the publish.
+   `today_the_standing_is_not_in_the_graph` is a tripwire, flipped by the publish task. If this
+   design is dropped, the note and the test are deleted together.
+
+## Open before publishing
+
+- **Is "outside the organization" a separate axis?** Five of the six values say how a claim was
+  made (by the agent about its own work, the principal, a reviewer, a check, a model).
+  `third-party` says where the asserter sits relative to the principal's organization. An
+  outside CI service is a third-party check, and an outside person's verdict is a third-party
+  review, which one role per claim cannot say. Decide before the terms are published whether
+  `third-party` stays a role or becomes its own property beside it, since that is the choice
+  that cannot be undone after publishing.
