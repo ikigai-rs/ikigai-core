@@ -16,6 +16,7 @@ use crate::repr::{Expiry, Representation, Thread, Time};
 use crate::request::Request;
 use crate::select::{ActionMatch, TransreptionPolicy, TransreptionStep};
 use crate::space::{Scope, Space};
+use crate::thread_set::ThreadSet;
 use crate::uncached::{DepKind, VolatileDeps};
 use crate::verb::Verb;
 
@@ -545,8 +546,10 @@ struct Recorded {
     nothing_written: AtomicBool,
     deps: Mutex<Deps>,
     /// Union of the golden threads of every sub-resource resolved during this
-    /// invocation — so the kernel can propagate them onto the result.
-    dep_threads: Mutex<BTreeSet<Thread>>,
+    /// invocation — so the kernel can propagate them onto the result. Shared, not copied
+    /// (ledger #4581): the first sub-request's set is taken by reference, and each later
+    /// one is a persistent union.
+    dep_threads: Mutex<ThreadSet>,
     /// The stale answer the kernel offers for revalidation (ledger #2534): set only when
     /// this request's cache entry expired by time and carries an origin validator. Here
     /// rather than on the invocation, which every nesting level holds a copy of, so the
@@ -726,10 +729,8 @@ impl Recorded {
                 drop(deps);
                 // Inherit the sub-resource's golden threads so cutting any of them
                 // invalidates this (composite) result too.
-                self.dep_threads
-                    .lock()
-                    .expect("dep threads lock")
-                    .extend(representation.threads().iter().cloned());
+                let mut threads = self.dep_threads.lock().expect("dep threads lock");
+                *threads = threads.union(representation.thread_set());
             }
             Err(Error::Unresolved(canonical)) => {
                 let name = Thread::from(canonical.as_str());
@@ -757,10 +758,8 @@ impl Recorded {
                     return;
                 }
                 drop(deps);
-                self.dep_threads
-                    .lock()
-                    .expect("dep threads lock")
-                    .extend(carried.threads);
+                let mut threads = self.dep_threads.lock().expect("dep threads lock");
+                *threads = threads.with_names(&carried.threads);
             }
         }
     }
@@ -787,8 +786,9 @@ impl Recorded {
             }
         }
         let mut threads = self.dep_threads.lock().expect("dep threads lock");
-        threads.insert(name);
-        threads.extend(carried.threads);
+        *threads = threads
+            .with_name(name.as_str())
+            .with_names(&carried.threads);
     }
 }
 
@@ -2351,11 +2351,9 @@ impl<'a> Invocation<'a> {
     /// assert_eq!(block_on(kernel.issue(read(), &root)).unwrap().bytes, b"v1");
     /// ```
     pub fn depends_on(&self, thread: impl Into<Thread>) {
-        self.recorded
-            .dep_threads
-            .lock()
-            .expect("dep threads lock")
-            .insert(thread.into());
+        let thread = thread.into();
+        let mut threads = self.recorded.dep_threads.lock().expect("dep threads lock");
+        *threads = threads.with_name(thread.as_str());
     }
 
     /// `SOURCE` another resource — dereference a by-reference argument — recording
@@ -2736,7 +2734,7 @@ impl<'a> Invocation<'a> {
 
     /// The union of golden threads of every dependency resolved during this
     /// invocation — the kernel unions these onto the result's own threads.
-    pub(crate) fn dependency_threads(&self) -> BTreeSet<Thread> {
+    pub(crate) fn dependency_threads(&self) -> ThreadSet {
         self.recorded
             .dep_threads
             .lock()
@@ -2774,8 +2772,11 @@ impl<'a> Invocation<'a> {
     }
 
     pub(crate) fn failure_dependencies(&self, canonical: &Iri) -> Dependencies {
+        // `Dependencies::threads` is public and named (a `BTreeSet`), so a failure pays for
+        // its closure by name; only failures do.
         let mut threads =
-            std::mem::take(&mut *self.recorded.dep_threads.lock().expect("dep threads lock"));
+            std::mem::take(&mut *self.recorded.dep_threads.lock().expect("dep threads lock"))
+                .to_btree();
         threads.insert(Thread::from(canonical.as_str()));
         Dependencies {
             expiry: self.dependency_expiry(),

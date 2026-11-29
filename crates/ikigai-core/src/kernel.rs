@@ -4878,8 +4878,7 @@ impl Kernel {
                 }
             };
         let representation = if let Some(incoming) = &incoming {
-            let mut threads = representation.threads().clone();
-            threads.extend(incoming.threads.iter().cloned());
+            let threads = representation.thread_set().with_names(&incoming.threads);
             let expiry = representation.expiry.most_restrictive(incoming.expiry);
             representation.with_expiry(expiry).with_threads(threads)
         } else {
@@ -5633,8 +5632,12 @@ impl Kernel {
             // Golden threads propagate too: the result depends on its own declared
             // threads plus those of every sub-resource it resolved, so cutting any
             // of them invalidates this composite.
-            let mut threads = representation.threads().clone();
-            threads.extend(invocation.dependency_threads());
+            //
+            // Shared, not copied (ledger #4581): a composite over one sub-request holds that
+            // child's set, and the union below and the target name each cost O(log S).
+            let mut threads = representation
+                .thread_set()
+                .union(&invocation.dependency_threads());
             // ★ THE DUAL OF THE AUTO-CUT. A cacheable answer to `Source` or `Exists`
             // hangs from the thread named after its own CANONICAL target — the very
             // name the mutating-verb cut below fires on — whether or not the
@@ -5665,7 +5668,7 @@ impl Kernel {
             // non-empty thread set — and sharing the set behind an `Arc`
             // (`repr.rs`) took all of it back, to 0–10 ns under main.
             if effective != Expiry::Always {
-                threads.insert(Thread::from(request.target.as_str()));
+                threads = threads.with_name(request.target.as_str());
             }
             // …and from the pipe: an upstream stage's provenance folds in the same
             // way, so a transform over a piped input is no more cacheable than that
@@ -5674,7 +5677,7 @@ impl Kernel {
             if let Some(incoming) = &incoming {
                 upstream = incoming.expiry;
                 effective = effective.most_restrictive(incoming.expiry);
-                threads.extend(incoming.threads.iter().cloned());
+                threads = threads.with_names(&incoming.threads);
             }
             // Every cause of an `Always`, not the first: an endpoint that declared
             // none AND joined a volatile source has two things to fix, and naming
