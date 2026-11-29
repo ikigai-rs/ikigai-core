@@ -47,7 +47,7 @@
 <https://ikigai-rs.dev/ns#> a owl:Ontology ;
     rdfs:label "ikigai endpoint vocabulary" ;
     rdfs:comment "Self-description vocabulary for ikigai resource-oriented endpoints, and the process vocabulary that makes a plan (a DAG of requests) a resource in the same graph." ;
-    owl:versionInfo "0.5.5" .
+    owl:versionInfo "0.5.6" .
 
 #
 # Classes
@@ -317,6 +317,11 @@ ik:pipe a rdf:Property ;
     rdfs:range rdfs:Resource ;
     rdfs:label "pipe" ;
     rdfs:comment "The member of an ik:InputGroup a piped, positional or stdin value fills when none of the members is named: a group member is optional, so without it an endpoint whose intake moved into a group could not be piped into. On a Sink or Delete always the content input (the pipe lands there). Absent: the group's inputs are named-only." .
+
+ik:sourceAppendOnly a rdf:Property ;
+    rdfs:range xsd:boolean ;
+    rdfs:label "source append-only" ;
+    rdfs:comment "Whether a Source action promises that history once exposed remains available and unchanged for the contract's lifetime, with corrections as new facts. The source documents its time semantics: late or backdated facts are possible, and this alone does not make a timestamp filter correct. Only the endpoint or the host binding it and its backing data may assert this. Absent or false means not established, not known mutable." .
 
 ik:requires a rdf:Property ;
     rdfs:range rdfs:Resource ;

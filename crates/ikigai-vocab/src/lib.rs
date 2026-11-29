@@ -724,6 +724,9 @@ pub fn to_turtle(description: &Description) -> String {
         for class in action.failures.classes().unwrap_or_default() {
             preds.push(format!("ik:mayFail {}", failure_class_term(*class)));
         }
+        if action.verb == ikigai_core::Verb::Source && action.append_only {
+            preds.push("ik:sourceAppendOnly true".to_string());
+        }
         if action.existence_sensitive {
             preds.push("ik:existenceSensitive true".to_string());
         }
@@ -832,6 +835,13 @@ pub fn to_text(description: &Description) -> String {
     if !description.verbs.is_empty() {
         let verbs: Vec<&str> = description.verbs.iter().map(|v| verb_name(*v)).collect();
         s.push_str(&format!("verbs: {}\n", verbs.join(", ")));
+    }
+    if description
+        .action_specs()
+        .iter()
+        .any(|a| a.verb == ikigai_core::Verb::Source && a.append_only)
+    {
+        s.push_str("source history: append-only\n");
     }
     for input in &description.inputs {
         let opt = if input.required { "" } else { " (optional)" };

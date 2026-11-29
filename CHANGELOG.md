@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.6 (unreleased)
+
+- Source actions can declare append-only history in their description; Meta and the catalog
+  expose the commitment (ledger #4589). Absent and false mean not established. No persisted
+  data changes; existing descriptions remain unestablished.
+
 ## 0.5.5 (2026-11-29)
 
 A patch release: additive descriptions of fixed delegation grants in Meta and the catalog.

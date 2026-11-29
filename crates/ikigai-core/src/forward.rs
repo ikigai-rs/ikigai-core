@@ -189,6 +189,9 @@ pub(crate) fn project(
             continue;
         };
         spec.verb = verb;
+        if verb != Verb::Source {
+            spec.append_only = false;
+        }
         for argument in &forward.fixed {
             // A capture whose name is its own variable is stated once: as the binding.
             if matches!(&argument.value, FixedValue::Capture(var) if *var == argument.name) {
