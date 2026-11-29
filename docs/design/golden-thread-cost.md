@@ -464,3 +464,20 @@ last-cut validity, which is what makes hits O(1). Re-run this benchmark after ea
 The §5 differential test is an oracle, not a second implementation behind a `testkit` switch:
 `tests/thread_sets.rs` computes every answer and closure from the composition alone, so the same
 test runs unchanged before and after each PR, and the kernel carries no dead representation.
+
+### 7.2 Last-cut validity (the second PR)
+
+As §3.A describes, with three details:
+
+- **The log holds a WEAK handle and the name.** With strong handles (the first PR) the log kept
+  every cut name of the last `CUT_LOG` alive, and the last-cut table could not tell a thread no
+  set holds from one the log holds. A logged cut whose handle has died is tested by name: a set
+  that contains the name holds a handle interned since, and no live handle means no set holds it.
+- **The sweep is a pass over the last-cut table**: it keeps a thread whose handle someone else
+  holds (`Arc::strong_count > 1`), which every member of every resident entry's set is. It no
+  longer walks every entry's threads.
+- **A hit that walks moves the entry's sequence forward** to the current one, under the cache
+  lock, so an entry that outlives the log's horizon pays the walk once, not on every hit.
+  `Dependent::live` (a listener's "this cut invalidated it") is the entry's sequence at or after
+  the thread's previous cut, the equivalent of "its edge was pinned at the generation this cut
+  moved".
