@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.4 (unreleased)
+## 0.5.4 (2026-11-29)
 
 A patch release: how the kernel carries golden threads changes, and what they mean does not, and
 one additive builder. No public shape, wire or cache-key change, and no behavior change unless a
