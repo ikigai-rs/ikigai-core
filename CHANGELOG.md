@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.5 (unreleased)
+## 0.5.5 (2026-11-29)
 
 A patch release: additive descriptions of fixed delegation grants in Meta and the catalog.
 A kernel with no grants serves the same descriptions as before.
