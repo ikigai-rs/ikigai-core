@@ -62,7 +62,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 
@@ -70,7 +70,7 @@ use crate::body::Body;
 use crate::error::Error;
 use crate::repr::{Expiry, Provenance, Representation, Stale, Thread, Time};
 use crate::request::RequestId;
-use crate::thread_set::{intern, lookup, Handle, ThreadSet};
+use crate::thread_set::{lookup, Handle, Interned, ThreadSet};
 use crate::uncached::Declined;
 
 /// How many recent cuts the race check remembers. A store whose snapshot predates
@@ -1236,9 +1236,9 @@ struct CacheState {
     /// deadline in the future. Apart from `entries` so a failure is never a `CacheEntry`, never
     /// counted against the byte bound, and never handed to a [`CachePolicy`].
     failures: HashMap<CacheKey, FailedSlot>,
-    /// Each cut thread's LAST cut, by interned id (ledger #4581). An entry is valid while
-    /// every thread in its set was last cut at or before the entry's `valid_at`.
-    last_cut: HashMap<u64, LastCut>,
+    /// Each cut thread's LAST cut, by name (ledger #4581). An entry is valid while every
+    /// thread in its set was last cut at or before the entry's `valid_at`.
+    last_cut: HashMap<Thread, LastCut>,
     /// The most recent cuts, oldest first. See [`Logged`].
     cuts: VecDeque<Logged>,
     /// The highest cut sequence no longer retained in `cuts`. A snapshot older than
@@ -1790,7 +1790,7 @@ impl ReprCache {
         let (seq, handle, previous) = state.record_cut(thread);
         self.cut_seq.store(seq, Ordering::Release);
         // Judged against the thread's PREVIOUS cut: `record_cut` just replaced it.
-        let dependents = state.dependents_before(&handle, previous);
+        let dependents = state.dependents_before(handle.as_ref(), previous);
         observe(seq, &dependents)
     }
 
@@ -1911,15 +1911,8 @@ impl ReprCache {
     /// How many times `thread` has been cut, as tracked (`0` for a thread never cut,
     /// or one swept because nothing held it — see `sweep_last_cuts`).
     pub(crate) fn generation(&self, thread: &Thread) -> u64 {
-        // A name no handle is alive for has no tracked generation (a tracked one holds it).
-        let Some(handle) = lookup(thread.as_str()) else {
-            return 0;
-        };
         let state = self.state.lock().expect("cache lock");
-        state
-            .last_cut
-            .get(&handle.id())
-            .map_or(0, |last| last.count)
+        state.last_cut.get(thread).map_or(0, |last| last.count)
     }
 
     /// One row per entry for `urn:kernel:cache`: the IRI it was resolved from, its
@@ -1948,8 +1941,8 @@ impl ReprCache {
         let state = self.state.lock().expect("cache lock");
         state
             .last_cut
-            .values()
-            .map(|last| (last.thread.thread().as_str().to_string(), last.count))
+            .iter()
+            .map(|(thread, last)| (thread.as_str().to_string(), last.count))
             .collect()
     }
 
@@ -2000,12 +1993,16 @@ pub(crate) struct EntryEdges {
     pub(crate) threads: Vec<String>,
 }
 
-/// One thread's last cut (ledger #4581): its handle, which keeps the name interned to
-/// this id while it is tracked, the sequence of its latest cut, and how many times it has
-/// been cut, which `urn:kernel:threads` reports.
+/// One thread's last cut (ledger #4581): the sequence of its latest cut, how many times it
+/// has been cut (which `urn:kernel:threads` reports), and a WEAK handle on the thread as it
+/// was interned at that cut, which the sweep asks first whether any set still holds it.
+///
+/// Weak, not strong: the intern table is process-wide, so a strong handle here would keep
+/// the name alive for every OTHER cache in the process too, and two kernels cutting the
+/// same names would each hold the other's alive, so neither sweep could forget one.
 #[derive(Debug)]
 struct LastCut {
-    thread: Handle,
+    handle: Weak<Interned>,
     seq: u64,
     count: u64,
 }
@@ -2016,7 +2013,7 @@ struct LastCut {
 /// by id, and once it has died the name is looked up again ([`CacheState::logged_in`]).
 #[derive(Debug)]
 struct Logged {
-    handle: std::sync::Weak<crate::thread_set::Interned>,
+    handle: Weak<Interned>,
     thread: Thread,
     seq: u64,
 }
@@ -2044,24 +2041,32 @@ pub(crate) struct Dependent<'a> {
 impl CacheState {
     /// Record a cut of `thread` as the next sequence and log it; returns the sequence,
     /// the thread's handle, and the sequence of its previous cut (`0` if none is tracked).
-    fn record_cut(&mut self, thread: Thread) -> (u64, Handle, u64) {
-        let handle = intern(thread.as_str());
+    fn record_cut(&mut self, thread: Thread) -> (u64, Option<Handle>, u64) {
+        // The thread's live handle, if any set holds it. None means no set contains the
+        // thread, so nothing needs its id: a set that takes the name later is stored after
+        // this cut, and the race check finds the cut by name.
+        let handle = lookup(thread.as_str());
+        let weak = handle.as_ref().map_or_else(Weak::new, Arc::downgrade);
         self.seq += 1;
         let seq = self.seq;
-        let last = self.last_cut.entry(handle.id()).or_insert_with(|| LastCut {
-            thread: Arc::clone(&handle),
-            seq: 0,
-            count: 0,
-        });
+        let last = self
+            .last_cut
+            .entry(thread.clone())
+            .or_insert_with(|| LastCut {
+                handle: Weak::new(),
+                seq: 0,
+                count: 0,
+            });
         let previous = std::mem::replace(&mut last.seq, seq);
         last.count += 1;
+        last.handle = weak.clone();
         if self.cuts.len() >= CUT_LOG {
             if let Some(forgotten) = self.cuts.pop_front() {
                 self.horizon = forgotten.seq;
             }
         }
         self.cuts.push_back(Logged {
-            handle: Arc::downgrade(&handle),
+            handle: weak,
             thread,
             seq,
         });
@@ -2071,7 +2076,11 @@ impl CacheState {
     /// Every resident entry whose set holds `thread`, judged against the thread's cut
     /// before the one just recorded (`previous`): one membership test per entry, no
     /// allocation per entry.
-    fn dependents_before(&self, thread: &Handle, previous: u64) -> Vec<Dependent<'_>> {
+    fn dependents_before(&self, thread: Option<&Handle>, previous: u64) -> Vec<Dependent<'_>> {
+        // No live handle: no set holds the thread, so no entry depends on it.
+        let Some(thread) = thread else {
+            return Vec::new();
+        };
         self.entries
             .iter()
             .filter(|(_, entry)| entry.representation.thread_set().contains_id(thread.id()))
@@ -2114,7 +2123,7 @@ impl CacheState {
         }
         set.iter().any(|thread| {
             self.last_cut
-                .get(&thread.id())
+                .get(thread.thread())
                 .is_some_and(|last| last.seq > since)
         })
     }
@@ -2170,17 +2179,18 @@ impl CacheState {
             .any(|logged| Self::logged_in(threads, logged))
     }
 
-    /// Forget the last cut of every thread nothing else holds.
+    /// Forget the last cut of every thread no set holds.
     ///
     /// The map is keyed by thread, and a thread name can derive from caller input (a
     /// mutating verb auto-cuts a thread named after its target), so it is the same
     /// exhaustion vector as the entry map with a different key. Forgetting is safe
     /// exactly when no SET holds the thread (ledger #4581): a last cut is only ever
     /// compared for a member of a resident entry's set, and every set holds a handle on
-    /// each of its members, so a handle this map alone holds (`strong_count == 1`) is
-    /// one no entry, in-flight request or held representation can contain. A set that
-    /// later takes the name interns it afresh and is stored valid as of then, after
-    /// every cut forgotten here; the race check reads the cut log, not this map.
+    /// each of its members, so a thread no live handle names is one no entry, in-flight
+    /// request or held representation can contain. A set that takes the name later is
+    /// stored valid after every cut forgotten here; the race check reads the cut log, not
+    /// this map. Liveness is the process-wide table's, never another cache's: this map
+    /// holds its handles weakly.
     ///
     /// The sweep costs one pass over the map, not over the entries' threads. When the
     /// threads still held alone exceed the base watermark, a sweep cannot bring the map
@@ -2195,8 +2205,11 @@ impl CacheState {
         {
             self.sweeps += 1;
         }
-        self.last_cut
-            .retain(|_, last| Arc::strong_count(&last.thread) > 1);
+        // The handle as of the last cut answers first; a thread no set held then may be
+        // held now (an entry stored after the cut), so a dead one is looked up by name.
+        self.last_cut.retain(|thread, last| {
+            last.handle.strong_count() > 0 || lookup(thread.as_str()).is_some()
+        });
         self.sweep_at = self.last_cut.len().saturating_mul(2);
     }
 }
@@ -2976,6 +2989,29 @@ mod tests {
         assert_eq!(rows[0], ("urn:data:pinned".to_string(), 1));
         // …and the entry that pins it is still valid, which is what makes it safe.
         assert!(cache.probe(&key(1), None));
+    }
+
+    /// Two caches in one process that cut the same names must each still forget them
+    /// (ledger #4581). Interned handles are process-wide, so a last-cut table that held
+    /// them strongly kept every name the OTHER cache had cut alive, and neither sweep
+    /// could ever forget one: the exhaustion the sweep exists to stop.
+    #[test]
+    fn a_sweep_is_not_held_up_by_another_cache_cutting_the_same_names() {
+        let a = ReprCache::new(Arc::new(Lru::with_bound(CacheBound::new(4, 1 << 20))));
+        let b = ReprCache::new(Arc::new(Lru::with_bound(CacheBound::new(4, 1 << 20))));
+        for n in 0..2100 {
+            let name = format!("urn:data:shared-flood:{n}");
+            a.cut(Thread::new(name.clone()));
+            b.cut(Thread::new(name));
+        }
+        assert!(a.store(key(1), "a".into(), repr(8), a.snapshot(), None));
+        assert!(b.store(key(1), "b".into(), repr(8), b.snapshot(), None));
+        assert!(
+            a.generation_rows().is_empty() && b.generation_rows().is_empty(),
+            "each sweep forgets what no set holds: {} and {} kept",
+            a.generation_rows().len(),
+            b.generation_rows().len()
+        );
     }
 
     #[test]

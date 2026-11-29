@@ -473,9 +473,15 @@ As §3.A describes, with three details:
   every cut name of the last `CUT_LOG` alive, and the last-cut table could not tell a thread no
   set holds from one the log holds. A logged cut whose handle has died is tested by name: a set
   that contains the name holds a handle interned since, and no live handle means no set holds it.
-- **The sweep is a pass over the last-cut table**: it keeps a thread whose handle someone else
-  holds (`Arc::strong_count > 1`), which every member of every resident entry's set is. It no
-  longer walks every entry's threads.
+- **The sweep is a pass over the last-cut table**: it keeps a thread some set still holds, which
+  every member of every resident entry's set is. It no longer walks every entry's threads.
+  As first merged (PR 386) the table held each thread's handle strongly and kept a thread whose
+  `Arc::strong_count` exceeded 1. That was wrong, because the intern table is process-wide: two
+  caches cutting the same names each held the other's handles, so neither sweep could forget
+  one. The table is now keyed by name and holds the handle weakly, and the sweep keeps a thread
+  whose handle as of its last cut is alive or whose name has a live handle now (PR 387,
+  `a_sweep_is_not_held_up_by_another_cache_cutting_the_same_names`). A cut no longer interns
+  anything: a name no set holds needs no id.
 - **A hit that walks moves the entry's sequence forward** to the current one, under the cache
   lock, so an entry that outlives the log's horizon pays the walk once, not on every hit.
   `Dependent::live` (a listener's "this cut invalidated it") is the entry's sequence at or after
