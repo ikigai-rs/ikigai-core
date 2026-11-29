@@ -27,8 +27,10 @@
 //! - **accumulator**: `urn:acc:{k}` sources `urn:acc:{k-1}` and then `urn:seq:{k}`, a chain
 //!   built beside it. The accumulator already holds every thread of `seq:{k-1}` but none of
 //!   its tree.
+//! - **accumulator, stride 3**: the same, except that `urn:acc3:{k}` reads `urn:seq3:{3k}`, so
+//!   the chain has grown by three threads since the accumulator last read it.
 //!
-//! The last column is the time to build the accumulator to N steps, one request per step:
+//! The build column is the time to build the accumulator to N steps, one request per step:
 //! quadratic in N when its per-request cost is linear in N, linear when that cost is flat.
 //!
 //! The joins' cache holds both chains whole; every other shape reads only the level below,
@@ -94,8 +96,14 @@ fn rung(ladder: &'static str, b_first: bool) -> AsyncFnEndpoint {
 }
 
 /// A fan-in of `first` and `second` at the same level `n`, or at `n - 1` for `first` when
-/// `first_below` (the accumulator reading its previous value).
-fn fan_in(first: &'static str, first_below: bool, second: &'static str) -> AsyncFnEndpoint {
+/// `first_below` (the accumulator reading its previous value). `second` is read at
+/// `stride × n`.
+fn fan_in(
+    first: &'static str,
+    first_below: bool,
+    second: &'static str,
+    stride: u64,
+) -> AsyncFnEndpoint {
     AsyncFnEndpoint::new(first, move |inv| {
         let n = number(inv, "n");
         Box::pin(async move {
@@ -107,7 +115,8 @@ fn fan_in(first: &'static str, first_below: bool, second: &'static str) -> Async
             if let Some(at) = at {
                 inv.source(&iri(format!("urn:{first}:{at}"))).await?;
             }
-            inv.source(&iri(format!("urn:{second}:{n}"))).await?;
+            inv.source(&iri(format!("urn:{second}:{}", stride * n)))
+                .await?;
             Ok(fresh())
         })
     })
@@ -122,8 +131,10 @@ fn kernel(bound: usize) -> Kernel {
     let space = bind(space, "urn:left:{n}", chain("left"));
     let space = bind(space, "urn:right:{n}", chain("right"));
     let space = bind(space, "urn:seq:{n}", chain("seq"));
-    let space = bind(space, "urn:join:{n}", fan_in("left", false, "right"));
-    let space = bind(space, "urn:acc:{n}", fan_in("acc", true, "seq"));
+    let space = bind(space, "urn:seq3:{n}", chain("seq3"));
+    let space = bind(space, "urn:join:{n}", fan_in("left", false, "right", 1));
+    let space = bind(space, "urn:acc:{n}", fan_in("acc", true, "seq", 1));
+    let space = bind(space, "urn:acc3:{n}", fan_in("acc3", true, "seq3", 3));
     let space = bind(space, "urn:same:a:{n}", rung("same", false));
     let space = bind(space, "urn:same:b:{n}", rung("same", false));
     let space = bind(space, "urn:crossed:a:{n}", rung("crossed", false));
@@ -191,18 +202,18 @@ fn ladder(name: &str, size: u64) -> String {
     per(timed, SAMPLES)
 }
 
-/// The accumulator at `size` steps: per request over the next steps, and the time to build
-/// it. Each step's request also computes `seq:{k}` (one level over a hit), which is timed
-/// with it.
-fn accumulator(size: u64) -> (String, Duration) {
+/// The accumulator `name` at `size` steps: per request over the next steps, and the time to
+/// build it. Each step's request also computes the chain's new levels (each one level over a
+/// hit), which are timed with it.
+fn accumulator(name: &str, size: u64) -> (String, Duration) {
     let kernel = kernel(64);
     let started = Instant::now();
     for k in 0..size {
-        source(&kernel, format!("urn:acc:{k}"));
+        source(&kernel, format!("urn:{name}:{k}"));
     }
     let build = started.elapsed();
     let timed = (size..size + SAMPLES)
-        .map(|k| source(&kernel, format!("urn:acc:{k}")))
+        .map(|k| source(&kernel, format!("urn:{name}:{k}")))
         .sum();
     (per(timed, SAMPLES), build)
 }
@@ -217,22 +228,23 @@ fn main() {
         })
         .unwrap_or_else(|| vec![1_000, 2_000, 4_000, 8_000]);
     println!(
-        "| size | disjoint, interleaved | disjoint, contiguous | ladder, one order | ladder, crossed | accumulator | accumulator, build |"
+        "| size | disjoint, interleaved | disjoint, contiguous | ladder, one order | ladder, crossed | accumulator | accumulator, build | accumulator, stride 3 |"
     );
     println!(
-        "|-----:|----------------------:|---------------------:|------------------:|----------------:|------------:|-------------------:|"
+        "|-----:|----------------------:|---------------------:|------------------:|----------------:|------------:|-------------------:|---------------------:|"
     );
     for size in sizes {
         let same = ladder("same", size);
         let crossed = ladder("crossed", size);
-        let (acc, build) = accumulator(size);
+        let (acc, build) = accumulator("acc", size);
+        let (acc3, _) = accumulator("acc3", size);
         let build = if build.as_millis() >= 1_000 {
             format!("{:.2} s", build.as_secs_f64())
         } else {
             format!("{} ms", build.as_millis())
         };
         println!(
-            "| {size} | {} | {} | {same} | {crossed} | {acc} | {build} |",
+            "| {size} | {} | {} | {same} | {crossed} | {acc} | {build} | {acc3} |",
             disjoint(size, true),
             disjoint(size, false),
         );
