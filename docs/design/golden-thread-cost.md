@@ -415,7 +415,9 @@ last-cut validity, which is what makes hits O(1). Re-run this benchmark after ea
     and cut T. Release the gate: the store must be declined.
   - Both can be written against today's code, where they are expected to pass because the
     checks compare names. Neither was written or run in this spike. Landing them *before*
-    the migration makes them regression pins, not only tests of the new code.
+    the migration makes them regression pins, not only tests of the new code. Since
+    written, with the race pins, the accessor pins and the property test, in
+    `crates/ikigai-core/tests/thread_sets.rs` (ledger #4581).
 - **A pin per public accessor.** `threads()`, `Provenance::threads` and `CacheEntry::edges`
   read the same sets before and after.
 - **The benchmark itself, as the before and after.** The acceptance bar is a stored miss that
