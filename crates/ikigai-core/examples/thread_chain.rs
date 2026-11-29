@@ -6,6 +6,7 @@
 //! ```text
 //! cargo run --release -p ikigai-core --example thread_chain
 //! THREAD_CHAIN_DEPTHS=1000,8000,32000 cargo run --release -p ikigai-core --example thread_chain
+//! THREAD_CHAIN_CLEAN_REUSE=1 cargo run --release -p ikigai-core --example thread_chain
 //! ```
 //!
 //! `urn:chain:N` sources `urn:chain:N-1`, down to a leaf at `urn:chain:0`. Three numbers
@@ -20,6 +21,11 @@
 //! - **not stored**: the same chain with answers that are never stored, requested cold:
 //!   D invocations in one request, reported per invocation. Its answers carry no threads,
 //!   so this is what depth alone costs.
+//!
+//! With `THREAD_CHAIN_CLEAN_REUSE=1` the kernel runs with clean reuse on
+//! (`Kernel::with_clean_reuse`, ledger #4581) under a nesting budget of [`CLEAN_BUDGET`]
+//! instead of an unbounded one: the stored chain still builds to any depth, one level per
+//! request over a clean hit, and the cold unstored chain is refused at the budget.
 //!
 //! The cache is bounded at 64 entries (only the level below is ever read), so memory
 //! stays at about 64 × D thread edges and eviction cost is constant; the default bound is
@@ -42,6 +48,13 @@ const SAMPLES: u32 = 64;
 /// in a release build (ledger #4578), so a 2 MiB thread holds about 380.
 const STACK_PER_LEVEL: usize = 16 << 10;
 
+/// The nesting budget under clean reuse: what one level over a hit needs, with room.
+const CLEAN_BUDGET: u32 = 8;
+
+fn clean_reuse() -> bool {
+    std::env::var("THREAD_CHAIN_CLEAN_REUSE").is_ok_and(|v| v == "1")
+}
+
 fn chain(stored: bool) -> Kernel {
     let level = AsyncFnEndpoint::new("level", move |inv| {
         let n: u64 = inv
@@ -60,17 +73,25 @@ fn chain(stored: bool) -> Kernel {
         })
     });
     let space = EndpointSpace::new().bind(UriTemplate::parse("urn:chain:{n}").unwrap(), level);
-    Kernel::new(Arc::new(space))
-        // A cached level counts the depth below it (δ, ledger #3792): without a budget this
-        // large the hit on level D-1 would be refused at the default of 64.
-        .with_max_depth(u32::MAX / 2)
-        .with_cache_policy(Arc::new(Lru::with_bound(CacheBound::new(64, usize::MAX))))
+    let kernel = Kernel::new(Arc::new(space))
+        .with_cache_policy(Arc::new(Lru::with_bound(CacheBound::new(64, usize::MAX))));
+    if clean_reuse() {
+        // A clean hit is served at any depth (ledger #4581), so one level over the hit on
+        // the level below is all a request needs.
+        return kernel.with_max_depth(CLEAN_BUDGET).with_clean_reuse(true);
+    }
+    // A cached level counts the depth below it (δ, ledger #3792): without a budget this
+    // large the hit on level D-1 would be refused at the default of 64.
+    kernel.with_max_depth(u32::MAX / 2)
+}
+
+fn issue(kernel: &Kernel, n: u64) -> ikigai_core::Result<ikigai_core::Representation> {
+    let target = Iri::parse(format!("urn:chain:{n}")).expect("an IRI");
+    block_on(kernel.issue(Request::new(Verb::Source, target), &Capability::root()))
 }
 
 fn source(kernel: &Kernel, n: u64) {
-    let target = Iri::parse(format!("urn:chain:{n}")).expect("an IRI");
-    block_on(kernel.issue(Request::new(Verb::Source, target), &Capability::root()))
-        .expect("the chain resolves");
+    issue(kernel, n).expect("the chain resolves");
 }
 
 fn per(total: Duration, count: u32) -> String {
@@ -110,9 +131,18 @@ fn stored(depth: u64) -> (String, String, String) {
     (miss, hit, per(started.elapsed(), SAMPLES))
 }
 
-/// The unstored chain at depth `depth`, cold, per invocation: the best of three.
+/// The unstored chain at depth `depth`, cold, per invocation: the best of three. Under
+/// clean reuse's small budget it is refused, which is the point: nothing is cached.
 fn unstored(depth: u64) -> String {
     let kernel = chain(false);
+    if clean_reuse() {
+        return match issue(&kernel, depth) {
+            Err(ikigai_core::Error::DepthExceeded { .. }) => {
+                format!("refused at budget {CLEAN_BUDGET}")
+            }
+            other => panic!("the cold chain under a small budget: {other:?}"),
+        };
+    }
     let best = (0..3)
         .map(|_| {
             let started = Instant::now();
@@ -138,6 +168,9 @@ fn main() {
     let worker = std::thread::Builder::new()
         .stack_size(stack)
         .spawn(move || {
+            if clean_reuse() {
+                println!("clean reuse on, nesting budget {CLEAN_BUDGET}\n");
+            }
             println!(
                 "| depth | stored, miss | stored, hit | stored, hit after a cut | not stored, per invocation |"
             );

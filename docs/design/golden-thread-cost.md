@@ -487,3 +487,37 @@ As §3.A describes, with three details:
   `Dependent::live` (a listener's "this cut invalidated it") is the entry's sequence at or after
   the thread's previous cut, the equivalent of "its edge was pinned at the generation this cut
   moved".
+
+### 7.3 Reuse at any depth for clean entries (the third part)
+
+`Kernel::with_clean_reuse(bool)`, off by default. Each entry and cached failure records δ as
+before, plus the depth it was computed at and a clean bit, computed bottom-up beside `reach`: a
+`DepthExceeded` handed to an invocation, or a sub-answer reported not clean, marks the invocation
+not clean (`Recorded::unclean`), whether or not its endpoint goes on to answer. With the switch on,
+`Admit` serves a clean entry at any depth and any other only at its own; with it off, exactly the
+`n + δ ≤ max_depth` rule.
+
+Two things the brief's premise did not account for, both pinned in `tests/clean_reuse.rs`:
+
+- **No stored entry is ever unclean today.** The case the clean bit exists for, a composite that
+  catches a child's `DepthExceeded` and answers, is already forced uncacheable by R4.5 (a failure
+  with no stated expiry makes its catcher `Always`), and so is everything above it. So the tests
+  "a catching composite is served at its own depth" and "uncleanliness propagates through a hit"
+  cannot be built end to end; the cache's admission of an unclean entry is pinned in `cache.rs`
+  and the propagation in `endpoint.rs`, and the end-to-end pin is that such a composite is never
+  stored. With the switch off, an unclean entry could not be served anyway: its computation
+  reached past the budget, so `n + δ > max_depth` at every `n`. The bit guards the switch against
+  a later change to R4.5; as R4.5 stands, "on" means "a stored entry is served at any depth
+  within the budget".
+- **"Depth decides whether an answer is produced, never what it is" does not hold with the switch
+  on for an endpoint that catches a refusal.** Such an endpoint reading a name that a cold
+  evaluation cannot finish under the budget answers its fallback cold, and the name's value once
+  the name is cached clean. The catcher is never stored, so nothing stale is served, but its
+  answer depends on what is cached. That is the across-requests question the brief left open,
+  answered for this shape; it is a reason to keep the default off until hosts that catch
+  refusals are known.
+
+Measured with the switch on (`THREAD_CHAIN_CLEAN_REUSE=1`): the stored chain builds and is
+served to 32,000 levels under a nesting budget of 8, at the same cost per request as unbounded
+(miss about 3.7 µs, hit about 0.6 µs), where with the switch off it needs a budget of at least the
+chain's height. The cold unstored chain is refused at 8, as it must be.

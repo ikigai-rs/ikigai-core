@@ -2,8 +2,23 @@
 
 ## 0.5.4 (unreleased)
 
-A patch release: how the kernel carries golden threads changes, and what they mean does not. No
-public shape, wire, cache-key or behavior change.
+A patch release: how the kernel carries golden threads changes, and what they mean does not, and
+one additive builder. No public shape, wire or cache-key change, and no behavior change unless a
+host turns the new builder on.
+
+### Added
+
+- **`Kernel::with_clean_reuse(bool)`, off by default** (ledger #4581). Each cache entry (and each
+  cached failure) now records whether its computation was **clean** (no `DepthExceeded` anywhere
+  in it, a hit counting its entry's bit, a caught refusal counting too) and the depth it was
+  computed at. With the switch on, a clean entry is served at any depth within the nesting budget,
+  not only where `n + δ ≤ max_depth`, and one that is not clean only at its own depth; the budget
+  check still comes first. A chain of any height then builds under a small budget, one level per
+  request over a clean hit: on the chain benchmark, 32,000 levels under a budget of 8, at the same
+  per-request cost. Off, the rule is exactly today's. Two facts the switch rests on, pinned in
+  `tests/clean_reuse.rs`: every stored entry is clean today (a composite that catches a refusal
+  is uncacheable, R4.5), and with the switch on an answer that catches a refusal can depend on
+  what is cached, which is why it is off by default.
 
 ### Changed
 
