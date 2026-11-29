@@ -14,6 +14,9 @@
 //!   store declines the store (R4.2), at depth 1 and at depth 1,000.
 //! - **The public accessors.** `Representation::threads()` and `Provenance::threads` name
 //!   the full closure.
+//! - **Evicted descendants.** A stored ancestor whose descendants were evicted is still
+//!   dropped by a cut of a thread only those descendants declared (§8). The random
+//!   composition below also counts such cuts and requires that it saw some.
 //! - **No more, no less.** A seeded random composition (a DAG of endpoints, cacheable or
 //!   not, with declared threads, misses, piped provenance and a small cache bound, so
 //!   entries are evicted) is driven through reads, writes, watcher cuts and generation
@@ -113,6 +116,67 @@ fn force_sweep(kernel: &Kernel, tag: &str) {
         !threads.contains(&format!("urn:noise:{tag}:0")),
         "the sweep ran and forgot the noise:\n{threads}"
     );
+}
+
+/// ★ A STORED ANCESTOR OF EVICTED DESCENDANTS IS STILL CUT (golden-thread-cost §8).
+/// `urn:e:top` sources `urn:e:mid`, which sources `urn:e:leaf`, which declares `urn:t:L`.
+/// At a bound of two the leaf and then the middle are evicted while the top stays stored.
+/// A cut of the leaf's own name, or of the thread it declared, must still drop the top. A
+/// representation that reached a child's threads through the child's cache ENTRY would lose
+/// both cuts here, so this pins the case for any change to how a composite holds them.
+#[test]
+fn a_stored_ancestor_of_evicted_descendants_is_still_cut() {
+    for thread in ["urn:e:leaf", "urn:t:L"] {
+        let relay = |below: &'static str| {
+            AsyncFnEndpoint::new("relay", move |inv| {
+                Box::pin(async move {
+                    inv.source(&iri(below)).await?;
+                    Ok(text("relay").cacheable())
+                })
+            })
+        };
+        let space = fillers(
+            EndpointSpace::new()
+                .bind(Exact::new("urn:e:top"), relay("urn:e:mid"))
+                .bind(Exact::new("urn:e:mid"), relay("urn:e:leaf"))
+                .bind(
+                    Exact::new("urn:e:leaf"),
+                    AsyncFnEndpoint::new("leaf", |_| {
+                        Box::pin(async { Ok(text("leaf").cacheable().depends_on("urn:t:L")) })
+                    }),
+                ),
+        );
+        let kernel = Kernel::new(Arc::new(space))
+            .with_cache_policy(Arc::new(Lru::with_bound(CacheBound::new(2, usize::MAX))));
+        let top = read(&kernel, "urn:e:top");
+        assert!(names(&top).contains(thread), "{thread}: the top's closure");
+        read(&kernel, "urn:x:fill:1");
+        assert!(
+            !cached(&kernel, "urn:e:leaf"),
+            "{thread}: the leaf is evicted"
+        );
+        assert!(
+            !cached(&kernel, "urn:e:mid"),
+            "{thread}: the middle is evicted"
+        );
+        assert!(
+            cached(&kernel, "urn:e:top"),
+            "{thread}: the top stays stored"
+        );
+        // A hit makes the top the most recently used, so the sweep's own store evicts the
+        // filler, not the top.
+        read(&kernel, "urn:e:top");
+        force_sweep(&kernel, &format!("ancestor-{thread}"));
+        assert!(
+            cached(&kernel, "urn:e:top"),
+            "{thread}: the sweep keeps the top"
+        );
+        kernel.cut(thread);
+        assert!(
+            !cached(&kernel, "urn:e:top"),
+            "{thread}: a cut below evicted descendants drops the stored top"
+        );
+    }
 }
 
 /// ★ PIPED PROVENANCE HELD ACROSS A SWEEP IS STILL CUT (§5). A caller holds an answer that
@@ -687,6 +751,11 @@ fn expected_closure(
 /// Before a cut of `thread`: every live entry hangs from exactly its closure, and
 /// `urn:kernel:dependents` names exactly the live entries that hang from `thread`. After
 /// it: exactly those are no longer served, and every other live entry still is.
+///
+/// Returns how many live entries hang from a node's own thread while that node, which
+/// could have been stored, is not resident: a child evicted before its thread is cut while
+/// its parent stays stored. That is the case any representation that does not copy a
+/// child's threads into its parent can lose, so the drivers assert that it happens.
 fn cut_and_check(
     kernel: &Kernel,
     world: &Arc<Mutex<World>>,
@@ -694,11 +763,15 @@ fn cut_and_check(
     thread: &str,
     seed: u64,
     step: usize,
-) {
-    let live: Vec<Resident> = residents(&ask(kernel, "cache", &[("as", "text/turtle")]))
-        .into_iter()
-        .filter(|entry| entry.live)
-        .collect();
+) -> usize {
+    let resident = residents(&ask(kernel, "cache", &[("as", "text/turtle")]));
+    let evicted_child = thread
+        .strip_prefix("urn:n:")
+        .and_then(|i| i.parse::<usize>().ok())
+        .is_some_and(|i| {
+            world.lock().unwrap().storable(i) && !resident.iter().any(|e| e.target == thread)
+        });
+    let live: Vec<Resident> = resident.into_iter().filter(|entry| entry.live).collect();
     {
         let world = world.lock().unwrap();
         for entry in &live {
@@ -736,6 +809,13 @@ fn cut_and_check(
             entry.target,
             entry.threads
         );
+    }
+    if evicted_child {
+        live.iter()
+            .filter(|entry| entry.threads.contains(thread))
+            .count()
+    } else {
+        0
     }
 }
 
@@ -778,7 +858,10 @@ fn answered(
     }
 }
 
-fn drive(seed: u64, budget: Budget) {
+/// Drives one seed; returns how many cuts reached a stored parent of an evicted child
+/// (`cut_and_check`).
+fn drive(seed: u64, budget: Budget) -> usize {
+    let mut orphans = 0;
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let world = Arc::new(Mutex::new(World::generate(&mut rng)));
     let kernel = world_kernel(&world, budget);
@@ -834,17 +917,17 @@ fn drive(seed: u64, budget: Budget) {
         } else if roll < 75 {
             let k = rng.below(EXTERNAL);
             world.lock().unwrap().external[k] += 1;
-            cut_and_check(&kernel, &world, &pipes, &format!("urn:ext:{k}"), seed, step);
+            orphans += cut_and_check(&kernel, &world, &pipes, &format!("urn:ext:{k}"), seed, step);
         } else if roll < 90 {
             let i = rng.below(NODES);
             world.lock().unwrap().own[i] += 1;
-            cut_and_check(&kernel, &world, &pipes, &format!("urn:n:{i}"), seed, step);
+            orphans += cut_and_check(&kernel, &world, &pipes, &format!("urn:n:{i}"), seed, step);
         } else if roll < 95 {
             // A cut of a missing name: nothing changed, but whatever caught the miss
             // hangs from it and is dropped.
             let i = rng.below(NODES);
             let c = rng.below(3);
-            cut_and_check(
+            orphans += cut_and_check(
                 &kernel,
                 &world,
                 &pipes,
@@ -856,13 +939,18 @@ fn drive(seed: u64, budget: Budget) {
             force_sweep(&kernel, &format!("{seed}-{step}"));
         }
     }
+    orphans
 }
 
 #[test]
 fn every_answer_and_every_cut_matches_the_oracle() {
-    for seed in 0..SEEDS {
-        drive(seed, UNBOUNDED);
-    }
+    let orphans: usize = (0..SEEDS).map(|seed| drive(seed, UNBOUNDED)).sum();
+    // The cuts above include children evicted before their thread was cut while a parent
+    // stayed stored, and every such parent was dropped (`cut_and_check`).
+    assert!(
+        orphans > 0,
+        "no cut reached a stored parent of an evicted child"
+    );
 }
 
 /// ★ CLEAN REUSE, NO MORE AND NO LESS (ledger #4581). The same compositions under a budget

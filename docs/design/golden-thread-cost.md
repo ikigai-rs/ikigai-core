@@ -521,3 +521,384 @@ Measured with the switch on (`THREAD_CHAIN_CLEAN_REUSE=1`): the stored chain bui
 served to 32,000 levels under a nesting budget of 8, at the same cost per request as unbounded
 (miss about 3.7 µs, hit about 0.6 µs), where with the switch off it needs a budget of at least the
 chain's height. The cold unstored chain is refused at 8, as it must be.
+
+## 8. Merging two sets built apart
+
+**Status:** proposed, 2026-11-29. A design spike after ledger #4581: nothing in core's behavior
+changes with this section. Its deliverables are this section, the benchmark
+`crates/ikigai-core/examples/thread_fan_in.rs` and two pins in `tests/thread_sets.rs` (§8.2.6). A
+prototype of the recommendation (§8.4) is on the branch `spike/thread-set-witness-prototype`,
+two commits over this one, and is not part of this change.
+
+After §7 a chain is flat, because each level adds one thread to one child's set. The open
+question was the other merge: a composite that reads two sub-answers whose sets were built
+separately and whose ids interleave. Measured in isolation, that union costs about 40 ns per
+thread, so a recursive composition that does it at every level is still quadratic overall.
+
+### 8.1 Which merges are linear, and which compositions are quadratic
+
+`thread_fan_in` times one request at size N in six shapes. Each request is one invocation whose
+two sub-requests are cache hits, plus the chain levels it computes itself in the accumulators.
+Measured on 0.5.4 (`814abf7`), Apple M5 Max, 128 GiB, rustc 1.100.1, release build:
+
+```text
+THREAD_FAN_IN_SIZES=1000,2000,4000,8000,16000 \
+  cargo run --release -p ikigai-core --example thread_fan_in
+```
+
+| size | disjoint, interleaved | disjoint, contiguous | ladder, one order | ladder, crossed | accumulator | accumulator, build | accumulator, stride 3 |
+|-----:|----------------------:|---------------------:|------------------:|----------------:|------------:|-------------------:|---------------------:|
+| 1,000 | 75.0 µs | 3.46 µs | 7.47 µs | 6.51 µs | 41.9 µs | 24 ms | 60.6 µs |
+| 2,000 | 145 µs | 3.85 µs | 6.00 µs | 5.68 µs | 72.1 µs | 75 ms | 107 µs |
+| 4,000 | 318 µs | 4.39 µs | 5.58 µs | 5.88 µs | 137 µs | 283 ms | 223 µs |
+| 8,000 | 685 µs | 4.15 µs | 5.91 µs | 5.85 µs | 304 µs | 1.14 s | 480 µs |
+| 16,000 | 1.42 ms | 4.34 µs | 5.78 µs | 6.22 µs | 685 µs | 5.01 s | 1.15 ms |
+
+The shapes, and what each column shows:
+
+- **Disjoint, interleaved: linear per merge, as measured before.** Two chains are built in
+  alternation, so their ids interleave, and `urn:join:{k}` reads both: about 45 ns per thread of
+  the result. The contiguous control builds one chain whole before the other and is flat.
+  Interleaving is the cause, as the brief said.
+- **Ladders: flat, in both orders.** `urn:same:{side}:{k}` reads both sides of the rung below,
+  so each answer depends on everything below it and its two children's sets are equal but for
+  one thread each. The sets are built separately (each side computes its own union of the same
+  two children), and the ids interleave, yet a request costs the same at every size. The
+  join-based union keeps every subtree that an operand contributes whole, and the members the
+  two sides have in common were made into nodes once, by the rung that first had them. Once two
+  sets share a subtree, every union of them shares it too. Crossing the order on one side
+  (`urn:crossed:…`, side `b` reads `b` first) changes nothing. Being built apart is not enough to
+  make a merge linear.
+- **Accumulator: linear per request, quadratic to build.** `urn:acc:{k}` reads `urn:acc:{k-1}` and
+  `urn:seq:{k}`, a chain built beside it. `acc:{k-1}` already holds every thread of `seq:{k-1}`,
+  but not its nodes: the accumulator's nodes over those threads also span its own ids, which
+  interleave with them, so no subtree of `seq:{k}` is a subtree of `acc:{k-1}`. The union has to
+  visit all of `seq:{k}` to find out that it adds one thread. Building 16,000 steps takes 5.0 s,
+  and the time grows with the square of the steps. The stride-3 accumulator reads `seq3:{3k}`,
+  three threads past what it last read, and costs the same per thread.
+
+So the cost is not interleaving alone, and not separate construction alone. **A merge is linear
+when its smaller operand's members are mostly in the larger operand but none of its nodes are.**
+A recursive composition is quadratic when it does that at every level. An answer that already
+depends on everything below it reads a set that has grown by a few threads since it last saw it.
+That is the accumulator, and it is the shape §8.4 has to fix. A nested two-level recursion, run as
+a scratch program and not committed, has the same cost and the stride-3 shape: each answer reads
+the previous answer at its level and then an answer at the level below, several steps past
+anything the first has seen. It is measured in §8.3.
+
+Two bounds frame the options:
+
+- **A disjoint merge cannot be cheaper, and it is never quadratic.** The join-based union does
+  O(m log(n/m + 1)) work for operands of sizes m ≤ n. That is the lower bound for any
+  representation that produces the union as an ordered set. Two disjoint sets that interleave
+  have to be read where they interleave. But in a composition whose merges are disjoint, a thread
+  is on the smaller side of a merge at most log₂ N times, because the set it is in at least
+  doubles each time. The total over the composition is O(N log² N), not O(N²). Only a
+  representation that does not produce the union (§8.2.4, §8.2.6) avoids it.
+- **An overlapping merge is cheap only if something already knows the overlap.** That knowledge
+  is either shared nodes (what the ladders have) or a record of where the operands came from.
+
+### 8.2 The options, measured
+
+The numbers at size 8,000 in the table below come from one session on the same machine. The two
+prototypes that were not kept (§8.2.2, §8.2.3) were measured with an earlier build of the
+benchmark, which had all the shapes but the stride-3 accumulator. The lazy DAG (§8.2.4) and the
+cone (§8.2.6) replace what membership and validity mean, so they could not be swapped in behind
+the existing calls; each was measured in a standalone model, reported in its section.
+
+| at 8,000 | disjoint, interleaved | ladder, crossed | accumulator | accumulator, stride 3 | chain, stored miss (§1) |
+|---|---:|---:|---:|---:|---:|
+| 0.5.4 | 685 µs | 5.85 µs | 304 µs | 480 µs | 3.87 µs |
+| contiguous ids (§8.2.1, the control) | 4.15 µs | n/a | n/a | n/a | n/a |
+| pair memo (§8.2.2) | 703 µs | 6.23 µs | 428 µs | not run | 3.91 µs |
+| hash-consing (§8.2.3) | 1.61 ms | 7.64 µs | 778 µs | not run | 4.55 µs |
+| witnesses (§8.2.5, recommended) | 698 µs | 6.70 µs | **10.2 µs** | **18.8 µs** | 4.18 µs |
+
+#### 8.2.1 Id assignment that keeps a subtree's ids contiguous
+
+- **Cost model.** Where the ids of two operands do not interleave, the union is O(log n). The
+  contiguous column (about 5 µs, flat) is what that buys, measured where it happens by itself.
+- **Why it cannot be arranged.** An id is fixed when a name is first interned, and it must stay
+  fixed while any handle lives: PR 387's rule that a name keeps its id exactly as long as a set
+  holds it. A name is also a member of many sets at once. In the accumulator, an `acc` thread and
+  a `seq` thread are created at every step, so in any order fixed at creation they alternate.
+  Making `seq`'s ids contiguous would mean knowing, when a name is interned, every set it will
+  later be merged into. Giving ids out afterwards would mean re-keying every set that holds the
+  name.
+- **Invariants.** None are affected, but nothing is gained in the case that matters. For disjoint
+  merges it saves at most the log factor of §8.1's total.
+- **Verdict.** Not an option. Today's interning order (completion order) already keeps the ids of
+  a sequentially computed subtree contiguous, and that is why a chain is flat.
+
+#### 8.2.2 Memoizing unions by the pair of set identities
+
+- **Cost model.** A table keyed by the unordered pair of root addresses, direct-mapped (4,096
+  slots in the prototype). A hit returns the earlier result in O(1).
+- **Invariants.** The table must hold `Weak` references to the operands, or a freed root's address
+  could be reused by a new set, and the memo would hand back the union of two other sets. That is
+  a C1 violation (a lost cut) with no error. It holds the result weakly too, so it never keeps a
+  set alive. Members are unchanged otherwise, so C1 to C6 hold.
+- **Measured.** No change in any shape. A composite unions its children's sets once per
+  computation, and its parent sees a new set, so the same pair almost never comes back. The one
+  repeat (the crossed ladder's two sides) was already cheap. The accumulator's 428 µs came from
+  one run and is above the 293 to 333 µs that 0.5.4 gave in the same session. A memo miss adds
+  one lock and one hash per union, not per thread, so that gap was not investigated further.
+- **Verdict.** No.
+
+#### 8.2.3 Hash-consing set nodes
+
+- **Cost model.** A weak, sharded table from `(item id, left address, right address)` to the
+  node. Every node built consults it, and a node's `Drop` removes its own entry, the same pattern
+  as the intern table. The treap's shape is a function of its members (§7.1), so with hash-consing
+  equal sets are one tree, and equal subtrees are shared whoever built them.
+- **Invariants.** Members are unchanged, so C1 to C6 hold. The table must hold nodes weakly. A
+  strong table would keep every set ever built alive: PR 387's lesson, applied to nodes instead of
+  handles.
+- **Measured.** It does not fix the accumulator, because no subtree of `seq:{k}` is equal to a
+  subtree of `acc:{k-1}`: the accumulator's subtrees over the same range also hold its own ids.
+  And every node built now pays a hash and a sharded lock. The linear shapes cost 2.3 times as
+  much, the ladders 1.3 times, and a chain miss about 20% more.
+- **Where it would help.** Where equal subtrees are built apart, that is, when the same names are
+  inserted in two places. The kernel has one path that does this: piped provenance (§8.5).
+- **Verdict.** No.
+
+#### 8.2.4 A DAG of set references, flattened lazily
+
+- **Cost model.** A union is a node over its two operands, O(1). Membership walks the DAG with a
+  visited set. Flattening on demand costs the eager union, once per set.
+- **Measured** (standalone, the accumulator's DAG over sorted leaves, one query for an absent
+  id): 45 µs at 1,000 steps, 111 µs at 2,000, 194 µs at 4,000, and 594 µs at 8,000 per query.
+  That is about what one eager union costs. But a union happens once, and membership is asked
+  many times. A hit after a cut asks once per logged cut since the entry's sequence (§7.2), and
+  the store's race check (C2) asks once per cut since the snapshot. So the cost moves from the
+  merge to every check. If every stored set is eventually flattened, the composition is quadratic
+  again.
+- **Invariants.** C1 holds, since the members are the same. C2's cost grows with the DAG. C5's
+  readout and the listeners must walk and deduplicate it. And the DAG holds every operand
+  strongly: the accumulator's DAG keeps alive every `seq:{k}` the cache evicted, which the flat
+  sets share and release.
+- **Verdict.** No. It defers the cost and multiplies it.
+
+#### 8.2.5 Containment witnesses (recommended)
+
+The accumulator is cheap if the union knows what the receiver already holds. A witness keeps
+that knowledge, which comes from how each set was made.
+
+- **What.** The root of a set produced by a top-level `union` or insertion carries a small witness
+  with two facts:
+  - **parts**: up to six sets it is known to contain. These are its operands first, then what the
+    operands' witnesses knew.
+  - **bases**: up to six sets it is exactly a small delta over (at most sixteen threads), nearest
+    first. The first basis is the set it was made from: for an insertion, the set it inserted
+    into; for a union with a small operand, the larger operand, with the small operand's members
+    as the delta. After it come that set's own bases, with the deltas added up while they stay
+    small. A set read three steps late is still known as a delta over the one its reader saw.
+
+  `union` asks the witnesses before it walks:
+  - if one operand is known to contain the other, the answer is that operand;
+  - if one operand is `basis ∪ delta` for some basis the other is known to contain, the answer is
+    the other plus the delta.
+
+  Otherwise it runs the join-based union as today and puts a witness on the result. In the
+  accumulator, `seq:{k}`'s first basis is `seq:{k-1}`, which `acc:{k-1}` knows it contains, so
+  the union is `acc:{k-1}` plus one thread. In the stride-3 accumulator it is the third basis.
+- **Cost model.** A union compares under two hundred addresses before it does anything else
+  (six parts and six bases on each side). A shortcut then costs the delta's insertions,
+  O(|delta| log S), and a miss costs today's union. Each witnessed root carries one boxed witness
+  and two short vectors.
+- **Soundness.** Each fact is true by construction, because sets are immutable:
+  - a union contains its operands and everything they contain;
+  - an insertion is its basis plus what it inserted;
+  - a set over a basis is also over that basis's own bases, with the deltas added up.
+
+  A witness compares `Weak` references by address and never upgrades them. Holding the `Weak`
+  keeps its allocation, so no other node can have that address, and the fact stays true after
+  the set it names is dropped. Every result has exactly the members the walk would give it. The
+  witness is never read for membership, iteration, the readout, the race check or the cut log, so
+  C1 to C6 hold without any change to them. Because the shape is canonical (§7.1), a shortcut's
+  result also has the same shape the walk would have built.
+- **Handles stay weak outside the sets** (PR 387). The witness holds no `Weak` to a handle. The
+  deltas hold strong handles only of the set's own members, which its nodes already hold, so no
+  name is kept interned beyond the set that contains it.
+- **Memory.** Each `Weak` pins its node's allocation (64 bytes) after the node dies, but not the
+  node's contents, so dead parts do not chain. That is at most twelve allocations per witnessed
+  root, plus up to 96 handle clones in the deltas. Peak memory for the benchmark at 16,000 was the
+  same within noise (191 MB before, 196 MB with the first prototype); most of it is the joins'
+  cache, which holds both chains whole.
+- **Measured** (the prototype; the table above and §8.3):
+  - The accumulators are flat: about 10 µs a request at every size, 68 times cheaper at 16,000,
+    and the stride-3 one about 18 µs, 62 times cheaper. Building 16,000 steps takes 161 ms instead
+    of 5.0 s, and the time is now linear.
+  - The nested recursion of §8.3 is linear: 110 ms instead of 2.26 s at its largest size.
+  - The cost of carrying witnesses: the ladders are 10 to 20% slower (about 0.7 µs), and a chain
+    miss 5 to 10% (about 0.3 µs), for the box and the two vectors.
+  - The disjoint merges are unchanged. There is nothing to know about them, and §8.1 bounds them.
+- **Tests.** The prototype adds three unit tests:
+  - a randomized test of 4,000 unions and insertions over a pool, checked against a `BTreeSet`
+    oracle after every step, which also counts that the shortcuts fired;
+  - a pin that every accumulator union after the first two is answered by a witness;
+  - the same pin with the chain read three steps late.
+
+  The whole `ikigai-core` suite passes on it: 1,292 tests, among them the oracle differential test
+  and the race, sweep, accessor and eviction pins of `tests/thread_sets.rs`.
+- **Where it misses.**
+  - A set that grew by more than sixteen threads, or more than six steps, since the receiver
+    last saw it.
+  - A receiver that learned its members by a route its witnesses do not record.
+  - A set rebuilt from names, which shares no address with anything (§8.5).
+
+  In each of these the union walks, as it does today.
+
+#### 8.2.6 Sets that point at their children's sets, and a cut that walks its cone
+
+This option removes the union instead of shortening it.
+
+- **What.** An answer's dependency set becomes a node with three parts:
+  - the threads the answer adds itself: declared, its target name, misses, failures and piped
+    provenance;
+  - strong references to its children's dependency SETS, never to their cache entries;
+  - a weak registration of itself with each child, as a parent.
+
+  An index maps each thread to the nodes that hold it as their own. A cut of T walks up from
+  those nodes and stamps every node in its cone with the cut's sequence, visiting each node once.
+  An entry is valid iff its node's stamp is at most the entry's store sequence.
+- **The edge points at the set, never at the entry.** That is what keeps the option clear of
+  §3.B's eviction hole (C4). Evicting a child's entry drops only the entry: the child's set stays
+  alive as long as any parent's set holds it, so a later cut of the child's threads still reaches
+  the parent. An edge to the entry would lose that cut silently, and the parent would be served
+  stale.
+- **Cost model.**
+  - Building a node is O(children). No shape has a linear merge, the disjoint one included.
+  - A hit is O(1) after any number of cuts, including past the cut log's horizon.
+  - A cut is O(cone): every node above the cut thread, each once.
+  - Memory is O(edges), not the sum of closures.
+- **Measured** in a standalone model of the accumulator, 1,000 to 16,000 steps:
+  - building a node costs about 140 ns at every size;
+  - a hit's check is one load, under 1 ns;
+  - a cut of the newest answer visits one node;
+  - a cut of the chain's first thread visits all 2N nodes, about 11 ns each: 25 µs at 1,000 steps
+    and 368 µs at 16,000.
+
+  The cut is paid for by the recomputation it causes: every node it stamps under a live entry is
+  an answer that must be recomputed, and each recomputation costs at least an invocation (about
+  1 µs, §1). Nodes in the cone with no live entry, such as an evicted child held by a stored
+  parent, are bounded by what the live entries hold.
+- **It holds, on four conditions.** With them C1 stays exact: stamps are per set, and so per
+  entry, never per name, so there is none of §3.C's over-cut.
+  1. **Registration is complete and ordered.** A node registers with each child before it reads
+     the children's stamps, and a cut's stamping and a node's registration are ordered (one lock,
+     or sequentially consistent atomics). Then either the cut's walk sees the new parent, or the
+     parent's read sees the stamp. Without the order, a cut can walk a child's parents just before
+     a new parent registers and stamp the child just after that parent read it, and the cut is
+     lost.
+  2. **Every thread an answer adds itself is in the index**: declared threads, the target name,
+     the threads a miss or a cached failure carried, and piped provenance. That is §2's list, and
+     a thread left out of the index is a lost cut. Provenance can point at the upstream's node
+     when the upstream is a representation, which also fixes §8.5.
+  3. **Stamps are per cache.** Sets are process-wide (§7.1) and shared by every kernel in the
+     process, and one kernel's cuts must not invalidate another kernel's entries, which a single
+     stamp would. So a node carries a stamp per cache that has walked it, or each cache keeps its
+     own map from node to stamp: a lookup per hit instead of a load.
+  4. **The race check (C2) reads stamps.** A node is built only after its children's stamps have
+     been compared with the request's snapshot, and the store re-reads the node's own stamp, which
+     any cut since the node was built has moved.
+- **What it changes.**
+  - It replaces "each entry knows its closure" (§4, reason 1) with "the registration is complete",
+    the property §4 declined to rebuild. Here, though, registration happens once, when a node is
+    built, and is never edited, which makes it easier to keep true than §3.C's index.
+  - A cut is no longer O(1). A thread at the bottom of a deep composition costs its whole cone,
+    under the cache lock: the cut-storm cost §3.C named.
+  - The cut log, the last-cut table and the horizon of §7.2 stop deciding validity. §7.2 would be
+    rewritten, not extended.
+  - C5 gets cheaper, because the walk is the dependents and no scan of every entry is needed.
+  - C6's accessors walk the DAG down, with deduplication, to name the closure. That is on demand,
+    as today, but O(DAG) where today it is O(S).
+- **The acceptance test is the oracle composition** of `tests/thread_sets.rs`: random
+  compositions, eviction at a bound of six, and exact drops on every cut. This change makes it
+  count the case this design must not lose, a cut that reaches a stored parent of an evicted
+  child. It saw 11 such cuts over its 40 seeds, and it now fails if it sees none. Because 11 is
+  thin, `a_stored_ancestor_of_evicted_descendants_is_still_cut` pins the case directly, two levels
+  deep, for a child's own name and for a thread it declared. Both pass on 0.5.4 and on the
+  prototype, so they are regression pins for any change to how a composite holds its children's
+  threads.
+- **Verdict.** It holds, and it is the strongest structure of the six:
+  - it is the only option that removes every merge cost, the disjoint one included;
+  - hits are O(1) after any number of cuts;
+  - memory is proportional to edges.
+
+  But it rewrites the cache's validity machinery, and it trades an O(1) cut for an O(cone) one.
+  It is the option to take if any of these is measured:
+  - witnesses miss in a real workload;
+  - a workload's merges are disjoint at scale;
+  - hit-after-cut cost or memory becomes the cost that matters.
+
+### 8.3 Measured with the prototype
+
+The same run as §8.1, on `spike/thread-set-witness-prototype`:
+
+| size | disjoint, interleaved | disjoint, contiguous | ladder, one order | ladder, crossed | accumulator | accumulator, build | accumulator, stride 3 |
+|-----:|----------------------:|---------------------:|------------------:|----------------:|------------:|-------------------:|---------------------:|
+| 1,000 | 73.9 µs | 3.80 µs | 8.40 µs | 7.78 µs | 11.1 µs | 11 ms | 20.0 µs |
+| 2,000 | 144 µs | 4.16 µs | 6.28 µs | 6.52 µs | 10.6 µs | 19 ms | 18.4 µs |
+| 4,000 | 328 µs | 4.70 µs | 6.56 µs | 6.91 µs | 9.53 µs | 38 ms | 18.7 µs |
+| 8,000 | 698 µs | 4.79 µs | 6.83 µs | 6.70 µs | 10.2 µs | 79 ms | 18.8 µs |
+| 16,000 | 1.48 ms | 4.66 µs | 6.50 µs | 6.95 µs | 10.1 µs | 161 ms | 18.5 µs |
+
+The nested two-level recursion (§8.1), computed cold with every answer stored. The first
+prototype commit had only one basis per set, and it is the middle column:
+
+| threads at the top | 0.5.4 | one basis | bases chain |
+|---:|---:|---:|---:|
+| 5,119 | 48.8 ms | 52.5 ms | 23.0 ms |
+| 10,240 | 129 ms | 134 ms | 31.1 ms |
+| 20,481 | 531 ms | 551 ms | 54.5 ms |
+| 40,962 | 2.26 s | 2.33 s | 110 ms |
+
+One basis is not enough there, because the second operand is two or three steps past the set the
+first one knows. That is why the prototype keeps a short chain of bases.
+
+`thread_chain` on the prototype, against 0.5.4 in the same session (stored miss, hit after a
+cut): 4.18 µs and 0.58 µs against 3.87 µs and 0.58 µs at 8,000 levels. At 1,000 levels the
+prototype's first rows ran warm (5.42 µs; an earlier run of the first commit gave 3.81 µs against
+3.67 µs).
+
+### 8.4 Recommendation
+
+**Build containment witnesses with a chain of bases (§8.2.5)**, as one PR confined to
+`thread_set.rs` and its tests. There is no public shape change and no migration. It carries the
+benchmark's acceptance bar: the accumulators' per-request columns are flat, and the build column
+grows linearly.
+
+Keep the cone (§8.2.6) as the structural next step. It holds, removes every merge, and its
+acceptance pins are in place with this change. It costs a rewrite of §7.2 and an O(cone) cut, so
+take it when one of its three triggers (§8.2.6, verdict) is measured.
+
+Leave the disjoint interleaved merge as it is: it already meets the lower bound for a flat set,
+and §8.1 shows it cannot make a composition quadratic. Reject the other three options:
+
+- contiguous ids cannot be arranged;
+- a pair memo finds nothing to reuse;
+- hash-consing costs every node and does not reach the accumulator.
+
+One follow-up, not needed for the recommendation: piped provenance (§8.5).
+
+### 8.5 A related cost: piped provenance
+
+A pipe stage receives its upstream's threads as names. `Provenance::threads` is a
+`BTreeSet<Thread>`, a public shape (C6). The kernel re-interns them with `with_names` when it
+folds them into the stage's answer (`issue_answer` and `answer_kernel_op` in `kernel.rs`), and a
+cached failure's threads are rebuilt from names for its race check (`cache_failure` in
+`kernel.rs`, `store_failure` in `cache.rs`). Each fold costs O(S log S) and builds a tree that shares
+no node with the upstream's set. A pipeline whose stages each carry everything upstream is
+therefore quadratic in its length, and no option above can see the overlap.
+
+Hash-consing would make the rebuilt tree shared, but the insertions would still cost S log S. The
+direct fix is for a `Provenance` built from a `Representation` to carry the representation's
+`ThreadSet` privately, beside the public names, with the names materialized on demand, as
+`threads()` already is. Not measured here; it deserves its own item and its own benchmark case.
+
+### 8.6 Upgrade from older versions
+
+Nothing is persisted: thread sets, witnesses and the intern table live in memory only, and the
+cache starts empty in every process. The recommendation changes no public type, no wire form and
+no stored state.
