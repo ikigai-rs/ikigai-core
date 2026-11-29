@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use futures::executor::block_on;
 use ikigai_core::{
-    ArgRef, Capability, Delegation, Description, Endpoint, EndpointSpace, Error, Exact, FnEndpoint,
-    Iri, Kernel, ReprType, Representation, Request, UriTemplate, Verb,
+    ArgRef, AsyncFnEndpoint, Capability, Delegation, Description, Endpoint, EndpointSpace, Error,
+    Exact, FnEndpoint, Iri, Kernel, ReprType, Representation, Request, UriTemplate, Verb,
 };
 use ikigai_vocab::TurtleRenderer;
 use oxrdf::{Literal, NamedNode, Term, Triple};
@@ -64,9 +64,11 @@ fn granted(space: EndpointSpace) -> Kernel {
 }
 
 fn meta(kernel: &Kernel, target: &str, face: &str, cap: &Capability) -> Result<Vec<u8>, Error> {
-    let request = Request::new(Verb::Meta, iri(target))
-        .with_arg("as", ArgRef::Inline(face.as_bytes().to_vec()));
-    block_on(kernel.issue(request, cap)).map(|rep| rep.bytes)
+    block_on(kernel.issue(request_with_face(Verb::Meta, target, face), cap)).map(|rep| rep.bytes)
+}
+
+fn request_with_face(verb: Verb, target: &str, face: &str) -> Request {
+    Request::new(verb, iri(target)).with_arg("as", ArgRef::Inline(face.as_bytes().to_vec()))
 }
 
 fn catalog(kernel: &Kernel, cap: &Capability) -> Result<Vec<u8>, Error> {
@@ -154,13 +156,13 @@ fn a_kernel_with_one_grant_states_it_in_every_meta_face() {
     let text = String::from_utf8(meta(&kernel, "urn:dash:prices", "text/plain", &caller).unwrap())
         .unwrap();
     assert!(
-        text.contains(
-            "acts under a host grant at urn:dash:prices: urn:cap:fs:read:/srv/prices.json; \
+        text.lines().any(|line| line
+            == "acts under a host grant at urn:dash:prices: urn:cap:fs:read:/srv/prices.json; \
              each sub-request it issues under the grant runs with these scopes instead of the \
-             caller's capability"
-        ),
+             caller's capability"),
         "{text}"
     );
+    assert!(!text.lines().any(|line| line.chars().any(char::is_control)));
 
     // An endpoint given no grant says nothing new.
     let plain = triples(&meta(&kernel, "urn:other:plain", "text/turtle", &caller).unwrap());
@@ -273,6 +275,45 @@ fn a_name_under_the_prefix_that_was_not_enumerated_states_no_grant() {
     let graph = triples(&catalog(&kernel, &Capability::root()).unwrap());
     assert!(objects(&graph, "urn:ikigai:endpoint:generic", "actsUnder").is_empty());
     assert_states_the_grant(&graph);
+}
+
+#[test]
+fn a_confined_hit_at_the_granted_door_states_no_grant_in_any_meta_face() {
+    const DOOR: &str = "urn:dash:prices";
+    const PROXY: &str = "urn:proxy";
+
+    let description = dashboard_description();
+    let endpoint: Arc<dyn Endpoint> = Arc::new(dashboard(description.clone()));
+    // Bind the very same endpoint at the same name. Only confinement, not a
+    // mismatch of endpoint identity, should keep the grant out of Meta.
+    let corridor = Arc::new(EndpointSpace::new().bind_arc(Exact::new(DOOR), endpoint.clone()));
+    let proxy = AsyncFnEndpoint::new("proxy", move |inv| {
+        let corridor = corridor.clone();
+        Box::pin(async move {
+            let request =
+                Request::new(Verb::Meta, iri(DOOR)).with_arg("as", inv.request.args["as"].clone());
+            inv.confine(iri("urn:corridor"), corridor)
+                .issue(request)
+                .await
+        })
+    });
+    let kernel = granted(
+        EndpointSpace::new()
+            .bind_arc(Exact::new(DOOR), endpoint)
+            .bind(Exact::new(PROXY), proxy),
+    );
+    let caller = Capability::scoped([DASH_READ]);
+    for face in ["text/turtle", "application/json", "text/plain"] {
+        let expected = rendered_without_a_kernel(&description, face);
+        assert_ne!(
+            meta(&kernel, DOOR, face, &caller).unwrap(),
+            expected,
+            "{face}"
+        );
+        let confined =
+            block_on(kernel.issue(request_with_face(Verb::Source, PROXY, face), &caller)).unwrap();
+        assert_eq!(confined.bytes, expected, "{face}");
+    }
 }
 
 #[test]
