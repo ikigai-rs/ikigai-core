@@ -159,7 +159,13 @@ struct Node {
 const PARTS: usize = 6;
 
 /// The most members a basis delta holds.
-const DELTA: usize = 8;
+const DELTA: usize = 16;
+
+/// How many bases a set remembers, nearest first.
+const BASES: usize = 6;
+
+/// A set this one is exactly a small delta over, and the delta.
+type Basis = (Weak<Node>, Vec<Handle>);
 
 /// Facts about a set that are true by construction, because sets are immutable: the sets it
 /// is known to contain, and a basis it is known to be a small delta over. A `Weak` is never
@@ -170,8 +176,10 @@ const DELTA: usize = 8;
 struct Witness {
     /// Sets this one contains.
     parts: Vec<Weak<Node>>,
-    /// This set is exactly `basis ∪ delta`.
-    basis: Option<(Weak<Node>, Vec<Handle>)>,
+    /// This set is exactly `basis ∪ delta`, for each basis: the set it was made from, then
+    /// that set's own bases with the deltas added up, so a receiver that knows an older
+    /// version still finds one.
+    bases: Vec<Basis>,
 }
 
 #[cfg(test)]
@@ -219,9 +227,7 @@ impl ThreadSet {
         }
         self.witness().is_some_and(|w| {
             w.parts.iter().any(|part| part.as_ptr() == addr)
-                || w.basis
-                    .as_ref()
-                    .is_some_and(|(base, _)| base.as_ptr() == addr)
+                || w.bases.iter().any(|(base, _)| base.as_ptr() == addr)
         })
     }
 
@@ -267,7 +273,7 @@ impl ThreadSet {
                 for part in &w.parts {
                     push(part.clone(), &mut parts);
                 }
-                if let Some((base, _)) = &w.basis {
+                for (base, _) in &w.bases {
                     push(base.clone(), &mut parts);
                 }
             }
@@ -303,19 +309,49 @@ impl ThreadSet {
         }
         // other = base ∪ delta and self ⊇ base, so self ∪ other = self ∪ delta.
         for (big, small) in [(self, other), (other, self)] {
-            if let Some((base, delta)) = small.witness().and_then(|w| w.basis.as_ref()) {
+            let Some(w) = small.witness() else { continue };
+            for (base, delta) in &w.bases {
                 if big.knows(base.as_ptr()) {
-                    let joined = delta.iter().fold(big.clone(), |set, h| set.insert(h));
-                    if joined.same(big) {
+                    let mut added = Vec::new();
+                    let mut joined = big.clone();
+                    for h in delta {
+                        let next = joined.insert(h);
+                        if !next.same(&joined) {
+                            added.push(Arc::clone(h));
+                            joined = next;
+                        }
+                    }
+                    if added.is_empty() {
                         return Some(big.clone());
                     }
-                    let basis = Some((Arc::downgrade(big.0.as_ref()?), delta.clone()));
+                    let bases = ThreadSet::bases_over(big, added);
                     let parts = ThreadSet::parts_of(&[big, small]);
-                    return Some(joined.witnessed(Witness { parts, basis }));
+                    return Some(joined.witnessed(Witness { parts, bases }));
                 }
             }
         }
         None
+    }
+
+    /// The bases of a set that is exactly `base ∪ delta`: that, then each of `base`'s own
+    /// bases with `delta` added, while the delta stays small.
+    fn bases_over(base: &ThreadSet, delta: Vec<Handle>) -> Vec<Basis> {
+        let Some(node) = &base.0 else {
+            return Vec::new();
+        };
+        let mut bases = Vec::with_capacity(BASES);
+        if let Some(w) = base.witness() {
+            for (older, earlier) in &w.bases {
+                if bases.len() + 1 >= BASES || earlier.len() + delta.len() > DELTA {
+                    break;
+                }
+                let mut sum = earlier.clone();
+                sum.extend(delta.iter().cloned());
+                bases.push((older.clone(), sum));
+            }
+        }
+        bases.insert(0, (Arc::downgrade(node), delta));
+        bases
     }
 
     /// `node`, reusing `original` when nothing below it changed.
@@ -399,15 +435,15 @@ impl ThreadSet {
         if out.same(self) || out.same(other) {
             return out;
         }
-        let basis = if let Some(delta) = other.small() {
-            self.0.as_ref().map(|n| (Arc::downgrade(n), delta))
+        let bases = if let Some(delta) = other.small() {
+            ThreadSet::bases_over(self, delta)
         } else if let Some(delta) = self.small() {
-            other.0.as_ref().map(|n| (Arc::downgrade(n), delta))
+            ThreadSet::bases_over(other, delta)
         } else {
-            None
+            Vec::new()
         };
         let parts = ThreadSet::parts_of(&[self, other]);
-        out.witnessed(Witness { parts, basis })
+        out.witnessed(Witness { parts, bases })
     }
 
     /// `item` inserted, with no witness.
@@ -463,11 +499,13 @@ impl ThreadSet {
         if added.is_empty() || self.is_empty() {
             return out;
         }
-        let basis = (added.len() <= DELTA)
-            .then(|| self.0.as_ref().map(|n| (Arc::downgrade(n), added)))
-            .flatten();
+        let bases = if added.len() <= DELTA {
+            ThreadSet::bases_over(self, added)
+        } else {
+            Vec::new()
+        };
         let parts = ThreadSet::parts_of(&[self]);
-        out.witnessed(Witness { parts, basis })
+        out.witnessed(Witness { parts, bases })
     }
 
     /// This set with the thread named `name` in it.
@@ -698,9 +736,28 @@ mod tests {
             "every union after the first two"
         );
         let next = seq.with_name("urn:test:thread-set:acc:s500");
-        let (_, delta) = next.witness().unwrap().basis.as_ref().unwrap();
+        let (base, delta) = &next.witness().unwrap().bases[0];
         assert_eq!(delta.len(), 1);
-        assert!(acc.knows(next.witness().unwrap().basis.as_ref().unwrap().0.as_ptr()));
+        assert!(acc.knows(base.as_ptr()));
+    }
+
+    #[test]
+    fn a_set_read_several_steps_late_is_known_through_its_bases() {
+        // acc(k) = acc(k-1) ∪ seq(3k): the chain grew by three since acc last read it, so
+        // only an older basis of seq(3k) is one acc knows.
+        SHORTCUTS.with(|c| c.set(0));
+        let mut seq = ThreadSet::new();
+        let mut acc = ThreadSet::new();
+        for k in 0..300 {
+            for step in 0..3 {
+                seq = seq.with_name(&format!("urn:test:thread-set:late:s{k}:{step}"));
+            }
+            acc = acc
+                .union(&seq)
+                .with_name(&format!("urn:test:thread-set:late:a{k}"));
+        }
+        assert_eq!(acc.len(), 1_200);
+        assert!(SHORTCUTS.with(|c| c.get()) >= 298, "every union after the first two");
     }
 
     #[test]
