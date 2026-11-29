@@ -27,8 +27,8 @@ use std::sync::{mpsc, Arc, Mutex};
 
 use futures::executor::block_on;
 use ikigai_core::{
-    ArgRef, AsyncFnEndpoint, CacheBound, Capability, EndpointSpace, Exact, Expiry, Iri, Kernel,
-    Lru, Provenance, ReprType, Representation, Request, Thread, UriTemplate, Verb,
+    ArgRef, AsyncFnEndpoint, CacheBound, Capability, EndpointSpace, Error, Exact, Expiry, Iri,
+    Kernel, Lru, Provenance, ReprType, Representation, Request, Thread, UriTemplate, Verb,
 };
 
 fn iri(s: &str) -> Iri {
@@ -531,7 +531,20 @@ impl World {
     }
 }
 
-fn world_kernel(world: &Arc<Mutex<World>>) -> Kernel {
+/// How the kernel the composition runs on is configured: the default budget, or a small
+/// one with or without clean reuse (ledger #4581).
+#[derive(Clone, Copy, Debug)]
+struct Budget {
+    max_depth: u32,
+    clean_reuse: bool,
+}
+
+const UNBOUNDED: Budget = Budget {
+    max_depth: 64,
+    clean_reuse: false,
+};
+
+fn world_kernel(world: &Arc<Mutex<World>>, budget: Budget) -> Kernel {
     let nodes = Arc::clone(world);
     let node = AsyncFnEndpoint::new("node", move |inv| {
         let i: usize = inv.bindings.get("i").unwrap().parse().unwrap();
@@ -550,10 +563,13 @@ fn world_kernel(world: &Arc<Mutex<World>>) -> Kernel {
                         let answer = inv.source(&iri(&format!("urn:n:{j}"))).await?;
                         out.push_str(&format!("({})", String::from_utf8(answer.bytes).unwrap()));
                     }
-                    Child::Missing(name) => {
-                        assert!(inv.source(&iri(name)).await.is_err(), "{name} is unbound");
-                        out.push_str("(miss)");
-                    }
+                    Child::Missing(name) => match inv.source(&iri(name)).await {
+                        // Refused for depth under a small budget: never caught, so no
+                        // answer here ever branches on depth.
+                        Err(refused @ Error::DepthExceeded { .. }) => return Err(refused),
+                        Err(_) => out.push_str("(miss)"),
+                        Ok(_) => panic!("{name} is unbound"),
+                    },
                 }
             }
             let mut answer = text(out);
@@ -584,6 +600,8 @@ fn world_kernel(world: &Arc<Mutex<World>>) -> Kernel {
     );
     Kernel::new(Arc::new(space))
         .with_cache_policy(Arc::new(Lru::with_bound(CacheBound::new(6, usize::MAX))))
+        .with_max_depth(budget.max_depth)
+        .with_clean_reuse(budget.clean_reuse)
 }
 
 /// One resident entry as the Turtle face of `urn:kernel:cache` (or `urn:kernel:dependents`)
@@ -744,10 +762,26 @@ fn check_answer(
     );
 }
 
-fn drive(seed: u64) {
+/// An answer, or a refusal for depth, which only a small budget may give. With clean
+/// reuse on, a request a cold evaluation would refuse may be answered from clean entries;
+/// whatever IS answered must still be the fresh evaluation's value at a budget large
+/// enough, since no endpoint here branches on a refusal.
+fn answered(
+    result: ikigai_core::Result<Representation>,
+    budget: Budget,
+    what: &str,
+) -> Option<Representation> {
+    match result {
+        Ok(answer) => Some(answer),
+        Err(Error::DepthExceeded { .. }) if budget.max_depth < UNBOUNDED.max_depth => None,
+        Err(other) => panic!("{what}: {other}"),
+    }
+}
+
+fn drive(seed: u64, budget: Budget) {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let world = Arc::new(Mutex::new(World::generate(&mut rng)));
-    let kernel = world_kernel(&world);
+    let kernel = world_kernel(&world, budget);
     let mut held: BTreeMap<usize, Provenance> = BTreeMap::new();
     // The upstream each pipe's resident variant was stored under: the last piped read
     // whose answer could be stored (a hit or a replacing store, either way that one).
@@ -756,9 +790,12 @@ fn drive(seed: u64) {
         let roll = rng.below(100);
         if roll < 40 {
             let i = rng.below(NODES);
-            let answer = read(&kernel, &format!("urn:n:{i}"));
+            let what = format!("seed {seed} step {step} {budget:?}: read urn:n:{i}");
+            let issued = block_on(kernel.issue(source(&format!("urn:n:{i}")), &Capability::root()));
+            let Some(answer) = answered(issued, budget, &what) else {
+                continue;
+            };
             let w = world.lock().unwrap();
-            let what = format!("seed {seed} step {step}: read urn:n:{i}");
             check_answer(
                 &w,
                 &answer,
@@ -772,15 +809,17 @@ fn drive(seed: u64) {
             let i = rng.below(NODES);
             let keys: Vec<usize> = held.keys().copied().collect();
             let upstream = held[&keys[rng.below(keys.len())]].clone();
-            let answer = block_on(kernel.issue_with_incoming(
+            let what = format!("seed {seed} step {step} {budget:?}: pipe urn:pipe:{i}");
+            let issued = block_on(kernel.issue_with_incoming(
                 source(&format!("urn:pipe:{i}")),
                 &Capability::root(),
                 upstream.clone(),
-            ))
-            .unwrap();
+            ));
+            let Some(answer) = answered(issued, budget, &what) else {
+                continue;
+            };
             let w = world.lock().unwrap();
             let storable = w.storable(i) && upstream.expiry == Expiry::Never;
-            let what = format!("seed {seed} step {step}: pipe urn:pipe:{i}");
             check_answer(
                 &w,
                 &answer,
@@ -822,6 +861,27 @@ fn drive(seed: u64) {
 #[test]
 fn every_answer_and_every_cut_matches_the_oracle() {
     for seed in 0..SEEDS {
-        drive(seed);
+        drive(seed, UNBOUNDED);
+    }
+}
+
+/// ★ CLEAN REUSE, NO MORE AND NO LESS (ledger #4581). The same compositions under a budget
+/// of 3, shallower than many of them: with clean reuse on, a read a cold evaluation would
+/// refuse may be answered from the clean entries below it, and every answer still equals
+/// the fresh evaluation at a budget large enough, every live entry still hangs from exactly
+/// its closure, and every cut still drops exactly the entries that hang from it. Off, the
+/// same under today's rule.
+#[test]
+fn under_a_small_budget_every_answer_and_every_cut_matches_the_oracle() {
+    for clean_reuse in [true, false] {
+        for seed in 0..SEEDS {
+            drive(
+                seed,
+                Budget {
+                    max_depth: 3,
+                    clean_reuse,
+                },
+            );
+        }
     }
 }

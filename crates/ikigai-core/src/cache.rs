@@ -110,7 +110,11 @@ pub(crate) const CACHED_FAILURES: usize = 1024;
 ///   at, and its memory and retry pools, deadline and time left, may decide whether an
 ///   answer is produced, never what it is. A depth refusal, `OverBudget`, `Timeout` and
 ///   `GaveUp` are never stored, even with a stated failure expiry; a stored answer
-///   records the depth it consumed and is served only where it fits.
+///   records the depth it consumed and is served only where it fits. With
+///   [`Kernel::with_clean_reuse`](crate::Kernel::with_clean_reuse) on (off by default,
+///   ledger #4581), a CLEAN answer is served at any depth within the budget: depth then
+///   decides whether an answer is produced from the cache or refused, and still never
+///   what a clean answer is.
 /// - **The clock reaches content only through an expiry or a named instant.** A live
 ///   read states how long it holds, judged on the kernel's clock; a temporal corridor's
 ///   identity in the chain fingerprint is its name and the instant its clock read
@@ -196,6 +200,62 @@ impl CacheEntry {
     }
 }
 
+/// What an answer records about the depth its computation ran at (ledger #3792, #4581).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DepthFacts {
+    /// δ: the deepest level any part of the computation reached, minus `at`.
+    pub(crate) consumed: u32,
+    /// The depth it was computed at.
+    pub(crate) at: u32,
+    /// **Clean**: no [`Error::DepthExceeded`] occurred anywhere in the computation,
+    /// including inside the computation of every cached entry it hit.
+    pub(crate) clean: bool,
+}
+
+impl DepthFacts {
+    /// What the public [`ReprCache::store`] records: it issued nothing, so δ = 0, and
+    /// nothing in it was refused.
+    pub(crate) const ISSUED_NOTHING: DepthFacts = DepthFacts {
+        consumed: 0,
+        at: 0,
+        clean: true,
+    };
+}
+
+/// Where a lookup may reuse an entry, by depth (ledger #3792, #4581). The kernel's budget
+/// check runs before any lookup, so `at <= max_depth` always holds here.
+///
+/// - **Clean reuse off** (the default, [`Kernel::with_clean_reuse`](crate::Kernel::with_clean_reuse)):
+///   served only where `at + δ ≤ max_depth`, i.e. `δ ≤ room`.
+/// - **Clean reuse on**: a clean entry is served at any depth; an entry that is not clean
+///   only at the depth it was computed at.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Admit {
+    /// The nesting budget left at the lookup's depth: `max_depth - at`.
+    pub(crate) room: u32,
+    /// The lookup's depth.
+    pub(crate) at: u32,
+    /// Whether clean reuse is on.
+    pub(crate) clean_reuse: bool,
+}
+
+impl Admit {
+    /// No depth limit: what a lookup outside any nesting (a kernel operation) uses.
+    pub(crate) const ANYWHERE: Admit = Admit {
+        room: u32::MAX,
+        at: 0,
+        clean_reuse: false,
+    };
+
+    fn admits(self, consumed: u32, at: u32, clean: bool) -> bool {
+        if self.clean_reuse {
+            clean || at == self.at
+        } else {
+            consumed <= self.room
+        }
+    }
+}
+
 /// What the cache actually holds for one key: [`CacheEntry`]'s fields over a body that
 /// can be read again (ledger #2237). Private, so the public entry keeps its 0.1.112
 /// shape (ledger #2261).
@@ -211,6 +271,14 @@ impl CacheEntry {
 /// serves every depth it fits. The public [`CacheEntry`] does not carry it (adding a field
 /// would break its 0.1.112 shape), and an entry stored through the public
 /// [`store`](ReprCache::store) records δ = 0, the claim that it issued nothing.
+///
+/// ★ **And whether it is clean, and the depth it was computed at** (ledger #4581): clean
+/// when no [`Error::DepthExceeded`](crate::Error::DepthExceeded) occurred anywhere in its
+/// computation, a hit counting its entry's bit. That is the rule above with clean reuse
+/// off, the default. With [`Kernel::with_clean_reuse`](crate::Kernel::with_clean_reuse)
+/// on, a clean entry is served at any depth within the budget, and one that is not clean
+/// only at the depth it was computed at ([`Admit`]). An entry stored through the public
+/// `store` is clean, the claim its δ = 0 already makes. The example below is the default.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -262,6 +330,10 @@ struct Slot {
     last_used_tick: u64,
     /// The depth its computation consumed, δ (above).
     consumed: u32,
+    /// The depth it was computed at, and whether its computation met no depth refusal
+    /// anywhere: what [`Admit`] reads when clean reuse is on (ledger #4581).
+    at: u32,
+    clean: bool,
     /// The constraint-totals row of the endpoint that computed it, which a hit on it
     /// credits (`crate::constraint`); [`NO_ROW`](crate::constraint::NO_ROW) when it was
     /// stored through the public [`store`](ReprCache::store).
@@ -283,6 +355,9 @@ struct FailedSlot {
     /// The depth the failed computation consumed, δ, as for an entry ([`Slot`]): a
     /// failure is served only where a fresh evaluation would get as far.
     consumed: u32,
+    /// The depth it was computed at and whether it is clean, as for an entry.
+    at: u32,
+    clean: bool,
     /// The constraint-totals row of the endpoint that failed, as for an entry.
     row: u32,
 }
@@ -296,6 +371,7 @@ pub(crate) struct CachedFailure {
     pub(crate) until: Time,
     pub(crate) threads: BTreeSet<Thread>,
     pub(crate) consumed: u32,
+    pub(crate) clean: bool,
     pub(crate) row: u32,
 }
 
@@ -350,9 +426,9 @@ impl Answer {
 /// What the kernel's lookup found (ledger #2534): an answer to serve, a stale answer to
 /// offer the endpoint for revalidation, or nothing.
 enum Lookup {
-    /// A live entry, answered in the face asked for, with the depth it consumed and the
-    /// constraint-totals row that computed it.
-    Hit((Answer, u32, u32)),
+    /// A live entry, answered in the face asked for, with the depth it consumed, the
+    /// constraint-totals row that computed it, and whether it is clean.
+    Hit((Answer, u32, u32, bool)),
     /// An entry expired by time only, carrying an origin validator: kept, and offered.
     /// Shared: the kernel's resolution path and its `Revalidate` wrapper each hold one
     /// pointer to it.
@@ -377,6 +453,9 @@ pub(crate) struct Offer {
     /// "still valid" serves that computation's body, so its refreshed entry keeps at least
     /// this δ, whatever the revalidating invocation itself issued.
     pub(crate) consumed: u32,
+    /// Whether the stored answer's computation was clean ([`DepthFacts`]): a refreshed
+    /// entry is clean only if it was too.
+    pub(crate) clean: bool,
 }
 
 impl Offer {
@@ -403,6 +482,7 @@ impl Offer {
             stored: Mutex::new(stored),
             stored_tick: 0,
             consumed: 0,
+            clean: true,
         }
     }
 }
@@ -1327,8 +1407,8 @@ impl ReprCache {
         buffer: bool,
         incoming: Option<&Provenance>,
     ) -> Option<Answer> {
-        match self.lookup(key, now, buffer, incoming, false, u32::MAX) {
-            Lookup::Hit((answer, _, _)) => Some(answer),
+        match self.lookup(key, now, buffer, incoming, false, Admit::ANYWHERE) {
+            Lookup::Hit((answer, ..)) => Some(answer),
             Lookup::Offer(_) | Lookup::Miss => None,
         }
     }
@@ -1340,10 +1420,11 @@ impl ReprCache {
     /// deadline) or [`discard`](Self::discard)s it. A cut entry is never offered: it is
     /// evicted, as every stale entry was before.
     ///
-    /// `room` is the nesting budget left at the lookup's depth (`max_depth - depth`): an
-    /// entry whose computation consumed more ([`Slot`]'s δ) is neither served nor offered
-    /// nor evicted, so the request evaluates afresh (ledger #3792). A hit answers with the
-    /// entry's δ and the constraint-totals row that computed it.
+    /// `admit` says where by depth an entry may be reused ([`Admit`]): with clean reuse
+    /// off, an entry whose computation consumed more than the budget left at the lookup's
+    /// depth ([`Slot`]'s δ) is neither served nor offered nor evicted, so the request
+    /// evaluates afresh (ledger #3792). A hit answers with the entry's δ, the
+    /// constraint-totals row that computed it, and whether it is clean (ledger #4581).
     pub(crate) fn get_or_offer(
         &self,
         key: &CacheKey,
@@ -1351,9 +1432,9 @@ impl ReprCache {
         buffer: bool,
         incoming: Option<&Provenance>,
         offer: &mut Option<Arc<Offer>>,
-        room: u32,
-    ) -> Option<(Answer, u32, u32)> {
-        match self.lookup(key, now, buffer, incoming, true, room) {
+        admit: Admit,
+    ) -> Option<(Answer, u32, u32, bool)> {
+        match self.lookup(key, now, buffer, incoming, true, admit) {
             Lookup::Hit(answer) => Some(answer),
             Lookup::Offer(stale) => {
                 *offer = Some(stale);
@@ -1370,7 +1451,7 @@ impl ReprCache {
         buffer: bool,
         incoming: Option<&Provenance>,
         offer: bool,
-        room: u32,
+        admit: Admit,
     ) -> Lookup {
         let served = self.serve_or_offer(
             key,
@@ -1378,24 +1459,34 @@ impl ReprCache {
             |entry| {
                 // Effective expiry/threads already include the upstream. They cannot
                 // be reused under a different upstream, even when the bytes match.
-                // Nor deeper than the budget left fits what the computation consumed.
-                if entry.incoming.as_ref() != incoming || entry.consumed > room {
+                // Nor at a depth the admission rule does not reuse it at.
+                if entry.incoming.as_ref() != incoming
+                    || !admit.admits(entry.consumed, entry.at, entry.clean)
+                {
                     return None;
                 }
                 let stored = &entry.representation;
                 if buffer {
                     if let Some(copy) = stored.copied() {
-                        return Some((Answer::Buffer(copy), entry.consumed, entry.row));
+                        return Some((
+                            Answer::Buffer(copy),
+                            entry.consumed,
+                            entry.row,
+                            entry.clean,
+                        ));
                     }
                 }
                 stored
                     .share()
-                    .map(|body| (Answer::Body(body), entry.consumed, entry.row))
+                    .map(|body| (Answer::Body(body), entry.consumed, entry.row, entry.clean))
             },
             |entry| {
                 // An offer is an answer too: only under the upstream it was stored under,
                 // and only where it fits.
-                if !offer || entry.incoming.as_ref() != incoming || entry.consumed > room {
+                if !offer
+                    || entry.incoming.as_ref() != incoming
+                    || !admit.admits(entry.consumed, entry.at, entry.clean)
+                {
                     return None;
                 }
                 let stored = entry.representation.share()?;
@@ -1408,6 +1499,7 @@ impl ReprCache {
                     stored: Mutex::new(stored),
                     stored_tick: entry.stored_tick,
                     consumed: entry.consumed,
+                    clean: entry.clean,
                 }))
             },
         );
@@ -1545,7 +1637,7 @@ impl ReprCache {
             taken,
             cost_millis,
             None,
-            0,
+            DepthFacts::ISSUED_NOTHING,
             crate::constraint::NO_ROW,
         )
         .is_ok()
@@ -1561,9 +1653,9 @@ impl ReprCache {
     /// over the byte budget was cloned in full and then thrown away, so it cost twice its
     /// size (ledger #1734, measured 832 MB against 509 MB on a store dump).
     ///
-    /// `consumed` is the depth the computation consumed, δ ([`Slot`], ledger #3792), and
-    /// `row` the constraint-totals row of the endpoint that computed it, which a hit
-    /// credits.
+    /// `depth` is what the computation recorded about depth ([`DepthFacts`]: δ, ledger
+    /// #3792, the depth it ran at and whether it was clean, ledger #4581), and `row` the
+    /// constraint-totals row of the endpoint that computed it, which a hit credits.
     #[allow(clippy::too_many_arguments)] // the key, the answer, its facts, its race check
     pub(crate) fn store_outcome(
         &self,
@@ -1573,7 +1665,7 @@ impl ReprCache {
         taken: CutSnapshot,
         cost_millis: Option<u64>,
         incoming: Option<&Provenance>,
-        consumed: u32,
+        depth: DepthFacts,
         row: u32,
     ) -> Result<(), Declined> {
         // A one-shot body cannot be read again, so there is nothing to keep. The kernel
@@ -1641,7 +1733,9 @@ impl ReprCache {
             hits: 0,
             stored_tick: state.tick,
             last_used_tick: state.tick,
-            consumed,
+            consumed: depth.consumed,
+            at: depth.at,
+            clean: depth.clean,
             row,
         };
         let bytes = entry.bytes();
@@ -1671,7 +1765,7 @@ impl ReprCache {
         threads: &BTreeSet<Thread>,
         taken: CutSnapshot,
         incoming: Option<&Provenance>,
-        consumed: u32,
+        depth: DepthFacts,
         row: u32,
     ) -> Result<(), Declined> {
         let set = ThreadSet::from_names(threads);
@@ -1701,7 +1795,9 @@ impl ReprCache {
                 threads: threads.clone(),
                 set,
                 valid_at,
-                consumed,
+                consumed: depth.consumed,
+                at: depth.at,
+                clean: depth.clean,
                 row,
             },
         );
@@ -1716,24 +1812,28 @@ impl ReprCache {
 
     /// The failure cached under `key`, if it is still to be served as of `now` (and was
     /// stored under the same upstream); a stale one is forgotten. `None` on a
-    /// clock-free kernel, which can never tell a deadline has not passed. Nor where its
-    /// computation's δ does not fit the `room` left (ledger #3792), as for an entry.
+    /// clock-free kernel, which can never tell a deadline has not passed. Nor at a depth
+    /// `admit` does not reuse it at (ledger #3792, #4581), as for an entry.
     pub(crate) fn get_failure(
         &self,
         key: &CacheKey,
         now: Option<Time>,
         incoming: Option<&Provenance>,
-        room: u32,
+        admit: Admit,
     ) -> Option<CachedFailure> {
         let mut state = self.state.lock().expect("cache lock");
         let slot = state.failures.get(key)?;
         match state.failure_state(slot, now) {
-            EntryState::Live if slot.incoming.as_ref() == incoming && slot.consumed <= room => {
+            EntryState::Live
+                if slot.incoming.as_ref() == incoming
+                    && admit.admits(slot.consumed, slot.at, slot.clean) =>
+            {
                 Some(CachedFailure {
                     error: slot.error.clone(),
                     until: slot.until,
                     threads: slot.threads.clone(),
                     consumed: slot.consumed,
+                    clean: slot.clean,
                     row: slot.row,
                 })
             }
@@ -2251,7 +2351,7 @@ mod tests {
                 cache.snapshot(),
                 None,
                 Some(&up),
-                0,
+                DepthFacts::ISSUED_NOTHING,
                 crate::constraint::NO_ROW,
             )
             .unwrap();
@@ -2367,6 +2467,125 @@ mod tests {
             !cache.store(key(1), "urn:test:a".into(), answer, taken, None),
             "a cut after the snapshot declines the store, whatever id the name has now"
         );
+    }
+
+    /// The admission rule by depth (ledger #3792, #4581), at a budget of 4. Off: served
+    /// where `at + δ ≤ 4`. On: a clean entry at any depth, one that is not clean only at
+    /// the depth it was computed at, and an entry stored through the public `store` is
+    /// clean. The same rule for a cached failure, which carries its own clean bit.
+    #[test]
+    fn clean_reuse_admits_a_clean_entry_anywhere_and_any_other_only_at_its_own_depth() {
+        const MAX: u32 = 4;
+        let on = |at: u32| Admit {
+            room: MAX - at,
+            at,
+            clean_reuse: true,
+        };
+        let off = |at: u32| Admit {
+            room: MAX - at,
+            at,
+            clean_reuse: false,
+        };
+        let cache = ReprCache::default();
+        let store = |k: u8, depth: DepthFacts| {
+            cache
+                .store_outcome(
+                    key(k),
+                    format!("urn:test:{k}"),
+                    &repr(8).into_body(),
+                    cache.snapshot(),
+                    None,
+                    None,
+                    depth,
+                    crate::constraint::NO_ROW,
+                )
+                .unwrap();
+        };
+        let hit = |k: u8, admit: Admit| {
+            cache
+                .get_or_offer(&key(k), None, true, None, &mut None, admit)
+                .map(|(_, consumed, _, clean)| (consumed, clean))
+        };
+        store(
+            1,
+            DepthFacts {
+                consumed: 5,
+                at: 0,
+                clean: true,
+            },
+        );
+        store(
+            2,
+            DepthFacts {
+                consumed: 5,
+                at: 2,
+                clean: false,
+            },
+        );
+        assert!(cache.store(key(3), "urn:test:3".into(), repr(8), cache.snapshot(), None));
+
+        assert_eq!(hit(1, off(0)), None, "0 + 5 > 4: today's rule refuses it");
+        for at in 0..=MAX {
+            assert_eq!(
+                hit(1, on(at)),
+                Some((5, true)),
+                "clean: served at depth {at}"
+            );
+            assert_eq!(hit(3, on(at)), Some((0, true)), "the public store is clean");
+        }
+        assert_eq!(
+            hit(2, on(2)),
+            Some((5, false)),
+            "unclean: served at its own depth"
+        );
+        for at in [0, 1, 3, 4] {
+            assert_eq!(hit(2, on(at)), None, "unclean: a miss at depth {at}");
+        }
+        assert_eq!(hit(2, off(2)), None, "off, 2 + 5 > 4");
+
+        let now = Some(Time::from_millis(1));
+        let until = Time::from_millis(100);
+        let fail = |k: u8, depth: DepthFacts| {
+            cache
+                .store_failure(
+                    key(k),
+                    format!("urn:test:{k}"),
+                    &Error::Conflict("no".into()),
+                    until,
+                    &BTreeSet::new(),
+                    cache.snapshot(),
+                    None,
+                    depth,
+                    crate::constraint::NO_ROW,
+                )
+                .unwrap();
+        };
+        fail(
+            10,
+            DepthFacts {
+                consumed: 5,
+                at: 0,
+                clean: true,
+            },
+        );
+        fail(
+            11,
+            DepthFacts {
+                consumed: 5,
+                at: 2,
+                clean: false,
+            },
+        );
+        let failed = |k: u8, admit: Admit| {
+            cache
+                .get_failure(&key(k), now, None, admit)
+                .map(|failure| failure.clean)
+        };
+        assert_eq!(failed(10, off(0)), None);
+        assert_eq!(failed(10, on(4)), Some(true));
+        assert_eq!(failed(11, on(2)), Some(false));
+        assert_eq!(failed(11, on(1)), None);
+        assert_eq!(failed(11, on(3)), None);
     }
 
     #[test]
@@ -2807,7 +3026,7 @@ mod tests {
         assert!(cache.store(key(1), "a".into(), validated(), cache.snapshot(), None));
         let mut offer = None;
         assert!(cache
-            .get_or_offer(&key(1), later, true, None, &mut offer, u32::MAX)
+            .get_or_offer(&key(1), later, true, None, &mut offer, Admit::ANYWHERE)
             .is_none());
         assert!(offer.is_some());
         assert_eq!(cache.evictions(), 0, "offering retains the entry");
@@ -2816,7 +3035,7 @@ mod tests {
         assert_eq!(cache.evictions(), 1);
         assert!(cache.store(key(1), "a".into(), validated(), cache.snapshot(), None));
         assert!(cache
-            .get_or_offer(&key(1), later, true, None, &mut offer, u32::MAX)
+            .get_or_offer(&key(1), later, true, None, &mut offer, Admit::ANYWHERE)
             .is_none());
         assert!(cache.store(key(1), "a".into(), repr(8), cache.snapshot(), None));
         cache.discard(&key(1), &offer);

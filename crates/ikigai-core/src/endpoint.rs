@@ -564,6 +564,11 @@ struct Recorded {
     /// #3792), absolute; `0` before the first. The kernel subtracts the invocation's own
     /// depth to get the depth its result consumed, which is stored with the cache entry.
     reach: AtomicU32,
+    /// Set when a depth refusal occurred anywhere in this invocation's computation: a
+    /// sub-request refused with [`Error::DepthExceeded`], or a sub-answer whose own
+    /// computation met one, whether or not the endpoint propagated it (ledger #4581).
+    /// What [`Kernel::with_clean_reuse`](crate::Kernel::with_clean_reuse) reads.
+    unclean: AtomicBool,
 }
 
 /// What a resolution depended on before it FAILED: the meet of its sub-requests'
@@ -609,6 +614,11 @@ pub struct Dependencies {
     /// counts the sub-request's own depth, which is all a non-kernel issuer that restarts
     /// the count ([`Issuer::issue_at_depth`]) can be charged for.
     pub(crate) reach: u32,
+    /// Whether no depth refusal occurred anywhere in the resolution, including inside
+    /// the computation of every cached entry it was served from (ledger #4581). Written
+    /// by the kernel beside `reach`; `true` when the issuer cannot say, and the issuing
+    /// invocation still marks itself unclean on a `DepthExceeded` it is handed.
+    pub(crate) clean: bool,
 }
 
 impl Dependencies {
@@ -620,6 +630,7 @@ impl Dependencies {
             threads: BTreeSet::new(),
             failure_until: None,
             reach: 0,
+            clean: true,
         }
     }
 }
@@ -709,7 +720,9 @@ impl Recorded {
     ///
     /// Whatever the outcome, the sub-request issued at depth `at` reached at least `at`,
     /// and as deep as the kernel says it went (`carried.reach`, ledger #3792): the depth
-    /// this invocation's result consumes is the greatest of them.
+    /// this invocation's result consumes is the greatest of them. And whatever the
+    /// outcome, a depth refusal, or a sub-answer that was not clean, makes this
+    /// invocation not clean (ledger #4581), even when the endpoint catches it.
     fn record<B>(
         &self,
         requested: &Iri,
@@ -719,6 +732,9 @@ impl Recorded {
     ) {
         self.reach
             .fetch_max(carried.reach.max(at), Ordering::Relaxed);
+        if !carried.clean || matches!(result, Err(Error::DepthExceeded { .. })) {
+            self.unclean.store(true, Ordering::Relaxed);
+        }
         match result {
             Ok(representation) => {
                 let mut deps = self.deps.lock().expect("deps lock");
@@ -2723,6 +2739,12 @@ impl<'a> Invocation<'a> {
         self.recorded.reach.load(Ordering::Relaxed).max(self.depth)
     }
 
+    /// Whether no depth refusal occurred anywhere in this invocation's computation so
+    /// far (ledger #4581; `Recorded::unclean`).
+    pub(crate) fn is_clean(&self) -> bool {
+        !self.recorded.unclean.load(Ordering::Relaxed)
+    }
+
     /// The sub-requests that made this invocation's dependencies `Always`, by the
     /// name the endpoint requested — drained, like the trace notes, by the kernel
     /// once the invocation completes and only when the result was not cached.
@@ -2783,6 +2805,7 @@ impl<'a> Invocation<'a> {
             threads,
             failure_until: None,
             reach: self.reach(),
+            clean: self.is_clean(),
         }
     }
 
@@ -3656,6 +3679,89 @@ mod tests {
             Invocation::detached(&request, &bindings, &cap).now(),
             None,
             "nothing supplies one"
+        );
+    }
+
+    /// ★ CLEAN IS COMPUTED BOTTOM-UP (ledger #4581): a sub-request refused for depth, or a
+    /// sub-answer whose own computation met a refusal (a hit on an entry that was not
+    /// clean), makes the issuing invocation not clean, whether or not its endpoint goes on
+    /// to answer. A miss and a clean answer leave it clean.
+    #[test]
+    fn a_refusal_or_a_sub_answer_that_was_not_clean_makes_the_invocation_not_clean() {
+        /// Answers every sub-request with `answer`, reporting it `clean` or not.
+        struct Scripted {
+            answer: fn() -> Result<Representation>,
+            clean: bool,
+        }
+        #[async_trait]
+        impl Issuer for Scripted {
+            async fn issue(&self, _: Request, _: &Capability) -> Result<Representation> {
+                (self.answer)()
+            }
+            async fn issue_in_context(
+                &self,
+                _: Request,
+                _: &Capability,
+                _: Option<u64>,
+                _: Option<crate::TraceScope>,
+                _: Scope,
+                _: u32,
+                _: crate::run::IssueContext,
+            ) -> (Result<Representation>, Dependencies) {
+                let mut carried = Dependencies::none();
+                carried.clean = self.clean;
+                ((self.answer)(), carried)
+            }
+        }
+        let ok = || {
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                b"x".to_vec(),
+            ))
+        };
+        let refused = || {
+            Err(Error::DepthExceeded {
+                depth: 9,
+                target: Iri::parse("urn:test:deep").unwrap(),
+            })
+        };
+        let missing = || Err(Error::NotFound("urn:test:gone".to_string()));
+        let request = Request::new(Verb::Source, iri("urn:test:composite"));
+        let bindings = Bindings::default();
+        let cap = Capability::root();
+        let after = |issuer: Scripted| {
+            let invocation = Invocation::with_issuer(&request, &bindings, &cap, &issuer);
+            assert!(invocation.is_clean(), "nothing issued yet");
+            let _ = block_on(invocation.source(&iri("urn:test:child")));
+            invocation.is_clean()
+        };
+        assert!(
+            after(Scripted {
+                answer: ok,
+                clean: true
+            }),
+            "a clean answer"
+        );
+        assert!(
+            after(Scripted {
+                answer: missing,
+                clean: true
+            }),
+            "a miss"
+        );
+        assert!(
+            !after(Scripted {
+                answer: refused,
+                clean: true
+            }),
+            "a refusal, caught or not"
+        );
+        assert!(
+            !after(Scripted {
+                answer: ok,
+                clean: false
+            }),
+            "a hit on an unclean entry"
         );
     }
 }
