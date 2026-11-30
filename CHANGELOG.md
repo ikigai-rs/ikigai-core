@@ -1,6 +1,23 @@
 # Changelog
 
-## 0.5.6 (unreleased)
+## 0.5.7 (unreleased)
+
+### Changed
+
+- **Clean reuse is on by default** (ledger #4598; the switch is ledger #4581). A cached answer
+  whose computation met no depth refusal anywhere is now served at any depth within the
+  nesting budget, so a warm cache answers a chain a cold evaluation at the same budget would
+  refuse, and the budget a chain needs drops to the depth of what is not yet cached. An
+  answer that is not clean is served only at the depth it was computed at, and the budget
+  check still comes first. What a reused answer is never changes: it is the answer a fresh
+  evaluation gives once it has enough depth. ⚠ An endpoint that CATCHES a depth refusal (a
+  template fallback, a Lisp handler, any code that turns an `Err` into an answer) can now
+  answer differently depending on what is cached: never stale and never a wrong value, but
+  not always the cold answer at the same budget. Such an answer is never stored.
+  `Kernel::with_clean_reuse(false)` restores the old rule (served at depth `n` only where
+  `n + δ ≤ max_depth`). No API, wire, cache-key or persisted change.
+
+## 0.5.6 (2026-11-30)
 
 ### Added
 
