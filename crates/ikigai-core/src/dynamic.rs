@@ -3,9 +3,9 @@
 //! for one request or one session.
 //!
 //! Both rest on one combinator, [`Threaded`]: a space that resolves through an inner
-//! space and hangs **every answer it serves** from one golden thread. Cutting that
-//! thread invalidates everything the space ever served, with no cache-walking code,
-//! because the cache already drops whatever hangs from a cut thread.
+//! space and records both hits and misses against one golden thread. Cutting that
+//! thread invalidates the cached answers that depend on those resolutions, with no
+//! cache-walking code in the space.
 //!
 //! - **A transient or session space** is a `Threaded` over a fixed inner space, with a
 //!   thread named for the session ([`Threaded::session`],
@@ -90,10 +90,12 @@ pub const SESSION_PREFIX: &str = "urn:iki:space:session:";
 /// See [`DynamicSpace::new`].
 pub const DYNAMIC_PREFIX: &str = "urn:iki:space:dynamic:";
 
-/// **A space whose every answer hangs from one golden thread.** It resolves through
+/// **A space that tracks hits and misses on one golden thread.** It resolves through
 /// `inner` and wraps each hit's endpoint so the answer depends on `thread`
-/// ([`Invocation::depends_on`]); cutting the thread invalidates every answer the space
-/// served, and nothing it did not serve.
+/// ([`Invocation::depends_on`]). A miss also makes an answer reached by falling
+/// through, or a composite that catches the resulting unresolved error, depend on
+/// the thread. A host can replace the inner space's bindings and cut the thread to
+/// invalidate both kinds of cached answers.
 ///
 /// Transparent otherwise: its [`entries`](Space::entries) and
 /// [`topology`](Space::topology) are the inner space's, and a hit keeps everything the
@@ -142,7 +144,7 @@ pub struct Threaded {
 }
 
 impl Threaded {
-    /// Thread every answer `inner` serves from `thread`. Anonymous: inject it with
+    /// Track hits and misses in `inner` on `thread`. Anonymous: inject it with
     /// [`Scope::with`] for a one-request corridor, or name it.
     pub fn new(inner: Arc<dyn Space>, thread: impl Into<Thread>) -> Self {
         Threaded {
@@ -155,7 +157,8 @@ impl Threaded {
     /// A **session space**: `inner`, named and threaded `urn:iki:space:session:{id}`
     /// ([`SESSION_PREFIX`]), so each session is its own cache partition and its own
     /// thread, and nothing is shared across sessions. Ending the session is cutting
-    /// that thread. `id` is escaped as an IRI fragment
+    /// that thread, including cached answers that fell through it in that session's
+    /// cache partition. `id` is escaped as an IRI fragment
     /// ([`escape_iri_fragment`](crate::escape_iri_fragment)); refused only when the
     /// result is still not an IRI.
     pub fn session(id: &str, inner: Arc<dyn Space>) -> std::result::Result<Self, IriError> {
@@ -174,7 +177,7 @@ impl Threaded {
         self
     }
 
-    /// The thread every answer this space serves hangs from.
+    /// The thread that tracks this space's hits and misses.
     pub fn thread(&self) -> &Thread {
         &self.thread
     }
@@ -182,7 +185,7 @@ impl Threaded {
 
 impl Space for Threaded {
     fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
-        let resolution = thread_hit(self.inner.resolve(request, scope), &self.thread);
+        let resolution = thread_resolution(self.inner.resolve(request, scope), &self.thread);
         answered(resolution, &self.id)
     }
 
@@ -207,7 +210,7 @@ impl Space for Threaded {
 }
 
 /// Wrap `endpoint` so its answer also hangs from each of `threads`: what the kernel
-/// does with the threads of the dynamic spaces a resolution MISSED on its way to the
+/// does with the threads of the spaces a resolution MISSED on its way to the
 /// space that answered ([`MissRecord`]).
 pub(crate) fn hang_from(endpoint: Arc<dyn Endpoint>, threads: Vec<Thread>) -> Arc<dyn Endpoint> {
     threads.into_iter().fold(endpoint, |inner, thread| {
@@ -216,7 +219,7 @@ pub(crate) fn hang_from(endpoint: Arc<dyn Endpoint>, threads: Vec<Thread>) -> Ar
 }
 
 thread_local! {
-    /// The threads of the dynamic spaces the resolution in progress on this OS thread
+    /// The threads of the spaces the resolution in progress on this OS thread
     /// reached and missed; `None` when no kernel is recording. Resolution is
     /// synchronous ([`Space::resolve`] cannot await), so one resolution never
     /// interleaves with another on the same thread.
@@ -304,11 +307,7 @@ impl Framed {
 
 impl Space for Framed {
     fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
-        let resolution = self.inner.resolve(request, scope);
-        if matches!(resolution, Resolution::Miss) {
-            record_miss(&self.thread);
-        }
-        thread_hit(resolution, &self.thread)
+        thread_resolution(self.inner.resolve(request, scope), &self.thread)
     }
 
     fn entries(&self) -> Option<Vec<SpaceEntry>> {
@@ -324,8 +323,12 @@ impl Space for Framed {
     }
 }
 
-/// Wrap a hit so its answer hangs from `thread`.
-fn thread_hit(resolution: Resolution, thread: &Thread) -> Resolution {
+/// Wrap a hit or record a miss so the eventual answer hangs from `thread`.
+fn thread_resolution(resolution: Resolution, thread: &Thread) -> Resolution {
+    if matches!(resolution, Resolution::Miss) {
+        // A later space's answer depends on this space not binding the name.
+        record_miss(thread);
+    }
     resolution.map_endpoint(|endpoint| {
         Arc::new(ThreadedEndpoint {
             inner: endpoint,
@@ -867,13 +870,7 @@ impl Space for DynamicSpace {
                     .with_answered_by(self.id.clone()),
             );
         }
-        let resolution = self.inner().resolve(request, scope);
-        if matches!(resolution, Resolution::Miss) {
-            // What is found further out depends on this space binding nothing here:
-            // the next swap may add a door that shadows it (ledger #3916).
-            record_miss(&self.thread);
-        }
-        let resolution = thread_hit(resolution, &self.thread);
+        let resolution = thread_resolution(self.inner().resolve(request, scope), &self.thread);
         answered(resolution, &Some(self.id.clone()))
     }
 
