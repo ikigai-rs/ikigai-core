@@ -13,6 +13,11 @@
 //! `n + δ = max_depth` IS served); δ through a hit inside a computation; a refusal is
 //! still never cached; and a seeded loop over random chains and start depths in which
 //! the cached and the fresh answers always agree.
+//!
+//! These pin the rule with clean reuse OFF (`Kernel::with_clean_reuse(false)`), which
+//! every kernel here sets explicitly. Since 0.5.7 the default is on (ledger #4598): a
+//! clean entry is served at any depth within the budget, so a warm cache may answer
+//! where a fresh evaluation is refused. `tests/clean_reuse.rs` pins that rule.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -121,12 +126,16 @@ fn a_deep_reuse_that_does_not_fit_is_not_served() {
             "urn:chain:3",
         )
     };
-    let warmed = Kernel::new(Arc::new(space())).with_max_depth(MAX);
+    let warmed = Kernel::new(Arc::new(space()))
+        .with_max_depth(MAX)
+        .with_clean_reuse(false);
     assert_eq!(
         source(&warmed, "urn:chain:3"),
         Outcome::Value(b"3<2<1<leaf".to_vec())
     );
-    let fresh = Kernel::new(Arc::new(space())).with_max_depth(MAX);
+    let fresh = Kernel::new(Arc::new(space()))
+        .with_max_depth(MAX)
+        .with_clean_reuse(false);
     let expected = source(&fresh, "urn:pad:a:4");
     assert_eq!(
         expected,
@@ -149,7 +158,9 @@ fn an_entry_that_exactly_fits_is_reused() {
         3,
         "urn:chain:3",
     );
-    let kernel = Kernel::new(Arc::new(space)).with_max_depth(MAX);
+    let kernel = Kernel::new(Arc::new(space))
+        .with_max_depth(MAX)
+        .with_clean_reuse(false);
     assert_eq!(
         source(&kernel, "urn:chain:3"),
         Outcome::Value(b"3<2<1<leaf".to_vec())
@@ -181,7 +192,9 @@ fn depth_consumed_propagates_through_a_hit_inside_a_computation() {
             "urn:chain:3",
         )
     };
-    let warmed = Kernel::new(Arc::new(space())).with_max_depth(MAX);
+    let warmed = Kernel::new(Arc::new(space()))
+        .with_max_depth(MAX)
+        .with_clean_reuse(false);
     source(&warmed, "urn:chain:2");
     let before = runs.load(Ordering::SeqCst);
     assert_eq!(
@@ -193,7 +206,9 @@ fn depth_consumed_propagates_through_a_hit_inside_a_computation() {
         before + 1,
         "chain:3 ran, its chain:2 was a hit"
     );
-    let fresh = Kernel::new(Arc::new(space())).with_max_depth(MAX);
+    let fresh = Kernel::new(Arc::new(space()))
+        .with_max_depth(MAX)
+        .with_clean_reuse(false);
     let expected = source(&fresh, "urn:pad:c:4");
     assert!(matches!(expected, Outcome::Refused { .. }), "{expected:?}");
     assert_eq!(source(&warmed, "urn:pad:c:4"), expected);
@@ -210,7 +225,9 @@ fn a_depth_refusal_is_still_never_cached() {
         4,
         "urn:chain:3",
     );
-    let kernel = Kernel::new(Arc::new(space)).with_max_depth(MAX);
+    let kernel = Kernel::new(Arc::new(space))
+        .with_max_depth(MAX)
+        .with_clean_reuse(false);
     assert!(matches!(
         source(&kernel, "urn:pad:d:4"),
         Outcome::Refused { depth: 7, .. }
@@ -249,14 +266,18 @@ fn cached_and_fresh_answers_always_agree() {
         }
     };
     for _ in 0..40 {
-        let warmed = Kernel::new(space.clone()).with_max_depth(MAX);
+        let warmed = Kernel::new(space.clone())
+            .with_max_depth(MAX)
+            .with_clean_reuse(false);
         for _ in 0..next(4) + 1 {
             let (d, k) = (next(MAX + 2), next(6));
             source(&warmed, &name(d, k));
         }
         for _ in 0..6 {
             let (d, k) = (next(MAX + 2), next(6));
-            let fresh = Kernel::new(space.clone()).with_max_depth(MAX);
+            let fresh = Kernel::new(space.clone())
+                .with_max_depth(MAX)
+                .with_clean_reuse(false);
             assert_eq!(
                 source(&warmed, &name(d, k)),
                 source(&fresh, &name(d, k)),

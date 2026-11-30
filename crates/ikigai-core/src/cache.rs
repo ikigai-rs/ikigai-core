@@ -111,8 +111,8 @@ pub(crate) const CACHED_FAILURES: usize = 1024;
 ///   answer is produced, never what it is. A depth refusal, `OverBudget`, `Timeout` and
 ///   `GaveUp` are never stored, even with a stated failure expiry; a stored answer
 ///   records the depth it consumed and is served only where it fits. With
-///   [`Kernel::with_clean_reuse`](crate::Kernel::with_clean_reuse) on (off by default,
-///   ledger #4581), a CLEAN answer is served at any depth within the budget: depth then
+///   [`Kernel::with_clean_reuse`](crate::Kernel::with_clean_reuse) on (the default since
+///   0.5.7, ledger #4581, #4598), a CLEAN answer is served at any depth within the budget: depth then
 ///   decides whether an answer is produced from the cache or refused, and still never
 ///   what a clean answer is.
 /// - **The clock reaches content only through an expiry or a named instant.** A live
@@ -225,10 +225,10 @@ impl DepthFacts {
 /// Where a lookup may reuse an entry, by depth (ledger #3792, #4581). The kernel's budget
 /// check runs before any lookup, so `at <= max_depth` always holds here.
 ///
-/// - **Clean reuse off** (the default, [`Kernel::with_clean_reuse`](crate::Kernel::with_clean_reuse)):
-///   served only where `at + δ ≤ max_depth`, i.e. `δ ≤ room`.
-/// - **Clean reuse on**: a clean entry is served at any depth; an entry that is not clean
-///   only at the depth it was computed at.
+/// - **Clean reuse on** (the default since 0.5.7, [`Kernel::with_clean_reuse`](crate::Kernel::with_clean_reuse)):
+///   a clean entry is served at any depth; an entry that is not clean only at the depth it
+///   was computed at.
+/// - **Clean reuse off**: served only where `at + δ ≤ max_depth`, i.e. `δ ≤ room`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Admit {
     /// The nesting budget left at the lookup's depth: `max_depth - at`.
@@ -274,11 +274,12 @@ impl Admit {
 ///
 /// ★ **And whether it is clean, and the depth it was computed at** (ledger #4581): clean
 /// when no [`Error::DepthExceeded`](crate::Error::DepthExceeded) occurred anywhere in its
-/// computation, a hit counting its entry's bit. That is the rule above with clean reuse
-/// off, the default. With [`Kernel::with_clean_reuse`](crate::Kernel::with_clean_reuse)
-/// on, a clean entry is served at any depth within the budget, and one that is not clean
-/// only at the depth it was computed at ([`Admit`]). An entry stored through the public
-/// `store` is clean, the claim its δ = 0 already makes. The example below is the default.
+/// computation, a hit counting its entry's bit. With
+/// [`Kernel::with_clean_reuse`](crate::Kernel::with_clean_reuse) on, the default since
+/// 0.5.7, a clean entry is served at any depth within the budget, and one that is not
+/// clean only at the depth it was computed at ([`Admit`]); off, the rule above applies.
+/// An entry stored through the public `store` is clean, the claim its δ = 0 already makes.
+/// The example below shows both.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -296,21 +297,29 @@ impl Admit {
 ///         Box::pin(async move { Ok(inv.source(&Iri::parse(next).unwrap()).await?.cacheable()) })
 ///     })
 /// };
-/// let leaf = AsyncFnEndpoint::new("leaf", |_| {
+/// let leaf = || AsyncFnEndpoint::new("leaf", |_| {
 ///     Box::pin(async { Ok(Representation::new(ReprType::new("text/plain"), b"x".to_vec()).cacheable()) })
 /// });
-/// let kernel = Kernel::new(Arc::new(
-///     EndpointSpace::new()
-///         .bind(Exact::new("urn:pad"), relay("urn:two"))
-///         .bind(Exact::new("urn:two"), relay("urn:one"))
-///         .bind(Exact::new("urn:one"), relay("urn:leaf"))
-///         .bind(Exact::new("urn:leaf"), leaf),
-/// ))
-/// .with_max_depth(2);
-/// let source = |target: &str| block_on(kernel.issue(Request::new(Verb::Source, iri(target)), &Capability::root()));
-/// assert!(source("urn:two").is_ok()); // computed at depth 0 and cached, δ = 2
-/// // Not served at depth 1: the fresh evaluation's refusal comes back instead.
-/// assert!(matches!(source("urn:pad"), Err(Error::DepthExceeded { depth: 3, .. })));
+/// let space = || {
+///     Arc::new(
+///         EndpointSpace::new()
+///             .bind(Exact::new("urn:pad"), relay("urn:two"))
+///             .bind(Exact::new("urn:two"), relay("urn:one"))
+///             .bind(Exact::new("urn:one"), relay("urn:leaf"))
+///             .bind(Exact::new("urn:leaf"), leaf()),
+///     )
+/// };
+/// let source = |kernel: &Kernel, target: &str| {
+///     block_on(kernel.issue(Request::new(Verb::Source, iri(target)), &Capability::root()))
+/// };
+/// // Clean reuse off: not served at depth 1, so the fresh evaluation's refusal comes back.
+/// let fitting = Kernel::new(space()).with_max_depth(2).with_clean_reuse(false);
+/// assert!(source(&fitting, "urn:two").is_ok()); // computed at depth 0 and cached, δ = 2
+/// assert!(matches!(source(&fitting, "urn:pad"), Err(Error::DepthExceeded { depth: 3, .. })));
+/// // The default: the clean entry is served at depth 1, and `urn:pad` is answered.
+/// let reusing = Kernel::new(space()).with_max_depth(2);
+/// assert!(source(&reusing, "urn:two").is_ok());
+/// assert!(source(&reusing, "urn:pad").is_ok());
 /// ```
 #[derive(Debug)]
 struct Slot {

@@ -849,7 +849,7 @@ pub struct Kernel {
     max_depth: u32,
     /// Whether a CLEAN cached answer is reused at any depth within the budget, not only
     /// where its depth consumed still fits (ledger #4581); see
-    /// [`with_clean_reuse`](Self::with_clean_reuse). Off by default.
+    /// [`with_clean_reuse`](Self::with_clean_reuse). On by default since 0.5.7.
     clean_reuse: bool,
     /// The longest a failure with a stated expiry is cached for (ledger #2657); see
     /// [`with_failure_ceiling`](Self::with_failure_ceiling).
@@ -2105,7 +2105,7 @@ impl Kernel {
             aliases: None,
             subclass_closure: BTreeMap::new(),
             max_depth: DEFAULT_MAX_DEPTH,
-            clean_reuse: false,
+            clean_reuse: true,
             failure_ceiling: DEFAULT_FAILURE_CEILING,
             retry: None,
             memory: crate::run::MemoryLimits::default(),
@@ -3003,9 +3003,10 @@ impl Kernel {
     /// so a refusal at the bound is never served to a shallower request.
     ///
     /// A cached answer records the depth its computation consumed, δ (ledger #3792). By
-    /// default it is served at depth `n` only where `n + δ ≤ max_depth`, so a warm cache
-    /// needs the same budget a cold evaluation does. [`with_clean_reuse`](Self::with_clean_reuse)
-    /// relaxes that for answers whose computation met no refusal.
+    /// default a CLEAN answer (one whose computation met no depth refusal) is served at any
+    /// depth within the budget; with [`with_clean_reuse`](Self::with_clean_reuse) off, an
+    /// answer is served at depth `n` only where `n + δ ≤ max_depth`, so a warm cache needs
+    /// the same budget a cold evaluation does.
     ///
     /// ```
     /// use std::sync::Arc;
@@ -3038,8 +3039,8 @@ impl Kernel {
     }
 
     /// Reuse a **clean** cached answer at any depth within the nesting budget (builder;
-    /// ledger #4581). **Off by default**, which keeps the rule of
-    /// [`with_max_depth`](Self::with_max_depth) exactly: an entry is served at depth `n`
+    /// ledger #4581). **On by default since 0.5.7** (ledger #4598); `false` restores the rule
+    /// of [`with_max_depth`](Self::with_max_depth) exactly: an entry is served at depth `n`
     /// only where `n + δ ≤ max_depth`.
     ///
     /// An answer is clean when no [`Error::DepthExceeded`] occurred anywhere in its
@@ -3055,12 +3056,20 @@ impl Kernel {
     /// would refuse. The budget a chain needs drops to the depth of what is not yet
     /// cached. δ is still recorded; it stays the depth a cold evaluation would need.
     ///
-    /// What is not established, and why this is off by default: that a reused answer is
-    /// always what a fresh evaluation would give across requests. An endpoint that CATCHES
-    /// a `DepthExceeded` and answers anyway branches on depth, and with this on, whether a
-    /// sibling it reads is a refusal or a cached value depends on what is cached. Such an
-    /// answer is never stored (it is uncacheable, R4.5), but the answer itself can differ
-    /// with cache contents (`tests/clean_reuse.rs`).
+    /// What a reused answer is: the answer a fresh evaluation gives once it has enough
+    /// depth, never a different one. Depth decides whether an answer is produced, never
+    /// what it is. That holds across requests, cuts and evictions, under the kernel's
+    /// contract that an endpoint uses its scope only by issuing requests into it.
+    ///
+    /// ⚠ **An endpoint that CATCHES a depth refusal can answer differently depending on what
+    /// is cached.** A template fallback, a Lisp handler or any code that turns an `Err` into
+    /// an answer catches a `DepthExceeded` like any other error. Cold, it takes its
+    /// fallback; warm, the name it reads may be a clean hit, and it answers with the real
+    /// value. Neither answer is stale and neither is a wrong value for any resource, but
+    /// the warm one is not the answer a cold evaluation at the same budget gives. Such an
+    /// answer is never stored (it is uncacheable, R4.5), so the variation never outlives
+    /// the request (`tests/clean_reuse.rs`). A host whose endpoints branch on a depth
+    /// refusal and need the cold answer turns this off.
     ///
     /// ```
     /// use std::sync::Arc;
