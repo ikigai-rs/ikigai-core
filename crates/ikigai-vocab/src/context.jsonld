@@ -721,6 +721,10 @@
       "@type": "xsd:nonNegativeInteger"
     },
     "source": "ik:source",
+    "sourceAppendOnly": {
+      "@id": "ik:sourceAppendOnly",
+      "@type": "xsd:boolean"
+    },
     "space": {
       "@id": "ik:space",
       "@type": "@id"

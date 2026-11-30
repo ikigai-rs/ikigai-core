@@ -117,7 +117,8 @@ impl Canon {
 /// Whether an action uses any construct the v1 form cannot carry, so its digest is taken
 /// under [`CONTRACT_FORM_V2`].
 fn uses_v2(spec: &ActionSpec) -> bool {
-    !spec.failures.is_unstated()
+    (spec.verb == Verb::Source && spec.append_only)
+        || !spec.failures.is_unstated()
         || spec.existence_sensitive
         || spec.resend.is_some()
         || spec.resend_window_secs.is_some()
@@ -721,6 +722,10 @@ impl ActionSpec {
         if let Some(secs) = self.resend_window_secs {
             feed_u8(&mut h, 6);
             feed_u64(&mut h, secs);
+        }
+        // Only asserted Source contracts add this tail; undeclared contracts keep their IRI.
+        if self.verb == Verb::Source && self.append_only {
+            feed_u8(&mut h, 7);
         }
         ContentId::from_hasher(h)
     }
