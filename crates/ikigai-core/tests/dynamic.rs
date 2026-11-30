@@ -32,8 +32,8 @@ use futures::executor::block_on;
 use ikigai_core::{
     ArgRef, AsyncFnEndpoint, Capability, Confine, DeclarationError, Description, DynamicRefusal,
     DynamicSpace, EndpointSpace, Error, Exact, Fallback, FnEndpoint, Iri, Kernel, Level,
-    MetaRenderer, Mount, Registry, ReprType, Representation, Request, Scope, Space, SpaceCheck,
-    Threaded, Topology, Verb, CAP_LISTEN,
+    MetaRenderer, Mount, Registry, ReprType, Representation, Request, Resolution, Scope, Space,
+    SpaceCheck, Threaded, Topology, Verb, CAP_LISTEN,
 };
 
 const DECL: &str = "urn:test:decl";
@@ -390,7 +390,12 @@ fn cutting_a_session_thread_drops_its_answers_and_nothing_outside_it() {
 
     block_on(kernel.issue_in(greet(), &cap, in_one())).unwrap();
     block_on(kernel.issue_in(greet(), &cap, in_two())).unwrap();
-    block_on(kernel.issue(source("urn:test:outside"), &cap)).unwrap();
+    let outside = || source("urn:test:outside");
+    block_on(kernel.issue(outside(), &cap)).unwrap();
+    block_on(kernel.issue_in(outside(), &cap, in_one())).unwrap();
+    block_on(kernel.issue_in(outside(), &cap, in_two())).unwrap();
+    assert!(kernel.is_cached_in(&outside(), &cap, &in_one()));
+    assert!(kernel.is_cached_in(&outside(), &cap, &in_two()));
     assert!(kernel.is_cached_in(&greet(), &cap, &in_one()));
     assert!(kernel.is_cached_in(&greet(), &cap, &in_two()));
     assert_eq!(
@@ -406,9 +411,11 @@ fn cutting_a_session_thread_drops_its_answers_and_nothing_outside_it() {
         "another session was cut"
     );
     assert!(
-        kernel.is_cached(&source("urn:test:outside"), &cap),
-        "the root was cut"
+        !kernel.is_cached_in(&outside(), &cap, &in_one()),
+        "the session's fall-through answer survived"
     );
+    assert!(kernel.is_cached_in(&outside(), &cap, &in_two()));
+    assert!(kernel.is_cached(&outside(), &cap), "the root was cut");
 }
 
 #[test]
@@ -416,6 +423,83 @@ fn a_session_name_is_escaped_and_is_its_thread() {
     let space = Threaded::session("a b", Arc::new(EndpointSpace::new())).unwrap();
     assert_eq!(space.id().unwrap().as_str(), "urn:iki:space:session:a%20b");
     assert_eq!(space.thread().as_str(), "urn:iki:space:session:a%20b");
+}
+
+// A host-managed mount swaps its doors and cuts the Threaded wrapper's thread.
+
+const ROOTS_THREAD: &str = "urn:t:roots";
+const NEW_README: &str = "urn:repo:new:readme";
+
+#[derive(Default)]
+struct SwappableMount(Mutex<EndpointSpace>);
+
+impl Space for SwappableMount {
+    fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+        self.0.lock().unwrap().resolve(request, scope)
+    }
+}
+
+fn mounted_before(later: EndpointSpace) -> (Kernel, Arc<SwappableMount>) {
+    let mount = Arc::new(SwappableMount::default());
+    let kernel = Kernel::new(Arc::new(Fallback::new(vec![
+        Arc::new(Threaded::new(mount.clone(), ROOTS_THREAD)),
+        Arc::new(later),
+    ])));
+    (kernel, mount)
+}
+
+fn bind_readme(kernel: &Kernel, mount: &SwappableMount) {
+    *mount.0.lock().unwrap() = EndpointSpace::new().bind_arc(
+        Exact::new(NEW_README),
+        door("hello", Arc::new(AtomicU32::new(0))),
+    );
+    kernel.cut(ROOTS_THREAD);
+    kernel.bindings_changed();
+}
+
+#[test]
+fn threaded_mount_cut_drops_a_composite_that_caught_a_miss() {
+    const PAGE: &str = "urn:test:page";
+    let page = AsyncFnEndpoint::new("page", |inv| {
+        Box::pin(async move {
+            let bytes = match inv.source(&iri(NEW_README)).await {
+                Ok(answer) => answer.bytes,
+                Err(Error::Unresolved(_)) => b"no such root".to_vec(),
+                Err(other) => return Err(other),
+            };
+            Ok(Representation::new(ReprType::new("text/plain"), bytes).cacheable())
+        })
+    });
+    let (kernel, mount) = mounted_before(EndpointSpace::new().bind(Exact::new(PAGE), page));
+    let cap = Capability::root();
+    let get = |target| block_on(kernel.issue(source(target), &cap)).unwrap().bytes;
+
+    assert_eq!(get(PAGE), b"no such root");
+    assert!(kernel.is_cached(&source(PAGE), &cap));
+
+    bind_readme(&kernel, &mount);
+    assert_eq!(get(NEW_README), b"hello");
+    assert_eq!(get(PAGE), b"hello");
+}
+
+#[test]
+fn threaded_mount_cut_drops_an_answer_that_fell_through() {
+    let (kernel, mount) = mounted_before(EndpointSpace::new().bind_arc(
+        Exact::new(NEW_README),
+        door("outer", Arc::new(AtomicU32::new(0))),
+    ));
+    let cap = Capability::root();
+    let get = || {
+        block_on(kernel.issue(source(NEW_README), &cap))
+            .unwrap()
+            .bytes
+    };
+
+    assert_eq!(get(), b"outer");
+    assert!(kernel.is_cached(&source(NEW_README), &cap));
+
+    bind_readme(&kernel, &mount);
+    assert_eq!(get(), b"hello");
 }
 
 // 6 ─────────────────────────────────────────────────────────────────────────────

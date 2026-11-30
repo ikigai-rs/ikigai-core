@@ -21,6 +21,15 @@
   membership, iteration, the readout, the race check or the cut log. No public shape, wire or
   cache-key change; nothing persisted changes.
 
+### Fixed
+
+- **A `Threaded` space now records its misses, as `DynamicSpace` does** (ledger #4593). A host
+  that swaps the space's inner bindings and cuts its thread now also drops an answer that fell
+  through the space to a later one, and a composite that caught the `Unresolved` for a name the
+  swap now binds; before, both stayed cached and stale. Ending a session (a cut of a session
+  space's thread) now also drops that session's fall-through answers, within its own cache
+  partition only. No public shape change; nothing persisted changes.
+
 ## 0.5.5 (2026-11-29)
 
 A patch release: additive descriptions of fixed delegation grants in Meta and the catalog.
