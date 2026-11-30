@@ -2,9 +2,24 @@
 
 ## 0.5.6 (unreleased)
 
+### Added
+
 - Source actions can declare append-only history in their description; Meta and the catalog
   expose the commitment (ledger #4589). Absent and false mean not established. No persisted
   data changes; existing descriptions remain unestablished.
+
+### Changed
+
+- **An accumulator's thread-set union is no longer quadratic** (ledger #4591,
+  `docs/design/golden-thread-cost.md` §8.2.5). The root of a set made by a union or an insertion
+  now carries a containment witness: up to six sets it is known to contain and up to six sets it
+  is exactly a small delta (at most sixteen threads) over. A union asks the witnesses before it
+  walks, so an answer that reads a set whose threads it already holds, but none of whose nodes
+  it shares, costs the delta rather than the set. In `thread_fan_in` the accumulator is flat at
+  about 8 µs a request (269 µs at 8,000 steps before) and building 16,000 steps takes 130 ms.
+  Every set has exactly the members and the shape it had before; the witness is never read for
+  membership, iteration, the readout, the race check or the cut log. No public shape, wire or
+  cache-key change; nothing persisted changes.
 
 ## 0.5.5 (2026-11-29)
 
