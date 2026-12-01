@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.8 (unreleased)
+
+### Documentation
+
+- Document how a host changes a `Threaded` space's bindings (ledger #4619). Swap the
+  bindings, cut the space's thread to invalidate cached reads, then call
+  `Kernel::bindings_changed` to refresh the manifold and catalog. The doctest
+  shows a fall-through answer and a composite that caught an unresolved error
+  both recomputing. No behavior change.
+
 ## 0.5.7 (unreleased)
 
 ### Changed
