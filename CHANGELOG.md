@@ -15,6 +15,11 @@
 
 ### Documentation
 
+- **Time-bucketed answers** (ledger #4698). Document the exception allowing an
+  answer to compute its current period from `operational_now()` outside a pinned
+  corridor when it expires at the end of that period. A doctest verifies caching
+  within a minute and recomputation at its boundary. No behavior or persisted data change.
+
 - **The witnesses' reach, measured, as the cone's baseline** (ledger #4681). A union whose
   basis is more than six set operations back is not known to any witness and walks, linear in
   the set: at 16,000 threads, 585 µs a request seven operations back against 49.5 µs six back
