@@ -4,6 +4,15 @@
 
 ### Documentation
 
+- **The witnesses' reach, measured, as the cone's baseline** (ledger #4681). A union whose
+  basis is more than six set operations back is not known to any witness and walks, linear in
+  the set: at 16,000 threads, 585 µs a request seven operations back against 49.5 µs six back
+  (1.00 ms against 41.9 µs when each step also declares a thread). Two new benchmark examples,
+  `thread_basis_reach` (that cliff) and `thread_cone_baseline` (a hit, a cut and how long it
+  holds the cache lock, heap per entry, a cut storm, and three host shapes), record today's
+  numbers for the cone of `docs/design/golden-thread-cost.md` §8.2.6, and a unit test in
+  `thread_set.rs` pins the cliff. Benchmarks and a test only; no behavior change.
+
 - **The stack a nested resolution needs, measured and pinned** (ledger #4670, found moving
   ikigai-ui to 0.5.7). On a 2 MiB thread, the deepest chain of nested sub-requests that fits
   is 419 levels in a release build of 0.4.3 and 372 in 0.5.7 and 0.5.8; in a debug build, 68

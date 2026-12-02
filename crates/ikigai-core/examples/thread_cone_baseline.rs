@@ -1,0 +1,406 @@
+//! The rest of the cone's baseline (ledger #4681, `docs/design/golden-thread-cost.md` §8.2.6):
+//! what a hit, a cut and a resident entry cost today, under last-cut validity (§7.2), so the
+//! cone's numbers can be read against measured behavior. `thread_chain`, `thread_fan_in` and
+//! `thread_basis_reach` cover the stored miss and the merges; this program covers the rest.
+//!
+//! ```text
+//! cargo run --release -p ikigai-core --example thread_cone_baseline
+//! ```
+//!
+//! Four tables:
+//!
+//! - **chain, by depth**: a chain of stored levels (`urn:chain:{n}` sources `n - 1`), the cache
+//!   bounded at 4,096 entries so the whole chain up to 4,096 levels stays resident. A hit at the
+//!   top; a cut of the leaf's name with no listener, which is what a cut holds the cache lock for
+//!   today (the cut is recorded, nothing is searched); the same cut with a listener that hears
+//!   everything, which holds the lock for one pass over every resident entry's set (C5); and the
+//!   heap held per resident entry, read off a counting allocator.
+//! - **cut storm**: four readers hit a stored entry that does not hang from the leaf while the
+//!   leaf of a 1,000-level chain is cut 1,000 times; the readers' hit latency with and without
+//!   the storm.
+//! - **host shapes**, each run in process from this file rather than a live service:
+//!   - *ledger read path*: `urn:ledger:list` sources 200 items, each declaring its own row
+//!     thread, as a ledger lists items. A hit on the list, and an edit (cut one row's thread,
+//!     read the list again: the list and one item recompute).
+//!   - *spreadsheet*: a 40 × 26 grid where each cell sources the cell above it and the one to
+//!     its left, and a total that sources the bottom row. Every edit cuts one cell and reads the
+//!     total again, as the tutorial spreadsheet does on every keystroke.
+//!   - *books graph*: a library of 20 books of 20 chapters of 10 sections, each section
+//!     declaring its own thread, as a CMS composes a long document. Cold build, hit, and an
+//!     edit of one section followed by a read of the library.
+//!
+//! Release builds only; single runs, so read the numbers within a few percent of noise.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::executor::block_on;
+use ikigai_core::{
+    AsyncFnEndpoint, CacheBound, Capability, EndpointSpace, Iri, Kernel, ListenSpec, Lru, ReprType,
+    Representation, Request, UriTemplate, Verb,
+};
+
+/// Bytes currently allocated by the process.
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+
+struct Counting;
+
+// SAFETY: every call is forwarded to `System` unchanged; the counter is a side effect only.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        // SAFETY: forwarded with the caller's layout.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+        // SAFETY: forwarded with the caller's pointer and layout.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        LIVE.fetch_add(
+            new_size as isize - layout.size() as isize,
+            Ordering::Relaxed,
+        );
+        // SAFETY: forwarded with the caller's pointer and layout.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+/// How many times each hit or cut is timed.
+const SAMPLES: u32 = 256;
+
+/// Per-level stack for the chain's cold build, as `thread_chain` uses.
+const STACK_PER_LEVEL: usize = 16 << 10;
+
+fn iri(text: &str) -> Iri {
+    Iri::parse(text).expect("an IRI")
+}
+
+fn binding(inv: &ikigai_core::Invocation, name: &str) -> u64 {
+    inv.bindings
+        .get(name)
+        .and_then(|n| n.parse().ok())
+        .expect("a number")
+}
+
+fn answer(declared: Option<String>) -> Representation {
+    let answer = Representation::new(ReprType::new("text/plain"), b"x".to_vec()).cacheable();
+    match declared {
+        Some(thread) => answer.depends_on(thread),
+        None => answer,
+    }
+}
+
+fn kernel(space: EndpointSpace, bound: usize) -> Kernel {
+    Kernel::new(Arc::new(space))
+        .with_cache_policy(Arc::new(Lru::with_bound(CacheBound::new(
+            bound,
+            usize::MAX,
+        ))))
+        .with_max_depth(u32::MAX / 2)
+}
+
+fn bind(space: EndpointSpace, template: &str, endpoint: AsyncFnEndpoint) -> EndpointSpace {
+    space.bind(UriTemplate::parse(template).expect("a template"), endpoint)
+}
+
+fn source(kernel: &Kernel, target: &str) -> Duration {
+    let started = Instant::now();
+    block_on(kernel.issue(Request::new(Verb::Source, iri(target)), &Capability::root()))
+        .expect("the composition resolves");
+    started.elapsed()
+}
+
+fn show(d: Duration) -> String {
+    let nanos = d.as_nanos();
+    if nanos >= 1_000_000 {
+        format!("{:.2} ms", nanos as f64 / 1e6)
+    } else {
+        format!("{:.2} µs", nanos as f64 / 1e3)
+    }
+}
+
+fn per(total: Duration, count: u32) -> String {
+    show(total / count.max(1))
+}
+
+fn chain_space() -> EndpointSpace {
+    let level = AsyncFnEndpoint::new("level", |inv| {
+        let n = binding(inv, "n");
+        Box::pin(async move {
+            if n > 0 {
+                inv.source(&iri(&format!("urn:chain:{}", n - 1))).await?;
+            }
+            Ok(answer(None))
+        })
+    });
+    bind(EndpointSpace::new(), "urn:chain:{n}", level)
+}
+
+/// The chain to `depth`, every level resident; built one level per request.
+fn chain(depth: u64) -> Kernel {
+    let kernel = kernel(chain_space(), 4_096);
+    for n in 0..=depth {
+        source(&kernel, &format!("urn:chain:{n}"));
+    }
+    kernel
+}
+
+fn by_depth() {
+    println!("### chain, by depth\n");
+    println!(
+        "| depth | hit | cut, no listener | cut, listener hears all | heap per resident entry |"
+    );
+    println!(
+        "|------:|----:|-----------------:|------------------------:|------------------------:|"
+    );
+    for depth in [10u64, 100, 1_000, 4_000] {
+        let before = LIVE.load(Ordering::Relaxed);
+        let kernel = chain(depth);
+        let held = LIVE.load(Ordering::Relaxed) - before;
+        let entries = depth + 1;
+        let top = format!("urn:chain:{depth}");
+        let hit: Duration = (0..SAMPLES).map(|_| source(&kernel, &top)).sum();
+        // Distinct unrelated names would be cheaper; the leaf is what the cone pays most for.
+        let started = Instant::now();
+        for _ in 0..SAMPLES {
+            kernel.cut("urn:chain:0");
+        }
+        let quiet = started.elapsed();
+        let listener = kernel
+            .listen(ListenSpec::new().prefix(""), &Capability::root())
+            .expect("a root listener");
+        let started = Instant::now();
+        for _ in 0..SAMPLES {
+            kernel.cut("urn:chain:0");
+        }
+        let heard = started.elapsed();
+        drop(listener);
+        println!(
+            "| {depth} | {} | {} | {} | {} B |",
+            per(hit, SAMPLES),
+            per(quiet, SAMPLES),
+            per(heard, SAMPLES),
+            held / entries as isize,
+        );
+    }
+    println!();
+}
+
+/// Four readers hit `urn:chain:other` for `window`; their hits, sorted.
+fn readers(kernel: &Arc<Kernel>, stop: &Arc<AtomicBool>) -> Vec<Duration> {
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let kernel = Arc::clone(kernel);
+            let stop = Arc::clone(stop);
+            std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    seen.push(source(&kernel, "urn:other:0"));
+                }
+                seen
+            })
+        })
+        .collect();
+    let mut all: Vec<Duration> = handles
+        .into_iter()
+        .flat_map(|h| h.join().expect("a reader"))
+        .collect();
+    all.sort();
+    all
+}
+
+fn quantile(sorted: &[Duration], q: f64) -> String {
+    let at = ((sorted.len() as f64 - 1.0) * q).round() as usize;
+    sorted.get(at).map_or_else(|| "–".into(), |d| show(*d))
+}
+
+fn cut_storm() {
+    println!("### cut storm (1,000 cuts of a 1,000-level chain's leaf, four readers)\n");
+    let other = AsyncFnEndpoint::new("other", |_| Box::pin(async { Ok(answer(None)) }));
+    let space = bind(chain_space(), "urn:other:{n}", other);
+    let kernel = Arc::new(kernel(space, 4_096));
+    for n in 0..=1_000u64 {
+        source(&kernel, &format!("urn:chain:{n}"));
+    }
+    source(&kernel, "urn:other:0");
+    println!("| readers | hits | p50 | p99 | max | storm took |");
+    println!("|--------|-----:|----:|----:|----:|-----------:|");
+    for storm in [false, true] {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (k, s) = (Arc::clone(&kernel), Arc::clone(&stop));
+        let reading = std::thread::spawn(move || readers(&k, &s));
+        let started = Instant::now();
+        if storm {
+            for _ in 0..1_000 {
+                kernel.cut("urn:chain:0");
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let took = started.elapsed();
+        std::thread::sleep(Duration::from_millis(1));
+        stop.store(true, Ordering::Relaxed);
+        let hits = reading.join().expect("the readers");
+        println!(
+            "| {} | {} | {} | {} | {} | {} |",
+            if storm { "during the storm" } else { "quiet" },
+            hits.len(),
+            quantile(&hits, 0.5),
+            quantile(&hits, 0.99),
+            quantile(&hits, 1.0),
+            if storm { show(took) } else { "–".into() },
+        );
+    }
+    println!();
+}
+
+fn ledger() -> Kernel {
+    let item = AsyncFnEndpoint::new("item", |inv| {
+        let i = binding(inv, "i");
+        Box::pin(async move { Ok(answer(Some(format!("urn:ledger:row:{i}")))) })
+    });
+    let list = AsyncFnEndpoint::new("list", |inv| {
+        Box::pin(async move {
+            for i in 0..200 {
+                inv.source(&iri(&format!("urn:ledger:item:{i}"))).await?;
+            }
+            Ok(answer(None))
+        })
+    });
+    let space = bind(EndpointSpace::new(), "urn:ledger:item:{i}", item);
+    let space = space.bind(ikigai_core::Exact::new("urn:ledger:list"), list);
+    kernel(space, 4_096)
+}
+
+fn sheet() -> Kernel {
+    let cell = AsyncFnEndpoint::new("cell", |inv| {
+        let (r, c) = (binding(inv, "r"), binding(inv, "c"));
+        Box::pin(async move {
+            if r > 0 {
+                inv.source(&iri(&format!("urn:sheet:{}:{c}", r - 1)))
+                    .await?;
+            }
+            if c > 0 {
+                inv.source(&iri(&format!("urn:sheet:{r}:{}", c - 1)))
+                    .await?;
+            }
+            Ok(answer(None))
+        })
+    });
+    let total = AsyncFnEndpoint::new("total", |inv| {
+        Box::pin(async move {
+            for c in 0..26 {
+                inv.source(&iri(&format!("urn:sheet:39:{c}"))).await?;
+            }
+            Ok(answer(None))
+        })
+    });
+    let space = bind(EndpointSpace::new(), "urn:sheet:{r}:{c}", cell);
+    let space = space.bind(ikigai_core::Exact::new("urn:sheet:total"), total);
+    kernel(space, 4_096)
+}
+
+fn books() -> Kernel {
+    let section = AsyncFnEndpoint::new("section", |inv| {
+        let (b, c, s) = (binding(inv, "b"), binding(inv, "c"), binding(inv, "s"));
+        Box::pin(async move { Ok(answer(Some(format!("urn:cms:text:{b}:{c}:{s}")))) })
+    });
+    let chapter = AsyncFnEndpoint::new("chapter", |inv| {
+        let (b, c) = (binding(inv, "b"), binding(inv, "c"));
+        Box::pin(async move {
+            for s in 0..10 {
+                inv.source(&iri(&format!("urn:cms:section:{b}:{c}:{s}")))
+                    .await?;
+            }
+            Ok(answer(None))
+        })
+    });
+    let book = AsyncFnEndpoint::new("book", |inv| {
+        let b = binding(inv, "b");
+        Box::pin(async move {
+            for c in 0..20 {
+                inv.source(&iri(&format!("urn:cms:chapter:{b}:{c}")))
+                    .await?;
+            }
+            Ok(answer(None))
+        })
+    });
+    let library = AsyncFnEndpoint::new("library", |inv| {
+        Box::pin(async move {
+            for b in 0..20 {
+                inv.source(&iri(&format!("urn:cms:book:{b}"))).await?;
+            }
+            Ok(answer(None))
+        })
+    });
+    let space = bind(EndpointSpace::new(), "urn:cms:section:{b}:{c}:{s}", section);
+    let space = bind(space, "urn:cms:chapter:{b}:{c}", chapter);
+    let space = bind(space, "urn:cms:book:{b}", book);
+    let space = space.bind(ikigai_core::Exact::new("urn:cms:library"), library);
+    kernel(space, 8_192)
+}
+
+/// Cold build, hit, and an edit (cut, read again), each per request, for a host shape whose
+/// top is `top`; `edit(i)` names the thread the `i`-th edit cuts.
+fn shape(name: &str, kernel: &Kernel, top: &str, edit: impl Fn(u32) -> String) {
+    let before = LIVE.load(Ordering::Relaxed);
+    let cold = source(kernel, top);
+    let held = LIVE.load(Ordering::Relaxed) - before;
+    let hit: Duration = (0..SAMPLES).map(|_| source(kernel, top)).sum();
+    let mut cut = Duration::ZERO;
+    let mut read = Duration::ZERO;
+    for i in 0..SAMPLES {
+        let started = Instant::now();
+        kernel.cut(edit(i));
+        cut += started.elapsed();
+        read += source(kernel, top);
+    }
+    println!(
+        "| {name} | {} | {} | {} | {} | {} | {} B |",
+        kernel.cache_len(),
+        show(cold),
+        per(hit, SAMPLES),
+        per(cut, SAMPLES),
+        per(read, SAMPLES),
+        held / kernel.cache_len().max(1) as isize,
+    );
+}
+
+fn hosts() {
+    println!("### host shapes\n");
+    println!("| shape | entries | cold build | hit | cut | read after the cut | heap per entry |");
+    println!("|-------|--------:|-----------:|----:|----:|-------------------:|---------------:|");
+    shape("ledger read path", &ledger(), "urn:ledger:list", |i| {
+        format!("urn:ledger:row:{}", (i * 37) % 200)
+    });
+    shape("spreadsheet", &sheet(), "urn:sheet:total", |i| {
+        format!("urn:sheet:{}:{}", (i * 7) % 40, (i * 11) % 26)
+    });
+    shape("books graph", &books(), "urn:cms:library", |i| {
+        format!("urn:cms:text:{}:{}:{}", i % 20, (i * 7) % 20, (i * 3) % 10)
+    });
+    println!();
+}
+
+fn main() {
+    let worker = std::thread::Builder::new()
+        .stack_size(5_000 * STACK_PER_LEVEL)
+        .spawn(|| {
+            by_depth();
+            hosts();
+        })
+        .expect("a benchmark thread");
+    worker.join().expect("the benchmark ran");
+    let storm = std::thread::Builder::new()
+        .stack_size(2_000 * STACK_PER_LEVEL)
+        .spawn(cut_storm)
+        .expect("a storm thread");
+    storm.join().expect("the storm ran");
+}
