@@ -874,6 +874,36 @@ mod tests {
     }
 
     #[test]
+    fn a_set_read_one_operation_past_the_bases_walks() {
+        // The cliff the cone (golden-thread-cost.md §8.2.6, ledger #4681) is to remove, and
+        // `examples/thread_basis_reach.rs` measures: a chain grown by BASES + 1 insertions
+        // since the accumulator last read it is not known through any basis, so every union
+        // walks. If this starts failing because the union stopped walking, the reach grew:
+        // update the benchmark's columns and §8.2.6's trigger with it.
+        SHORTCUTS.with(|c| c.set(0));
+        let mut seq = ThreadSet::new();
+        let mut acc = ThreadSet::new();
+        let mut oracle = BTreeSet::new();
+        for k in 0..50 {
+            for step in 0..=BASES {
+                let name = format!("urn:test:thread-set:past:s{k}:{step}");
+                seq = seq.with_name(&name);
+                oracle.insert(name);
+            }
+            acc = acc.union(&seq);
+            let name = format!("urn:test:thread-set:past:a{k}");
+            acc = acc.with_name(&name);
+            oracle.insert(name);
+            check(&acc, &oracle);
+        }
+        assert_eq!(
+            shortcuts(),
+            0,
+            "no union seven operations back is witnessed"
+        );
+    }
+
+    #[test]
     fn a_witness_names_dead_sets_without_keeping_them_or_their_names() {
         // A witness pins allocations, not contents: once the sets it names are gone, so are
         // their members' handles, unless the witnessed set itself holds them.

@@ -911,6 +911,24 @@ and §8.1 shows it cannot make a composition quadratic. Reject the other three o
 
 One follow-up, not needed for the recommendation: piped provenance (§8.5).
 
+**The trigger, measured** (ledger #4681, on main after 0.5.8). The bases reach six set
+operations back, so a union whose basis is seven back walks. `examples/thread_basis_reach.rs`
+measures it: an accumulator over a chain that has grown by `s` steps since it last read it,
+for a chain whose steps add one thread (one operation a step) and one whose steps also declare
+one (two operations a step), by the number N of the chain's threads it holds. One run, release,
+Linux x86_64, each request also computing the chain's new steps:
+
+| N | 6 operations back | 7 back | declaring, 6 back (3 steps) | declaring, 8 back (4 steps) |
+|---:|---:|---:|---:|---:|
+| 1,000 | 51.3 µs | 78.3 µs | 36.7 µs | 86.1 µs |
+| 4,000 | 51.8 µs | 162 µs | 41.1 µs | 266 µs |
+| 16,000 | 49.5 µs | 585 µs | 41.9 µs | 1.00 ms |
+
+The six-back columns are flat; seven back grows linearly. The unit test
+`a_set_read_one_operation_past_the_bases_walks` pins that no such union is witnessed. The rest of
+the cone's baseline (a hit, a cut with and without a listener, heap per entry, a cut storm and
+three host shapes) is `examples/thread_cone_baseline.rs`.
+
 ### 8.5 A related cost: piped provenance
 
 A pipe stage receives its upstream's threads as names. `Provenance::threads` is a
