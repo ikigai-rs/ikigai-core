@@ -77,6 +77,17 @@
   eviction on the structure. No kernel builds these sets and no cache decision reads them,
   so nothing a host caches changes. No public API or persisted data change.
 
+### Fixed
+
+- **A debug build fits the default nesting budget on a 2 MiB thread again** (ledger #4672,
+  follow-up of #4670). `Kernel::issue_answer` keeps only its awaits in its async body: its
+  synchronous head (`prepare`), the invocation it builds (`invocation_for`), what it makes of
+  an answer (`invoked`), its failure arm (`invoke_failed`) and its store and trace tail
+  (`store_computed`) moved out of line, as `settling` was. Its debug frame went from 16,160
+  bytes to 9,632, so the deepest nesting that fits a 2 MiB thread went from 62 to 80 levels in
+  debug (above `DEFAULT_MAX_DEPTH`, 64) and from 361 to 406 in release.
+  `tests/nesting_stack.rs` now pins the debug floor at `DEFAULT_MAX_DEPTH`. No behavior change.
+
 ### Documentation
 
 - **Validate at the top and retry when a cut landed mid-computation, designed** (ledger #4696).
