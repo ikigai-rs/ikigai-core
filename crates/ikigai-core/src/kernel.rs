@@ -2895,10 +2895,11 @@ impl Kernel {
         })
     }
 
-    /// Inject the [`Clock`] the kernel reads for time-based [`Expiry::At`]
-    /// deadlines (builder). Without one, `At` results are not cached — golden-thread
-    /// and `Never` caching are unaffected — so a kernel only consults a clock when a
-    /// host opts into time-bounded freshness (e.g. mounting the HTTP client module).
+    /// Inject the [`Clock`] the kernel uses for operational time, including
+    /// time-based [`Expiry::At`] deadlines (builder). Without one, `At` results
+    /// are not cached. The clock is also the fallback for [`Invocation::now`]
+    /// outside a temporal corridor. Reading it that way makes the answer
+    /// uncacheable, even when the clock is fixed.
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         // The totals' start time (ledger #4096): a kernel starts when it can tell the
         // time, so a reading with a different start than the last one is a restart.

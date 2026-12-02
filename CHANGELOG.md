@@ -35,7 +35,8 @@
   `Scope::now()` and `clock_pinned()` point to it, and `clock_pinned()`'s example computes from
   `pinned_now()`. `tests/pinned_now.rs` pins the cache consequence. No behavior change: a
   corridor's `now()` still ticks with its clock, and with a `FixedClock` corridor (every one the
-  engine's `as-of=` builds) the two agree.
+  engine's `as-of=` builds) the two agree. The stale-cache behavior documented here
+  was superseded by ledger #4680 above.
 
 ## 0.5.8 (unreleased)
 
