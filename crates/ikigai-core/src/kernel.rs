@@ -3008,6 +3008,22 @@ impl Kernel {
     /// answer is served at depth `n` only where `n + δ ≤ max_depth`, so a warm cache needs
     /// the same budget a cold evaluation does.
     ///
+    /// ## The stack a host must give its workers
+    ///
+    /// Each nested level is one more resolution on the thread's stack, and a stack
+    /// overflow ABORTS the whole process: the budget is only safe while that many levels
+    /// fit on the stack of the thread that runs the request. Measured with endpoints that
+    /// do nothing but issue the next level (ledger #4670, `tests/nesting_stack.rs`, macOS
+    /// aarch64), a level costs about **5.6 KiB in a release build**, so a 2 MiB thread
+    /// (a tokio worker's default) holds about 370 levels, almost six times the default
+    /// budget; and about **33 KiB in a debug build**, so a 2 MiB thread holds about 62,
+    /// short of [`DEFAULT_MAX_DEPTH`]. An endpoint's own frames come on top of these.
+    ///
+    /// So a host built in debug (tests, a developer's local door) gives the threads that
+    /// run requests at least 8 MiB, or lowers the budget to what its stack holds; a
+    /// release host on 2 MiB workers keeps the budget at or below about 256, and gives
+    /// more stack for more.
+    ///
     /// ```
     /// use std::sync::Arc;
     /// use futures::executor::block_on;
