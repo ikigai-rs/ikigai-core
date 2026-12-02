@@ -71,12 +71,18 @@ use crate::verb::Verb;
 
 /// The kernel's source of "now". Injected (rather than read from the system
 /// directly) so pure resolution stays deterministic and replayable: a test or a
-/// replay harness supplies a fixed or recorded clock. Only entries with a
-/// time-based [`Expiry::At`] deadline consult it, so a kernel with no clock is
-/// fully time-independent.
+/// replay harness supplies a fixed or recorded clock. The kernel also consults
+/// its clock for time-based [`Expiry::At`] deadlines.
 pub trait Clock: Send + Sync {
     /// The current time.
     fn now(&self) -> Time;
+
+    /// Whether every reading from this clock is the same instant for its lifetime.
+    /// A temporal corridor can cache answers read from such a clock at its pinned
+    /// instant. Leave this false for clocks that can move, even if they are paused.
+    fn is_fixed(&self) -> bool {
+        false
+    }
 }
 
 /// A [`Clock`] reading the system wall clock — the default real clock. Replay and
@@ -157,6 +163,10 @@ impl FixedClock {
 impl Clock for FixedClock {
     fn now(&self) -> Time {
         self.0
+    }
+
+    fn is_fixed(&self) -> bool {
+        true
     }
 }
 
@@ -486,6 +496,7 @@ pub const LEVEL_NOTE: &str = "level";
 /// - `cut-in-flight` — a golden thread it depends on was cut while it computed, so it
 ///   was stale on arrival.
 /// - `policy` — the [`CachePolicy`] did not admit it.
+/// - `read the live clock` — [`Invocation::now`] read time not guaranteed by the cache key.
 ///
 /// Only the IMMEDIATE cause is named: a composite over a composite over a volatile
 /// source says `dependency <the middle one>`, and the middle one's own event (and
@@ -2864,9 +2875,8 @@ impl Kernel {
             return Ok(canonical.cacheable().into_body());
         };
         let rendered = invocation.transrept(canonical.into_body(), &plan).await?;
-        // Keep Meta's caching policy separate from plan execution. The final
-        // representation still carries the threads of the step that produced it.
-        Ok(rendered.cacheable())
+        // The description's caching policy cannot outlive the steps it used.
+        Ok(rendered.with_expiry(invocation.dependency_expiry()))
     }
 
     /// Make this kernel **schedulable**: wrap it in an `Arc` and inject `spawner`, so
@@ -4827,6 +4837,7 @@ impl Kernel {
         pool: &'a mut Option<crate::MemoryBudget>,
         reach: &'a mut u32,
         clean: &'a mut bool,
+        why: &'a mut Uncached,
     ) -> MetaAnswering<'a> {
         Box::pin(async move {
             // Selection-driven Meta: the renderer emits the endpoint's description in its
@@ -4881,6 +4892,7 @@ impl Kernel {
                         .await?;
                     *reach = invocation.reach();
                     *clean = invocation.is_clean();
+                    why.deps = invocation.take_volatile_dependencies();
                     rendered
                 }
             };
@@ -5597,6 +5609,7 @@ impl Kernel {
                 &mut pool,
                 &mut reach,
                 &mut clean,
+                &mut why,
             )
             .await?
         } else {
@@ -5680,8 +5693,26 @@ impl Kernel {
                     if let Some(failed) = failed {
                         *failed = depended;
                     }
+                    let live_clock = cacheable_verb && invocation.read_live_clock();
+                    if live_clock {
+                        let why = Uncached {
+                            live_clock: true,
+                            ..Uncached::default()
+                        };
+                        if trace.is_some() {
+                            trace_notes.push((UNCACHED_NOTE.to_string(), why.to_string()));
+                        }
+                        self.uncached.lock().expect("uncached lock").record(
+                            id,
+                            key.scope,
+                            request.target.as_str(),
+                            || scope.to_string(),
+                            why,
+                        );
+                    }
                     if trace.is_some() {
                         let mut notes = vec![(FAILED_NOTE.to_string(), error.kind().to_string())];
+                        notes.append(&mut trace_notes);
                         if let Some(until) = cached_until {
                             notes.push((
                                 FAILURE_CACHED_NOTE.to_string(),
@@ -5814,6 +5845,7 @@ impl Kernel {
             // one hides the other until the first is fixed.
             if effective == Expiry::Always {
                 why.reason = reason;
+                why.live_clock = invocation.read_live_clock();
                 why.deps = invocation.take_volatile_dependencies();
                 why.upstream = upstream == Expiry::Always;
             }
@@ -11049,7 +11081,7 @@ mod tests {
             let repr = Representation::new(ReprType::new("text/plain"), b"v".to_vec());
             // Turn the relative freshness window into an absolute deadline via the
             // injected clock — exactly how the HTTP module will map `max-age`.
-            Ok(match inv.now() {
+            Ok(match inv.operational_now() {
                 Some(now) => repr.cacheable_until(now.plus_millis(window)),
                 None => repr.cacheable_until(Time::from_millis(window)),
             })

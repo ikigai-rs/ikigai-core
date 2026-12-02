@@ -130,7 +130,7 @@ fn origin_answer(
     ttl: u64,
     validated: bool,
 ) -> ikigai_core::Result<Representation> {
-    let now = inv.now().expect("a clock");
+    let now = inv.operational_now().expect("a clock");
     let version = origin.version.lock().unwrap().clone();
     origin.offers.lock().unwrap().push(
         inv.stale()
@@ -489,7 +489,7 @@ fn a_still_valid_answer_with_a_new_validator_replaces_the_stored_one() {
     let doc = {
         let offered = Arc::clone(&offered);
         FnEndpoint::new("doc", move |inv: &Invocation<'_>| {
-            let now = inv.now().expect("a clock");
+            let now = inv.operational_now().expect("a clock");
             offered
                 .lock()
                 .unwrap()

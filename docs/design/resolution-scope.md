@@ -355,6 +355,12 @@ move — a derived clock that ticks from a pinned origin has none. Pinned:
 > `admission_only::two_instants_under_one_name_never_share_an_entry` and
 > `admission_only::a_success_stated_under_a_pinned_future_is_served_only_its_window`.
 
+**Live-clock reads** (ledger #4680). A ticking clock can start at the pinned instant
+and move after the first read. The fingerprint distinguishes fixed and ticking corridors,
+and reading live time through `Invocation::now()` makes that computation and its callers
+uncacheable. Use `pinned_now()` to read only the instant covered by the cache key and
+`operational_now()` for budgets and expiry on the kernel's clock.
+
 **Trace.** One reserved key beside `SCOPE_NOTE`: `SCOPE_CLOCK_NOTE` (`"scope-clock"`), the
 instant the chain's clock read as the event was recorded, only when the chain carries one.
 Added because the name alone cannot tell a reader whether `inv.now()` was pinned — a chain

@@ -569,6 +569,8 @@ struct Recorded {
     /// computation met one, whether or not the endpoint propagated it (ledger #4581).
     /// What [`Kernel::with_clean_reuse`](crate::Kernel::with_clean_reuse) reads.
     unclean: AtomicBool,
+    /// World time was read from a clock not fixed at the keyed corridor instant.
+    live_clock: AtomicBool,
 }
 
 /// What a resolution depended on before it FAILED: the meet of its sub-requests'
@@ -1216,17 +1218,16 @@ impl<'a> Invocation<'a> {
     /// #3869), so an answer computed from it is never served to a chain that pins another
     /// instant or none. Nested corridors pin the innermost one's instant.
     ///
-    /// ★ **A cacheable answer computes from this, never from [`now`](Self::now)**
-    /// (ledger #4551). The two can name different instants under a corridor:
+    /// **Use this to compute a cacheable as-of answer.**
+    /// The two can name different instants under a corridor:
     /// - a corridor's clock that **ticks** keeps moving in `now`, which reads it again on
     ///   every call ([`Scope::now`]), while this stays at the instant it read at
     ///   injection, the one the key covers;
     /// - a clock attached with [`with_clock`](Self::with_clock) wins over both in `now`.
     ///
     /// With a [`FixedClock`](crate::FixedClock) corridor and no attached clock they agree;
-    /// every corridor the engine's `as-of=` builds is one. An answer computed from a `now`
-    /// that has moved is cached under a key that does not name the time it holds, and is
-    /// served as it was until something cuts it:
+    /// every corridor the engine's `as-of=` builds is one. A ticking clock is a live
+    /// dependency, so its answer is recomputed even if the endpoint declares it cacheable:
     ///
     /// ```
     /// use std::sync::Arc;
@@ -1254,7 +1255,7 @@ impl<'a> Invocation<'a> {
     ///             Exact::new("urn:pinned"),
     ///             FnEndpoint::new("pinned", |inv| Ok(text(inv.pinned_now().unwrap()).cacheable())),
     ///         )
-    ///         // Wrong: whatever the ticking clock said at the first miss, kept.
+    ///         // A live reading, which the kernel will not cache.
     ///         .bind(
     ///             Exact::new("urn:now"),
     ///             FnEndpoint::new("now", |inv| Ok(text(inv.now().unwrap()).cacheable())),
@@ -1277,11 +1278,11 @@ impl<'a> Invocation<'a> {
     /// assert_eq!(read("urn:pinned").bytes, b"1000");
     /// assert_eq!(read("urn:now").bytes, b"1005", "not the instant the key covers");
     ///
-    /// // Both are cached. The clock moves again: `now` would read 1009, and the cache
-    /// // still serves 1005, an instant neither the key nor the clock names.
+    /// // Only the pinned reading is cached. The live reading follows the clock.
     /// tick.store(1_009, Ordering::SeqCst);
-    /// assert!(kernel.is_cached_in(&source("urn:now"), &cap, &corridor));
-    /// assert_eq!(read("urn:now").bytes, b"1005");
+    /// assert!(kernel.is_cached_in(&source("urn:pinned"), &cap, &corridor));
+    /// assert!(!kernel.is_cached_in(&source("urn:now"), &cap, &corridor));
+    /// assert_eq!(read("urn:now").bytes, b"1009");
     /// assert_eq!(read("urn:pinned").bytes, b"1000");
     /// ```
     ///
@@ -1669,9 +1670,8 @@ impl<'a> Invocation<'a> {
     /// assert_eq!(inv.now().map(|t| t.as_millis()), Some(1_700_000_000_000));
     /// ```
     ///
-    /// An explicitly attached clock **wins over the issuer's**, on the general rule that
-    /// what a caller stated beats what it inherited. Nothing in the kernel path reaches
-    /// this, so the two cannot disagree in production.
+    /// An explicitly attached clock **wins over the corridor and issuer clocks**,
+    /// but its time is not part of the cache key, even for a fixed clock.
     ///
     /// It does not make the detached test the *better* one. A detached invocation skips
     /// grammar-driven argument routing and kernel-side capability enforcement, so an
@@ -2656,19 +2656,7 @@ impl<'a> Invocation<'a> {
     /// ([`Scope::with_named_at`]), so an endpoint resolved as-of a pinned instant
     /// reads that instant here as well as through `urn:time:now`, without knowing
     /// which seam it used; then the issuer's — the kernel's injected
-    /// [`Clock`](crate::Clock). An endpoint turns a relative freshness window into
-    /// an absolute deadline with it — e.g.
-    /// `inv.now().map(|t| repr.cacheable_until(t.plus_millis(max_age)))`.
-    ///
-    /// ★ **Under a pinned chain that deadline is in the corridor's time and is
-    /// judged in the kernel's.** The kernel never reads the chain's clock for
-    /// validity — a pinned past must not un-expire a live entry — so a window
-    /// computed from a pinned past is already expired (never cached). One computed
-    /// from a pinned FUTURE is put back on the kernel's clock (ledger #3869): a
-    /// deadline after the chain's instant is served at most its window from the
-    /// kernel's now, never until the corridor's time comes round. Data that is
-    /// as-of a pinned instant is a pure function of its context: declare it
-    /// [`cacheable`](Representation::cacheable), not `cacheable_until`.
+    /// [`Clock`](crate::Clock).
     ///
     /// A [`detached`](Self::detached) invocation with none of the three has no time
     /// — which is the honest answer, not a fallback to the system clock: reading
@@ -2676,12 +2664,24 @@ impl<'a> Invocation<'a> {
     /// non-replayable, and core does it in exactly one place, inside
     /// [`SystemClock`](crate::SystemClock), where a host opts into it by name.
     ///
-    /// ⚠ **Not the instant a cacheable answer computes from** (ledger #4551): under a
-    /// corridor whose clock ticks, or with a clock attached by
-    /// [`with_clock`](Self::with_clock), this can differ from the instant the cache key
-    /// covers. An as-of answer declared [`cacheable`](Representation::cacheable) computes
-    /// from [`pinned_now`](Self::pinned_now), whose example shows the two parting.
+    /// Reading time here prevents the kernel from caching this answer or any answer
+    /// built on it, unless the corridor's clock is fixed and the reading is the
+    /// pinned instant covered by the cache key. A ticking corridor is live even
+    /// when it happens to read the same instant. An attached clock is not keyed,
+    /// even if fixed. For cacheable as-of data use [`pinned_now`](Self::pinned_now).
     pub fn now(&self) -> Option<Time> {
+        let now = self.world_time();
+        if now.is_some()
+            && !(self.clock.is_none()
+                && self.scope.clock().is_some_and(|clock| clock.is_fixed())
+                && now == self.pinned_now())
+        {
+            self.recorded.live_clock.store(true, Ordering::Relaxed);
+        }
+        now
+    }
+
+    fn world_time(&self) -> Option<Time> {
         self.clock
             .as_ref()
             .map(|clock| clock.now())
@@ -2699,6 +2699,8 @@ impl<'a> Invocation<'a> {
     /// [`with_operational_clock`](Self::with_operational_clock). Neither a temporal
     /// corridor's pinned instant nor [`with_clock`](Self::with_clock) reaches it: those are
     /// the **world** time [`now`](Self::now) reads, the instant the world is read as of.
+    /// Reading operational time does not affect cacheability. It is for admission,
+    /// budgets and expiry, not for computing the answer's contents.
     pub fn operational_now(&self) -> Option<Time> {
         match self.issuer {
             Some(issuer) => issuer.now(),
@@ -2766,7 +2768,7 @@ impl<'a> Invocation<'a> {
     ///     Box::pin(async move {
     ///         counted.fetch_add(1, Ordering::SeqCst);
     ///         // The origin answered 500 with `Retry-After: 60`.
-    ///         let now = inv.now().expect("the kernel has a clock");
+    ///         let now = inv.operational_now().expect("the kernel has a clock");
     ///         inv.failure_expires_at(now.plus_millis(60_000));
     ///         Err(Error::Unavailable("origin answered 500".into()))
     ///     })
@@ -2795,22 +2797,31 @@ impl<'a> Invocation<'a> {
     }
 
     /// [`failure_expires_at`](Self::failure_expires_at) `ttl` from
-    /// [`now`](Self::now) — a `Retry-After` in seconds, a bounded default. A no-op
-    /// when this invocation has no time: nothing could tell when it expired.
+    /// the world clock — a `Retry-After` in seconds, a bounded default. A no-op
+    /// when this invocation has no time. This sets an expiry without exposing
+    /// the time to the endpoint, so it does not record a live-clock dependency.
     pub fn failure_expires_in(&self, ttl: std::time::Duration) {
-        if let Some(now) = self.now() {
+        if let Some(now) = self.world_time() {
             let millis = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
             self.failure_expires_at(now.plus_millis(millis));
         }
     }
 
-    /// Combined expiry of the dependencies issued during this invocation: the
+    /// Combined expiry of dependencies, including a live clock reading: the
     /// [meet](Expiry::most_restrictive) of them all, so the result is no fresher
     /// than its most volatile dependency. `Always` if any is volatile, the earliest
     /// `At` deadline among any time-bounded ones, else `Never` (no deps ⇒ `Never`,
     /// imposing no limit).
     pub(crate) fn dependency_expiry(&self) -> Expiry {
-        self.recorded.deps.lock().expect("deps lock").expiry
+        if self.read_live_clock() {
+            Expiry::Always
+        } else {
+            self.recorded.deps.lock().expect("deps lock").expiry
+        }
+    }
+
+    pub(crate) fn read_live_clock(&self) -> bool {
+        self.recorded.live_clock.load(Ordering::Relaxed)
     }
 
     /// The deepest nesting level this invocation and everything it issued reached
@@ -2828,8 +2839,7 @@ impl<'a> Invocation<'a> {
     /// The sub-requests that made this invocation's dependencies `Always`, by the
     /// name the endpoint requested — drained, like the trace notes, by the kernel
     /// once the invocation completes and only when the result was not cached.
-    /// Empty exactly when [`dependency_expiry`](Self::dependency_expiry) is not
-    /// `Always`.
+    /// Empty if no sub-request made the result volatile.
     pub(crate) fn take_volatile_dependencies(&self) -> VolatileDeps {
         std::mem::take(&mut self.recorded.deps.lock().expect("deps lock").volatile)
     }
@@ -3714,6 +3724,7 @@ mod tests {
             .with_scope(chain)
             .with_clock(Arc::new(FixedClock::at(1)));
         assert_eq!(attached.now(), Some(Time::from_millis(1)));
+        assert_eq!(attached.dependency_expiry(), Expiry::Always);
         assert_eq!(
             attached.pinned_now(),
             Some(Time::from_millis(2)),

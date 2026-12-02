@@ -658,7 +658,7 @@ fn world(hook: Hook) -> EndpointSpace {
     });
     let live = FnEndpoint::new("live", |_| Ok(text("now").depends_on("urn:row:3")));
     let quote = FnEndpoint::new("quote", |inv: &Invocation<'_>| {
-        let _ = inv.now();
+        let _ = inv.operational_now();
         Ok(text("quote").cacheable_until(Time::from_millis(1_500)))
     });
     let racy = FnEndpoint::new("racy", move |_| {
