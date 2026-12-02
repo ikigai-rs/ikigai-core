@@ -32,7 +32,7 @@
 use futures::executor::block_on;
 use ikigai_core::{
     AsyncFnEndpoint, Capability, EndpointSpace, Exact, Iri, Kernel, ReprType, Representation,
-    Request, Verb, DEFAULT_MAX_DEPTH,
+    Request, Verb,
 };
 use std::process::Command;
 use std::sync::Arc;
@@ -43,7 +43,7 @@ const STACK: usize = 2 << 20;
 /// The nesting a release build must fit on `STACK`: four times `DEFAULT_MAX_DEPTH`. Measured
 /// 372 on macOS aarch64 (0.5.8).
 #[cfg(not(debug_assertions))]
-const RELEASE_FLOOR: usize = 4 * DEFAULT_MAX_DEPTH as usize;
+const RELEASE_FLOOR: usize = 4 * ikigai_core::DEFAULT_MAX_DEPTH as usize;
 /// The nesting a debug build must fit on `STACK`. Measured 62 on macOS aarch64 (0.5.8), below
 /// `DEFAULT_MAX_DEPTH`: a debug host gives its workers more stack (see `with_max_depth`).
 #[cfg(debug_assertions)]
