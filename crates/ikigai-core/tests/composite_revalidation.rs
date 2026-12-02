@@ -53,7 +53,7 @@ fn etag(version: &str) -> OriginValidator {
 /// A feed in miniature: a conditional GET whose entity tag is the origin's version.
 fn feed(version: Arc<Mutex<String>>, produced: Arc<AtomicUsize>) -> FnEndpoint {
     FnEndpoint::new("feed", move |inv: &Invocation<'_>| {
-        let now = inv.now().expect("a clock");
+        let now = inv.operational_now().expect("a clock");
         let current = version.lock().unwrap().clone();
         if inv
             .stale()

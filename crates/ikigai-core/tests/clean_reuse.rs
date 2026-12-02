@@ -1,8 +1,9 @@
 //! **Reuse at any depth for clean entries** (ledger #4581, `Kernel::with_clean_reuse`).
 //!
-//! By default a cached answer whose computation consumed δ levels is served at depth `n`
-//! only where `n + δ ≤ max_depth` (ledger #3792), so a warm cache needs the same budget as
-//! a cold evaluation. With clean reuse on, an answer whose computation met no depth
+//! With clean reuse off, a cached answer whose computation consumed δ levels is served at
+//! depth `n` only where `n + δ ≤ max_depth` (ledger #3792), so a warm cache needs the same
+//! budget as a cold evaluation. With clean reuse on (the default since 0.5.7, ledger
+//! #4598), an answer whose computation met no depth
 //! refusal anywhere is served at any depth within the budget; one that met a refusal only
 //! at the depth it was computed at. What these pin:
 //!
@@ -14,8 +15,9 @@
 //! - a composite that catches a refusal and answers is never stored, with the switch on as
 //!   with it off (R4.5). That is why no cached entry is ever unclean today; the cache-level
 //!   admission of one is pinned in `cache.rs`, and the propagation in `endpoint.rs`;
-//! - with the switch on, an answer that catches a refusal can depend on what is cached,
-//!   which is the reason the switch is off by default.
+//! - with the switch on, an answer that catches a refusal can depend on what is cached.
+//!   That kept the switch off by default until 0.5.7; `Invocation::issue` now tells
+//!   endpoint authors what it means for them.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -239,14 +241,15 @@ fn a_composite_that_catches_a_depth_refusal_is_never_stored() {
     }
 }
 
-/// ★ THE OPEN QUESTION, PINNED. With the switch on, an answer that CATCHES a refusal can
+/// ★ WHAT A CAUGHT REFUSAL MEANS, PINNED. With the switch on, an answer that CATCHES a refusal can
 /// depend on what is cached: `urn:catch:6` issued at depth 0 reads `urn:chain:6` at depth
 /// 1, which a cold evaluation cannot finish under a budget of 4. Cold, the catcher answers
 /// `deep`. Once the chain has been built level by level, the same request answers the
 /// chain's value, because the hit on `urn:chain:6` is clean. With the switch off it
 /// answers `deep` both times. Nothing is served stale (the catcher is never stored), but
 /// "depth decides whether an answer is produced, never what it is" does not hold for an
-/// endpoint that branches on a refusal, which is why the switch is off by default.
+/// endpoint that branches on a refusal. The switch is on by default since 0.5.7, and
+/// `Invocation::issue` documents this for endpoint authors.
 #[test]
 fn with_the_switch_on_an_answer_that_catches_a_refusal_depends_on_what_is_cached() {
     for clean_reuse in [true, false] {

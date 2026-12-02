@@ -155,11 +155,9 @@ fn cached(read: fn(&Invocation<'_>) -> Option<Time>) -> FnEndpoint {
 }
 
 #[test]
-fn a_cacheable_answer_computed_from_now_holds_a_time_its_key_does_not_name() {
-    // Ledger #4551. Under a corridor whose clock ticks, `now` moves on from the instant
-    // the key covers. An answer computed from it is cached under that key all the same,
-    // and served after the clock has moved again: it names neither instant. One computed
-    // from `pinned_now` is the instant the key covers, every time.
+fn only_the_pinned_read_is_cached_under_a_ticking_corridor() {
+    // A live reading gets recomputed. The pinned reading stays cacheable even
+    // when the clock that supplied the pin continues ticking.
     let kernel = Kernel::new(Arc::new(
         EndpointSpace::new()
             .bind(Exact::new("urn:from-now"), cached(|inv| inv.now()))
@@ -188,15 +186,20 @@ fn a_cacheable_answer_computed_from_now_holds_a_time_its_key_does_not_name() {
     assert_eq!(read("urn:from-pinned"), PINNED.to_string());
 
     tick.store(PINNED + 9, Ordering::SeqCst);
-    assert!(kernel.is_cached_in(
+    assert!(!kernel.is_cached_in(
         &Request::new(Verb::Source, iri("urn:from-now")),
         &cap,
         &scope
     ));
     assert_eq!(
         read("urn:from-now"),
-        (PINNED + 5).to_string(),
-        "the first miss's reading, kept: neither the key's instant nor the clock's"
+        (PINNED + 9).to_string(),
+        "the live read follows the clock"
     );
+    assert!(kernel.is_cached_in(
+        &Request::new(Verb::Source, iri("urn:from-pinned")),
+        &cap,
+        &scope
+    ));
     assert_eq!(read("urn:from-pinned"), PINNED.to_string());
 }

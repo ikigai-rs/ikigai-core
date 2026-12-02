@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Changed
+
+- **Live clock reads are cache dependencies** (ledger #4680). This is a behavior change.
+  When an endpoint reads world time through `Invocation::now()` from a clock not fixed
+  at the keyed corridor instant, it and any composite built on its answer are recomputed
+  on every read, even if the endpoint declares the result cacheable. The uncached trace
+  note and `urn:kernel:uncached` say "read the live clock". Use `pinned_now()` for cacheable
+  as-of data and `operational_now()` for timeouts, budgets, and expiry. An attached clock,
+  even a fixed one, is not covered by the key. Readings from a `FixedClock` corridor can
+  still be cached. No persisted data changes.
+
 ### Documentation
 
 - **The witnesses' reach, measured, as the cone's baseline** (ledger #4681). A union whose
@@ -12,6 +23,15 @@
   holds the cache lock, heap per entry, a cut storm, and three host shapes), record today's
   numbers for the cone of `docs/design/golden-thread-cost.md` §8.2.6, and a unit test in
   `thread_set.rs` pins the cliff. Benchmarks and a test only; no behavior change.
+
+- **What catching a depth refusal does** (ledger #4679). `Invocation::issue` now says that a
+  depth refusal means "not computed within the budget", never "absent" or "false", and what an
+  endpoint that catches one and answers gets: the answer is never cached and never clean, and
+  with clean reuse on (the default since 0.5.7) the same request at the same depth can answer
+  differently depending on what is cached, either the cold answer at this budget or the one with
+  enough depth, never a stale or wrong value. Where "could not be computed" must not read as a
+  negative, propagate the error. The comments in `tests/clean_reuse.rs` that still said clean
+  reuse is off by default now say 0.5.7. No behavior change.
 
 - **The stack a nested resolution needs, measured and pinned** (ledger #4670, found moving
   ikigai-ui to 0.5.7). On a 2 MiB thread, the deepest chain of nested sub-requests that fits
@@ -33,7 +53,8 @@
   `Scope::now()` and `clock_pinned()` point to it, and `clock_pinned()`'s example computes from
   `pinned_now()`. `tests/pinned_now.rs` pins the cache consequence. No behavior change: a
   corridor's `now()` still ticks with its clock, and with a `FixedClock` corridor (every one the
-  engine's `as-of=` builds) the two agree.
+  engine's `as-of=` builds) the two agree. The stale-cache behavior documented here
+  was superseded by ledger #4680 above.
 
 ## 0.5.8 (unreleased)
 
