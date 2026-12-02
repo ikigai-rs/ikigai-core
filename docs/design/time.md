@@ -20,6 +20,16 @@ for elapsed arithmetic, but gradually diverges from corrected wall time. Do not
 silently use that synthetic epoch for peer deadlines, expiry, or historical reads.
 Do not serialize monotonic instants or compare them across hosts or source instances.
 
+## Time-bucketed answers
+
+A time-bucketed answer depends on the current period, such as today's date or the
+current minute. Outside a pinned corridor, an endpoint may compute the period from
+`Invocation::operational_now()` if it declares `cacheable_until` at the end of that
+period. The kernel judges expiry on the same clock, so it never serves the answer
+after the period ends. Inside a pinned corridor, compute the period from `pinned_now()`
+and declare the answer fully cacheable. Content that is not bounded by a period,
+such as a running elapsed time or a countdown, uses `now()` and remains uncached.
+
 ## Evidence and present reachability
 
 * Core's [`Clock` and `SystemClock`](https://github.com/ikigai-rs/ikigai-core/blob/1d111516aa7e390110a8ad1007e96576966eb90a/crates/ikigai-core/src/kernel.rs#L71-L98)
