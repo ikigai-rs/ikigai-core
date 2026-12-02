@@ -137,6 +137,92 @@ pub const DYNAMIC_PREFIX: &str = "urn:iki:space:dynamic:";
 /// kernel.cut("urn:iki:space:session:s-42");
 /// assert!(!kernel.is_cached_in(&read(), &cap, &scope()));
 /// ```
+///
+/// # Changing what it binds
+///
+/// If your host changes the bindings behind a mounted `Threaded`, do these in order:
+///
+/// 1. Swap the inner bindings in the host-managed space so new resolutions see them.
+/// 2. Call [`Kernel::cut`] with this space's [thread](Self::thread) to invalidate
+///    cached hits and answers that depended on its misses. That includes answers that
+///    fell through to a later space and composites that caught an [`Error::Unresolved`].
+/// 3. Call [`Kernel::bindings_changed`] so the manifold and catalog recompute on
+///    their next read. This notification does not invalidate those cached answers,
+///    and cutting the space's thread alone does not refresh the binding inventory.
+///
+/// ```
+/// use std::sync::{Arc, Mutex};
+/// use futures::executor::block_on;
+/// use ikigai_core::{
+///     AsyncFnEndpoint, Capability, EndpointSpace, Error, Exact, Fallback, FnEndpoint, Iri,
+///     Kernel, ReprType, Representation, Request, Resolution, Scope, Space, SpaceEntry,
+///     Threaded, Verb,
+/// };
+///
+/// #[derive(Default)]
+/// struct Mount(Mutex<EndpointSpace>);
+///
+/// impl Space for Mount {
+///     fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+///         self.0.lock().unwrap().resolve(request, scope)
+///     }
+///
+///     fn entries(&self) -> Option<Vec<SpaceEntry>> {
+///         self.0.lock().unwrap().entries()
+///     }
+/// }
+///
+/// const THREAD: &str = "urn:example:mount";
+/// const GREETING: &str = "urn:example:greeting";
+/// const NOTE: &str = "urn:example:note";
+/// const PAGE: &str = "urn:example:page";
+///
+/// fn answer(bytes: &[u8]) -> Representation {
+///     Representation::new(ReprType::new("text/plain"), bytes.to_vec()).cacheable()
+/// }
+///
+/// let page = AsyncFnEndpoint::new("page", |inv| {
+///     Box::pin(async move {
+///         match inv.source(&Iri::parse(NOTE).unwrap()).await {
+///             Ok(note) => Ok(answer(&note.bytes)),
+///             Err(Error::Unresolved(_)) => Ok(answer(b"no note")),
+///             Err(other) => Err(other),
+///         }
+///     })
+/// });
+/// let later = EndpointSpace::new()
+///     .bind(
+///         Exact::new(GREETING),
+///         FnEndpoint::new("fallback", |_| Ok(answer(b"fallback"))),
+///     )
+///     .bind(Exact::new(PAGE), page);
+/// let mount = Arc::new(Mount::default());
+/// let kernel = Kernel::new(Arc::new(Fallback::new(vec![
+///     Arc::new(Threaded::new(mount.clone(), THREAD)),
+///     Arc::new(later),
+/// ])));
+/// let cap = Capability::root();
+/// let source = |target| Request::new(Verb::Source, Iri::parse(target).unwrap());
+/// let get = |target| block_on(kernel.issue(source(target), &cap)).unwrap().bytes;
+///
+/// assert_eq!(get(GREETING), b"fallback");
+/// assert_eq!(get(PAGE), b"no note");
+/// assert!(kernel.is_cached(&source(GREETING), &cap));
+/// assert!(kernel.is_cached(&source(PAGE), &cap));
+///
+/// // Swap the bindings, invalidate affected reads, then refresh the inventory.
+/// *mount.0.lock().unwrap() = EndpointSpace::new()
+///     .bind(
+///         Exact::new(GREETING),
+///         FnEndpoint::new("greeting", |_| Ok(answer(b"hello"))),
+///     )
+///     .bind(Exact::new(NOTE), FnEndpoint::new("note", |_| Ok(answer(b"new note"))));
+/// kernel.cut(THREAD);
+/// kernel.bindings_changed();
+///
+/// assert_eq!(get(GREETING), b"hello");
+/// assert_eq!(get(PAGE), b"new note");
+/// ```
 pub struct Threaded {
     inner: Arc<dyn Space>,
     thread: Thread,

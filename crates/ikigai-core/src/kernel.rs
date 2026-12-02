@@ -6142,6 +6142,8 @@ impl Kernel {
     /// trust line as [`Capability::root`] and is its own design question, deliberately
     /// not answered here.
     ///
+    /// For a host-managed mount, see [Changing what it binds](crate::Threaded#changing-what-it-binds).
+    ///
     /// ```
     /// use ikigai_core::{builtins, Capability, EndpointSpace, Exact, Iri, Kernel, Request, Verb};
     /// use std::sync::Arc;
