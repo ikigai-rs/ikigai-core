@@ -1981,6 +1981,65 @@ enum Outcome {
     Failed,
 }
 
+/// What [`Kernel::prepare`] settled before `issue_answer` asks the endpoint: the request as
+/// rewritten and defaulted, where it resolved, and the facts of the resolution, moved back
+/// into the async body whole (ledger #4672).
+struct Prepared<'f> {
+    request: Request,
+    parent: Option<u64>,
+    incoming: Option<Provenance>,
+    trace: Option<TraceScope>,
+    scope: Scope,
+    depth: u32,
+    run: crate::run::IssueContext,
+    failed: Option<&'f mut Dependencies>,
+    buffer: bool,
+    taken: crate::cache::CutSnapshot,
+    alias: Option<AliasHop>,
+    resolved: crate::space::Resolved,
+    probed_as: Option<Iri>,
+    answering: Option<Arc<dyn Endpoint>>,
+    confined_hit: bool,
+    cacheable_verb: bool,
+    started: Option<Time>,
+    span: Option<u64>,
+    readers: Readers,
+    references: Option<Arc<References>>,
+    row: u32,
+    defaulted: Vec<String>,
+    /// The bindings with their declared defaults filled in, when any was; `None` reads
+    /// the resolved ones as they are.
+    filled: Option<Bindings>,
+}
+
+/// What [`Kernel::store_computed`] finishes: a computed answer and the facts of the
+/// resolution that produced it, moved out of `issue_answer`'s frame whole (ledger #4672).
+struct Computed<'c, 'f> {
+    request: Request,
+    capability: &'c Capability,
+    representation: Representation<crate::Body>,
+    why: Uncached,
+    trace_notes: Vec<(String, String)>,
+    pool: Option<crate::MemoryBudget>,
+    reach: u32,
+    clean: bool,
+    nothing_written: bool,
+    offer: Option<Arc<Offer>>,
+    key: CacheKey,
+    id: crate::request::RequestId,
+    taken: crate::cache::CutSnapshot,
+    started: Option<Time>,
+    incoming: Option<Provenance>,
+    scope: Scope,
+    trace: Option<TraceScope>,
+    span: Option<u64>,
+    parent: Option<u64>,
+    depth: u32,
+    row: u32,
+    cacheable_verb: bool,
+    failed: Option<&'f mut Dependencies>,
+}
+
 /// Where one request sits in a resolution, beyond the request and its capability:
 /// everything `Kernel::issue_answer` needs to place it (ledger #792). Named fields
 /// rather than six positional arguments, four of which are `None` or zero at most
@@ -3013,15 +3072,16 @@ impl Kernel {
     /// Each nested level is one more resolution on the thread's stack, and a stack
     /// overflow ABORTS the whole process: the budget is only safe while that many levels
     /// fit on the stack of the thread that runs the request. Measured with endpoints that
-    /// do nothing but issue the next level (ledger #4670, `tests/nesting_stack.rs`, macOS
-    /// aarch64), a level costs about **5.6 KiB in a release build**, so a 2 MiB thread
-    /// (a tokio worker's default) holds about 370 levels, almost six times the default
-    /// budget; and about **33 KiB in a debug build**, so a 2 MiB thread holds about 62,
-    /// short of [`DEFAULT_MAX_DEPTH`]. An endpoint's own frames come on top of these.
+    /// do nothing but issue the next level (ledger #4670, #4672, `tests/nesting_stack.rs`,
+    /// macOS aarch64), a level costs about **5.2 KiB in a release build**, so a 2 MiB thread
+    /// (a tokio worker's default) holds about 400 levels, six times the default budget; and
+    /// about **26 KiB in a debug build**, so a 2 MiB thread holds about 80, a quarter more
+    /// than [`DEFAULT_MAX_DEPTH`]. An endpoint's own frames come on top of these.
     ///
-    /// So a host built in debug (tests, a developer's local door) gives the threads that
-    /// run requests at least 8 MiB, or lowers the budget to what its stack holds; a
-    /// release host on 2 MiB workers keeps the budget at or below about 256, and gives
+    /// So a host built in debug (tests, a developer's local door) whose endpoints have
+    /// frames of their own gives the threads that run requests at least 8 MiB, or lowers the
+    /// budget to what its stack holds; a release host on 2 MiB workers keeps the budget at
+    /// or below about 256, and gives
     /// more stack for more.
     ///
     /// ```
@@ -5054,13 +5114,284 @@ impl Kernel {
         capability: &Capability,
         ctx: IssueCtx<'_>,
     ) -> Result<Answer> {
-        let IssueCtx {
+        let Prepared {
+            mut request,
             parent,
             incoming,
             trace,
             scope,
             depth,
             mut run,
+            mut failed,
+            buffer,
+            taken,
+            alias,
+            resolved,
+            probed_as,
+            answering,
+            confined_hit,
+            cacheable_verb,
+            started,
+            span,
+            readers,
+            references,
+            row,
+            defaulted,
+            filled,
+        } = match self.prepare(request, capability, ctx)? {
+            Ok(prepared) => prepared,
+            Err(answer) => return Ok(answer),
+        };
+        let alias = alias.as_ref();
+        let answered = resolved.answered_by.as_ref();
+        let levels = resolved.levels();
+        let bindings = filled.as_ref().unwrap_or(&resolved.bindings);
+
+        // ★ AN ATTACHED BODY REACHES ONLY A DECLARED BODY READER (ledger #2402). A body a
+        // host attached to an argument this endpoint does not declare `reads_body` is
+        // collected HERE, under the run's byte budget, and handed over inline: what a
+        // by-value pipe would have sent, so it is that request, with that identity and that
+        // cache entry. After the floor, so a refused caller's body is never read; before
+        // the identity, which the inline bytes are part of. Boxed and out of line, and only
+        // when a body is attached (`settling`).
+        // A forwarder reads nothing itself: an attached body rides on to the target, whose
+        // own declaration says how it is read (ledger #2513).
+        let forwarding = run.attached().is_some() && resolved.endpoint.forwards().is_some();
+        let collected = match self.settling(&mut request, &mut run, capability, readers) {
+            _ if forwarding => Vec::new(),
+            None => Vec::new(),
+            Some(settling) => settling.await?,
+        };
+
+        // Identity is settled: the id keys the representation cache, and it is
+        // derived from the target AFTER every rewrite has been accounted for, and from
+        // the arguments after the declared defaults are in.
+        let id = request.id();
+
+        // Representation-cache lookup (idempotent verbs only): serve a cached entry
+        // whose golden-thread edges are all still current. A cut entry is evicted
+        // here and recomputed below. The guard is dropped before any await.
+        //
+        // Keyed by the chain too: the same request in another chain may have
+        // resolved to another endpoint, and a representation is shared across that
+        // boundary only when the corridors consulted are the same on both sides.
+        // The whole chain's fingerprint guarantees that (over-partitioned, sound);
+        // the empty chain's is 0, so this key is unchanged for plain `issue`.
+        let key = CacheKey::new(id, capability_key(capability)).in_scope(scope.fingerprint());
+        // ★ A STALE ANSWER OFFERED, NOT EVICTED (ledger #2534). An entry that expired by
+        // time only and carries an origin validator comes back as an offer: the endpoint
+        // is invoked as usual with it in hand (`Invocation::stale`), through `Revalidate`,
+        // which turns an answer of "still valid until T" into the stored body. A cut entry
+        // is never offered. One pointer in this frame, which every nesting level pays for.
+        let mut offer: Option<Arc<Offer>> = None;
+        // ★ A CACHED FAILURE IS SERVED LIKE AN ENTRY (ledger #2657): an error the
+        // endpoint answered with a stated expiry, until that expiry or a cut of a thread
+        // it hung from (`served_from_cache`).
+        if cacheable_verb {
+            let hit = Hit {
+                trace: &trace,
+                request: &request,
+                capability,
+                span,
+                parent,
+                started,
+                scope: &scope,
+                alias,
+                answered,
+                levels,
+                defaulted: &defaulted,
+                collected: &collected,
+                row,
+            };
+            let lookup = (key, buffer, incoming.as_ref(), &mut offer, &run, depth);
+            if let Some(served) = self.served_from_cache(lookup, failed.as_deref_mut(), hit) {
+                return served;
+            }
+        }
+
+        // Facts the endpoint attaches to its own span via `Invocation::trace_note`
+        // (hoisted out of the invocation arm — Meta does not invoke the described endpoint).
+        let mut trace_notes = Vec::new();
+        // Why the result will not be cached, when it will not — named here, where
+        // the causes are still in hand, rather than reconstructed from an expiry that
+        // has already forgotten them (NetKernel News 2.47; `uncached.rs`).
+        let mut why = Uncached::default();
+        // The run's byte pool as admitted for this request, attached to a streamed answer
+        // so a buffer caller collects it under the run's budget (ledger #2238).
+        let mut pool: Option<crate::MemoryBudget> = None;
+        // The deepest level this computation reached, absolute (ledger #3792): its own
+        // depth, raised by every sub-request it issued, a hit counting its entry's δ.
+        let mut reach = depth;
+        // Whether no depth refusal occurred anywhere in this computation (ledger #4581).
+        let mut clean = true;
+        let mut nothing_written = false;
+        let representation = if request.verb == Verb::Meta {
+            self.meta_answering(
+                &resolved.endpoint,
+                // The grant an invocation here would run under (ledger #4163), by the very
+                // rule dispatch uses below, so the description states what a `Source`
+                // would act under and nothing else.
+                if confined_hit || self.grants.is_empty() {
+                    None
+                } else {
+                    self.grant_at(&request.target, probed_as.as_ref(), answering.as_ref())
+                },
+                &request,
+                bindings,
+                capability,
+                span,
+                &trace,
+                &scope,
+                levels,
+                depth,
+                started,
+                &run,
+                &mut pool,
+                &mut reach,
+                &mut clean,
+            )
+            .await?
+        } else {
+            // Invocation is asynchronous. On a scheduled kernel, hand it the spawner
+            // and an owned self-handle so re-entrant fan-out runs concurrently.
+            let invocation = self.invocation_for(
+                &request,
+                bindings,
+                capability,
+                run,
+                (span, &trace, &scope, levels, depth),
+                (confined_hit, probed_as.as_ref(), answering.as_ref()),
+                offer.as_deref(),
+                &mut pool,
+            );
+            // ★ A REFERENCE IS SETTLED BY THE CONTRACT (ledger #2511), the rule an attached
+            // body follows above: see `SettleReferences`. Only when an argument is a
+            // reference the contract says how to settle; the identity above is the
+            // reference, so the referent's thread is what invalidates the answer.
+            let endpoint =
+                settle_references(&resolved.endpoint, &request, references, offer.as_ref());
+            let representation = match endpoint.invoke_body(&invocation).await {
+                Ok(representation) => {
+                    reach = invocation.reach();
+                    clean = invocation.is_clean();
+                    representation
+                }
+                // ★ A FAILURE CARRIES ITS DEPENDENCIES (ledger #611). What this
+                // invocation read before it failed is handed back beside the error, so
+                // an issuing invocation that catches a `NotFound` and caches a fallback
+                // hangs it from those threads too — not only from this name, which no
+                // write cuts when the name is a composite. Only when asked: a host's own
+                // request has no invocation to fold them into.
+                //
+                // ★ AND A FAILURE IS A TRACE NODE (ledger #559, #20). The dependency
+                // record above makes this failed invocation part of what its caller's
+                // result was built on, so the trace has to show it too, or the two
+                // disagree about what a resolution touched. Kind only (no message:
+                // it may carry a path or a host), timed like any invocation that ran,
+                // with whatever the endpoint noted before it failed. `FAILED_NOTE`.
+                Err(error) => {
+                    return Err(self.invoke_failed(
+                        error,
+                        &invocation,
+                        &resolved.endpoint,
+                        &request,
+                        capability,
+                        (key, row, cacheable_verb),
+                        (taken, started, span, parent),
+                        incoming.as_ref(),
+                        failed,
+                        &trace,
+                        &scope,
+                        &offer,
+                        (alias, answered, levels, &defaulted, &collected),
+                    ));
+                }
+            };
+            // A `revalidated` answer `Revalidate` did not turn into a stored body answered
+            // an invocation that was offered nothing (ledger #2534).
+            let (representation, notes, wrote_nothing) = self.invoked(
+                representation,
+                &invocation,
+                &request,
+                incoming.as_ref(),
+                &mut why,
+                &trace,
+                (alias, answered, levels, &defaulted, &collected),
+            )?;
+            trace_notes = notes;
+            nothing_written = wrote_nothing;
+            representation
+        };
+        if request.verb == Verb::Meta {
+            // Meta does not invoke the described endpoint, so it skips the note-merging
+            // above; the rewrite and the answerer still have to show on the event.
+            trace_notes = provenance_notes(&trace, alias, answered, levels, &defaulted, &collected);
+        }
+
+        // Store an idempotent result unless it's volatile (`Always`). A time-based
+        // `At` deadline is only storable when a clock is present to later evaluate
+        // it — otherwise the kernel could never tell when it expired, so it declines
+        // — and an already expired answer needs an origin validator. Such an entry
+        // is stale from the start: never served as fresh, but offered to the endpoint
+        // for revalidation under the same admission and capacity rules as any entry.
+        //
+        // Stored BEFORE the event is recorded, so the event can say whether it was:
+        // the verbs that store (`is_cacheable`) and the verbs that cut
+        // (`is_mutating`) are disjoint, so moving the store ahead of the cut below
+        // changes no request's outcome.
+        // ★ THE DEPTH IT CONSUMED, stored with the entry (ledger #3792): served later
+        // only where `depth + consumed <= max_depth`. An answer of "still valid" to an
+        // offer serves the offered computation's body, so it keeps that one's δ too.
+        self.store_computed(Computed {
+            request,
+            capability,
+            representation,
+            why,
+            trace_notes,
+            pool,
+            reach,
+            clean,
+            nothing_written,
+            offer,
+            key,
+            id,
+            taken,
+            started,
+            incoming,
+            scope,
+            trace,
+            span,
+            parent,
+            depth,
+            row,
+            cacheable_verb,
+            failed,
+        })
+    }
+
+    /// The synchronous head of [`issue_answer`](Self::issue_answer), everything before its
+    /// first await: the kernel's rewrite, the nesting budget, the `urn:kernel:*` arm, the
+    /// resolution and the rewrite it reports, the limiter, the floor and its refusals, and
+    /// the declared defaults. `Ok(Err(answer))` when it answered (a kernel operation),
+    /// `Ok(Ok(prepared))` when the endpoint is to be asked. Out of line and synchronous,
+    /// like [`store_computed`](Self::store_computed), so none of its temporaries widen the
+    /// frame of the resolution path, which a nesting of [`DEFAULT_MAX_DEPTH`] sub-requests
+    /// stacks 64 deep: in a debug build every local of an async body takes its own stack
+    /// slot (ledger #4672).
+    #[inline(never)]
+    fn prepare<'f>(
+        &self,
+        request: Request,
+        capability: &Capability,
+        ctx: IssueCtx<'f>,
+    ) -> Result<std::result::Result<Prepared<'f>, Answer>> {
+        let IssueCtx {
+            parent,
+            incoming,
+            trace,
+            scope,
+            depth,
+            run,
             mut failed,
             buffer,
         } = ctx;
@@ -5159,10 +5490,12 @@ impl Kernel {
         // explanation, `validate` by `endpoint=`; `kernel_ops::depends_on_chain`):
         // they are keyed by the chain's fingerprint, as any scoped resolution is.
         if let Some(op) = kernel_op(request.target.as_str()).map(str::to_owned) {
-            return self.answer_kernel_op(
-                &op, request, capability, &run, scope, trace, parent, incoming, buffer, alias,
-                taken,
-            );
+            return self
+                .answer_kernel_op(
+                    &op, request, capability, &run, scope, trace, parent, incoming, buffer, alias,
+                    taken,
+                )
+                .map(Err);
         }
 
         let cacheable_verb = request.verb.is_cacheable();
@@ -5339,7 +5672,8 @@ impl Kernel {
                 missed_hop = alias.replace(AliasHop::reported(logical, canonical));
             }
         }
-        let alias = alias.as_ref();
+        let hop = alias;
+        let alias = hop.as_ref();
         // Who answered, for the trace: the innermost named space on the path, or
         // the named corridor the hit came from. Borrowed, not cloned — a named
         // leaf already paid one `Iri` clone to report it, and a cache hit through
@@ -5441,7 +5775,11 @@ impl Kernel {
             );
         }
         let mut defaulted = prefill(&mut request, &defaults);
-        let bindings = fill_bindings(&resolved.bindings, &binding_defaults);
+        // Owned only when a binding default was filled in; else the resolved ones.
+        let filled = match fill_bindings(&resolved.bindings, &binding_defaults) {
+            std::borrow::Cow::Owned(filled) => Some(filled),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
         defaulted.extend(binding_defaults.into_iter().map(|(name, _)| name));
 
         // The baseline capability floor: **declared = enforced**. Every `requires`
@@ -5495,370 +5833,364 @@ impl Kernel {
             }
         }
 
-        // ★ AN ATTACHED BODY REACHES ONLY A DECLARED BODY READER (ledger #2402). A body a
-        // host attached to an argument this endpoint does not declare `reads_body` is
-        // collected HERE, under the run's byte budget, and handed over inline: what a
-        // by-value pipe would have sent, so it is that request, with that identity and that
-        // cache entry. After the floor, so a refused caller's body is never read; before
-        // the identity, which the inline bytes are part of. Boxed and out of line, and only
-        // when a body is attached (`settling`).
-        // A forwarder reads nothing itself: an attached body rides on to the target, whose
-        // own declaration says how it is read (ledger #2513).
-        let forwarding = run.attached().is_some() && resolved.endpoint.forwards().is_some();
-        let collected = match self.settling(&mut request, &mut run, capability, readers) {
-            _ if forwarding => Vec::new(),
-            None => Vec::new(),
-            Some(settling) => settling.await?,
-        };
+        Ok(Ok(Prepared {
+            request,
+            parent,
+            incoming,
+            trace,
+            scope,
+            depth,
+            run,
+            failed,
+            buffer,
+            taken,
+            alias: hop,
+            resolved,
+            probed_as,
+            answering,
+            confined_hit,
+            cacheable_verb,
+            started,
+            span,
+            readers,
+            references,
+            row,
+            defaulted,
+            filled,
+        }))
+    }
 
-        // Identity is settled: the id keys the representation cache, and it is
-        // derived from the target AFTER every rewrite has been accounted for, and from
-        // the arguments after the declared defaults are in.
-        let id = request.id();
+    /// The invocation [`issue_answer`](Self::issue_answer) hands its endpoint: the issuer and
+    /// spawner for re-entrant fan-out, the trace, the RESOLVED scope, the depth, the run
+    /// admitted against `capability` (its pool written to `pool`), the host's grant, and any
+    /// stale answer offered for revalidation. Out of line, so the builder's intermediate
+    /// values never widen the frame of the resolution path, which a nesting of
+    /// [`DEFAULT_MAX_DEPTH`] sub-requests stacks 64 deep (ledger #4672).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)] // the facts `issue_answer` holds, lent as they are
+    #[allow(clippy::type_complexity)]
+    fn invocation_for<'i>(
+        &'i self,
+        request: &'i Request,
+        bindings: &'i Bindings,
+        capability: &'i Capability,
+        run: crate::run::IssueContext,
+        (span, trace, scope, levels, depth): (
+            Option<u64>,
+            &Option<TraceScope>,
+            &Scope,
+            &LevelPath,
+            u32,
+        ),
+        (confined_hit, probed_as, answering): (bool, Option<&Iri>, Option<&Arc<dyn Endpoint>>),
+        offer: Option<&Offer>,
+        pool: &mut Option<crate::MemoryBudget>,
+    ) -> Invocation<'i> {
+        let issuer_arc: Option<Arc<dyn Issuer>> = self
+            .self_ref
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(|kernel| {
+                let issuer: Arc<dyn Issuer> = kernel;
+                issuer
+            });
+        // …and the RESOLVED scope: the chain this request resolved in, with its
+        // level stack replaced by the levels the endpoint was found in. Every
+        // sub-request the endpoint issues resolves there — the host's corridors
+        // first (so a corridor holds "for the request and everything below
+        // it"), then the endpoint's own level outward, then the root unless a
+        // confinement severed it (so a confinement stays closed under the
+        // endpoint it was applied to). An endpoint found in no level gets the
+        // chain the request resolved in, unchanged: `descend` of an empty path
+        // over a chain with no levels is that very chain.
+        let admitted = run.admitted(self.retry.as_ref(), &self.memory, capability);
+        *pool = admitted.memory_budget().cloned();
+        let invocation = Invocation::with_issuer(request, bindings, capability, self)
+            .with_concurrency(self.spawner.clone(), issuer_arc)
+            .with_span(span)
+            .with_trace(trace.clone())
+            .with_scope(scope.descend(levels.clone()))
+            .with_depth(depth)
+            // The run's pools, narrowed to what THIS request's capability is entitled
+            // to (minted here when nothing above minted one), and its deadline.
+            .with_run(admitted)
+            // The host's delegation for this CANONICAL target, if any (ledger #3769):
+            // never for an endpoint a confinement answered, never from the request,
+            // and never moved into by a rewrite a space reported (`grant_at`).
+            .with_grant(if confined_hit || self.grants.is_empty() {
+                None
+            } else {
+                self.grant_at(&request.target, probed_as, answering)
+            });
+        invocation.offer(offer);
+        // A body attached under a NONCE id (ledger #2239, #2402) makes this request one
+        // that can never be asked for again, whether or not the endpoint reads it: its
+        // answer is not stored, and the uncached note names the content.
+        invocation.note_one_shot_attachment();
+        invocation
+    }
 
-        // Representation-cache lookup (idempotent verbs only): serve a cached entry
-        // whose golden-thread edges are all still current. A cut entry is evicted
-        // here and recomputed below. The guard is dropped before any await.
-        //
-        // Keyed by the chain too: the same request in another chain may have
-        // resolved to another endpoint, and a representation is shared across that
-        // boundary only when the corridors consulted are the same on both sides.
-        // The whole chain's fingerprint guarantees that (over-partitioned, sound);
-        // the empty chain's is 0, so this key is unchanged for plain `issue`.
-        let key = CacheKey::new(id, capability_key(capability)).in_scope(scope.fingerprint());
-        // ★ A STALE ANSWER OFFERED, NOT EVICTED (ledger #2534). An entry that expired by
-        // time only and carries an origin validator comes back as an offer: the endpoint
-        // is invoked as usual with it in hand (`Invocation::stale`), through `Revalidate`,
-        // which turns an answer of "still valid until T" into the stored body. A cut entry
-        // is never offered. One pointer in this frame, which every nesting level pays for.
-        let mut offer: Option<Arc<Offer>> = None;
-        // ★ A CACHED FAILURE IS SERVED LIKE AN ENTRY (ledger #2657): an error the
-        // endpoint answered with a stated expiry, until that expiry or a cut of a thread
-        // it hung from (`served_from_cache`).
-        if cacheable_verb {
-            let hit = Hit {
-                trace: &trace,
-                request: &request,
-                capability,
-                span,
-                parent,
-                started,
-                scope: &scope,
-                alias,
-                answered,
-                levels,
-                defaulted: &defaulted,
-                collected: &collected,
-                row,
-            };
-            let lookup = (key, buffer, incoming.as_ref(), &mut offer, &run, depth);
-            if let Some(served) = self.served_from_cache(lookup, failed.as_deref_mut(), hit) {
-                return served;
-            }
+    /// What [`issue_answer`](Self::issue_answer) makes of an endpoint's answer: its
+    /// effective expiry and threads, folded from its own, its dependencies' and the pipe's,
+    /// why it will not be cached (into `why`), its trace notes, and whether it wrote
+    /// nothing. A `revalidated` answer to an invocation offered nothing is refused here.
+    /// Out of line and synchronous, like [`store_computed`](Self::store_computed), so its
+    /// temporaries never widen the frame of the resolution path (ledger #4672).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)] // the facts `issue_answer` holds, lent as they are
+    #[allow(clippy::type_complexity)]
+    fn invoked(
+        &self,
+        representation: Representation<Body>,
+        invocation: &Invocation<'_>,
+        request: &Request,
+        incoming: Option<&Provenance>,
+        why: &mut Uncached,
+        trace: &Option<TraceScope>,
+        (alias, answered, levels, defaulted, collected): (
+            Option<&AliasHop>,
+            Option<&Iri>,
+            &LevelPath,
+            &[String],
+            &[String],
+        ),
+    ) -> Result<(Representation<Body>, Vec<(String, String)>, bool)> {
+        if representation.is_revalidated() {
+            return Err(self.unoffered(request, invocation.wrote_nothing()));
         }
-
-        // Facts the endpoint attaches to its own span via `Invocation::trace_note`
-        // (hoisted out of the invocation arm — Meta does not invoke the described endpoint).
-        let mut trace_notes = Vec::new();
-        // Why the result will not be cached, when it will not — named here, where
-        // the causes are still in hand, rather than reconstructed from an expiry that
-        // has already forgotten them (NetKernel News 2.47; `uncached.rs`).
-        let mut why = Uncached::default();
-        // The run's byte pool as admitted for this request, attached to a streamed answer
-        // so a buffer caller collects it under the run's budget (ledger #2238).
-        let mut pool: Option<crate::MemoryBudget> = None;
-        // The deepest level this computation reached, absolute (ledger #3792): its own
-        // depth, raised by every sub-request it issued, a hit counting its entry's δ.
-        let mut reach = depth;
-        // Whether no depth refusal occurred anywhere in this computation (ledger #4581).
-        let mut clean = true;
-        let mut nothing_written = false;
-        let representation = if request.verb == Verb::Meta {
-            self.meta_answering(
-                &resolved.endpoint,
-                // The grant an invocation here would run under (ledger #4163), by the very
-                // rule dispatch uses below, so the description states what a `Source`
-                // would act under and nothing else.
-                if confined_hit || self.grants.is_empty() {
-                    None
-                } else {
-                    self.grant_at(&request.target, probed_as.as_ref(), answering.as_ref())
-                },
-                &request,
-                &bindings,
-                capability,
-                span,
-                &trace,
-                &scope,
-                levels,
-                depth,
-                started,
-                &run,
-                &mut pool,
-                &mut reach,
-                &mut clean,
-            )
-            .await?
-        } else {
-            // Invocation is asynchronous. On a scheduled kernel, hand it the spawner
-            // and an owned self-handle so re-entrant fan-out runs concurrently.
-            let issuer_arc: Option<Arc<dyn Issuer>> = self
-                .self_ref
-                .as_ref()
-                .and_then(Weak::upgrade)
-                .map(|kernel| {
-                    let issuer: Arc<dyn Issuer> = kernel;
-                    issuer
-                });
-            // …and the RESOLVED scope: the chain this request resolved in, with its
-            // level stack replaced by the levels the endpoint was found in. Every
-            // sub-request the endpoint issues resolves there — the host's corridors
-            // first (so a corridor holds "for the request and everything below
-            // it"), then the endpoint's own level outward, then the root unless a
-            // confinement severed it (so a confinement stays closed under the
-            // endpoint it was applied to). An endpoint found in no level gets the
-            // chain the request resolved in, unchanged: `descend` of an empty path
-            // over a chain with no levels is that very chain.
-            let admitted = run.admitted(self.retry.as_ref(), &self.memory, capability);
-            pool = admitted.memory_budget().cloned();
-            let invocation = Invocation::with_issuer(&request, &bindings, capability, self)
-                .with_concurrency(self.spawner.clone(), issuer_arc)
-                .with_span(span)
-                .with_trace(trace.clone())
-                .with_scope(scope.descend(levels.clone()))
-                .with_depth(depth)
-                // The run's pools, narrowed to what THIS request's capability is entitled
-                // to (minted here when nothing above minted one), and its deadline.
-                .with_run(admitted)
-                // The host's delegation for this CANONICAL target, if any (ledger #3769):
-                // never for an endpoint a confinement answered, never from the request,
-                // and never moved into by a rewrite a space reported (`grant_at`).
-                .with_grant(if confined_hit || self.grants.is_empty() {
-                    None
-                } else {
-                    self.grant_at(&request.target, probed_as.as_ref(), answering.as_ref())
-                });
-            invocation.offer(offer.as_deref());
-            // A body attached under a NONCE id (ledger #2239, #2402) makes this request one
-            // that can never be asked for again, whether or not the endpoint reads it: its
-            // answer is not stored, and the uncached note names the content.
-            invocation.note_one_shot_attachment();
-            // ★ A REFERENCE IS SETTLED BY THE CONTRACT (ledger #2511), the rule an attached
-            // body follows above: see `SettleReferences`. Only when an argument is a
-            // reference the contract says how to settle; the identity above is the
-            // reference, so the referent's thread is what invalidates the answer.
-            let endpoint =
-                settle_references(&resolved.endpoint, &request, references, offer.as_ref());
-            let representation = match endpoint.invoke_body(&invocation).await {
-                Ok(representation) => {
-                    reach = invocation.reach();
-                    clean = invocation.is_clean();
-                    representation
-                }
-                // ★ A FAILURE CARRIES ITS DEPENDENCIES (ledger #611). What this
-                // invocation read before it failed is handed back beside the error, so
-                // an issuing invocation that catches a `NotFound` and caches a fallback
-                // hangs it from those threads too — not only from this name, which no
-                // write cuts when the name is a composite. Only when asked: a host's own
-                // request has no invocation to fold them into.
-                //
-                // ★ AND A FAILURE IS A TRACE NODE (ledger #559, #20). The dependency
-                // record above makes this failed invocation part of what its caller's
-                // result was built on, so the trace has to show it too, or the two
-                // disagree about what a resolution touched. Kind only (no message:
-                // it may carry a path or a host), timed like any invocation that ran,
-                // with whatever the endpoint noted before it failed. `FAILED_NOTE`.
-                Err(error) => {
-                    let depended = self.failed_dependencies(
-                        &invocation,
-                        cacheable_verb.then_some((key, row)),
-                        &error,
-                        taken,
-                        incoming.as_ref(),
-                    );
-                    let cached_until = depended.failure_until;
-                    if let Some(failed) = failed {
-                        *failed = depended;
-                    }
-                    if trace.is_some() {
-                        let mut notes = vec![(FAILED_NOTE.to_string(), error.kind().to_string())];
-                        if let Some(until) = cached_until {
-                            notes.push((
-                                FAILURE_CACHED_NOTE.to_string(),
-                                format!("until {}", until.as_millis()),
-                            ));
-                        }
-                        // A sensor, not an enforcer (ledger #1546, decision 6): the error
-                        // below is returned as it came. Read only while traced, and only on
-                        // a failure, so `describe()` costs nothing on the paths that matter.
-                        if let Some(class) =
-                            undeclared_failure(&resolved.endpoint.describe(), request.verb, &error)
-                        {
-                            notes.push((
-                                UNDECLARED_FAILURE_NOTE.to_string(),
-                                class.word().to_string(),
-                            ));
-                        }
-                        notes.extend(provenance_notes(
-                            &trace, alias, answered, levels, &defaulted, &collected,
-                        ));
-                        notes.append(&mut invocation.take_trace_notes());
-                        self.trace_record(
-                            &trace, &request, capability, span, parent, started, false, notes,
-                            &scope,
-                        );
-                    }
-                    // ★ A WRITE THAT RAN AND FAILED CUTS BY DEFAULT (ledger #1105). The
-                    // endpoint was entered, so it may have changed state before it
-                    // failed (a script run recorded, then the run errored), and no
-                    // endpoint can cut a thread itself: without this, a cached
-                    // fallback over what it wrote goes on answering for the old
-                    // state. Over-invalidation is the cost when the failure changed
-                    // nothing unless the endpoint asserts it did not write. This arm is reached
-                    // only AFTER the limiter, the declared-capability floor and the nesting budget,
-                    // so a refusal before dispatch never cuts, and only a caller
-                    // holding the endpoint's declared capabilities can.
-                    if request.verb.is_mutating() && !invocation.wrote_nothing() {
-                        self.cut_thread(request.target.as_str());
-                    }
-                    // A failed revalidation forgets the stale entry, as the lookup did
-                    // before revalidation existed.
-                    self.cache.discard(&key, &offer);
-                    // ★ A FAILURE SPENDS CAPACITY (ledger #4095). An endpoint that
-                    // spends 30 s timing out is the constraint as surely as one that
-                    // spends 30 s computing, and the trace above already records it:
-                    // the window records it too, as failed. One lock, on a path that
-                    // has already failed.
-                    self.record_resolution(
-                        &request,
-                        started,
-                        Outcome::Failed,
-                        crate::constraint::Tally::row(row),
-                    );
-                    return Err(error);
-                }
-            };
-            // A `revalidated` answer `Revalidate` did not turn into a stored body answered
-            // an invocation that was offered nothing (ledger #2534).
-            if representation.is_revalidated() {
-                return Err(self.unoffered(&request, invocation.wrote_nothing()));
-            }
-            nothing_written = invocation.wrote_nothing();
-            let reason = representation.uncached_reason();
-            // Effective expiry propagates from the dependencies: the result is no
-            // fresher than its most volatile part. The endpoint's own expiry is met
-            // with the combined dependency expiry — `Always` if either is volatile,
-            // the earlier deadline if both are time-bounded, `Never` only if all are.
-            // The endpoint's own deadline first goes onto the kernel's clock, so one
-            // stated under a pinned future cannot outlive its window (ledger #3869,
-            // `on_kernel_clock`); its dependencies' already did, in their own invocations.
-            let own = match representation.expiry {
-                Expiry::At(until) => {
-                    Expiry::At(self.on_kernel_clock(until, invocation.scope().now()))
-                }
-                other => other,
-            };
-            let mut effective = own.most_restrictive(invocation.dependency_expiry());
-            // Golden threads propagate too: the result depends on its own declared
-            // threads plus those of every sub-resource it resolved, so cutting any
-            // of them invalidates this composite.
-            //
-            // Shared, not copied (ledger #4581): a composite over one sub-request holds that
-            // child's set, and the union below and the target name each cost O(log S).
-            let mut threads = representation
-                .thread_set()
-                .union(&invocation.dependency_threads());
-            // ★ THE DUAL OF THE AUTO-CUT. A cacheable answer to `Source` or `Exists`
-            // hangs from the thread named after its own CANONICAL target — the very
-            // name the mutating-verb cut below fires on — whether or not the
-            // endpoint declared it. Before 0.1.73 the kernel stored only the
-            // declared threads plus the sub-requests', so a write through the same
-            // name invalidated a cached read only when its endpoint had remembered
-            // `.depends_on(target)` by hand: every other cacheable endpoint fronting
-            // mutable state was one forgotten line from serving stale bytes (hole A
-            // of ledger #512; `docs/formalism/README.md` R4.4, now unconditional).
-            //
-            // Attached to the REPRESENTATION, not just the stored entry, so a
-            // composite that sources this resource inherits the thread through the
-            // dependency record above and is cut by the same write — an entry-only
-            // edge would have closed the hole one level and reopened it at the
-            // next. Canonical (post-alias, post-`Resolved::canonical`), so the
-            // logical and backing names stay one thread. Only when the answer can
-            // be stored: an `Always` result is never looked up, so the edge would
-            // cost an allocation and buy nothing. Meta is served from `describe()`
-            // in its own arm and gets no target thread — a binding change, not a
-            // write, is what invalidates a description, so it hangs from
-            // `urn:kernel:bindings` instead (ledger #510) — and the `urn:kernel:*`
-            // intrinsics returned above are live state or faces derived from the
-            // bindings, which hang from the same thread. A pure function gains a
-            // thread nobody will ever cut: one generation lookup per validity
-            // check. Measured 2026-09-26
-            // (formalism §10): the first cut cost +20–28 ns (~7 %) on a ~325 ns
-            // cache-hit read — not the lookup but the hit's CLONE of a now
-            // non-empty thread set — and sharing the set behind an `Arc`
-            // (`repr.rs`) took all of it back, to 0–10 ns under main.
-            if effective != Expiry::Always {
-                threads = threads.with_name(request.target.as_str());
-            }
-            // …and from the pipe: an upstream stage's provenance folds in the same
-            // way, so a transform over a piped input is no more cacheable than that
-            // input, and inherits its threads.
-            let mut upstream = Expiry::Never;
-            if let Some(incoming) = &incoming {
-                upstream = incoming.expiry;
-                effective = effective.most_restrictive(incoming.expiry);
-                threads = threads.with_names(&incoming.threads);
-            }
-            // Every cause of an `Always`, not the first: an endpoint that declared
-            // none AND joined a volatile source has two things to fix, and naming
-            // one hides the other until the first is fixed.
-            if effective == Expiry::Always {
-                why.reason = reason;
-                why.deps = invocation.take_volatile_dependencies();
-                why.upstream = upstream == Expiry::Always;
-            }
-            trace_notes = invocation.take_trace_notes();
-            // The rewrite and the answering space are provenance of the invocation,
-            // so they lead the endpoint's own notes rather than being appended after.
-            let mut notes =
-                provenance_notes(&trace, alias, answered, levels, &defaulted, &collected);
-            notes.append(&mut trace_notes);
-            trace_notes = notes;
-            // ★ AN OPEN-ENDED BODY ENDS AT THE RUN'S DEADLINE (ledger #2237). A one-shot
-            // stream read past `not_after` ends with `OverBudget` at the first chunk that
-            // arrives late, never as a clean end: a live feed with no deadline would
-            // otherwise hold its reader for as long as it cared to produce. Checked per
-            // chunk on the kernel's clock (core owns no timer); a body that can be read
-            // again is bounded by whoever opens it.
-            let representation = match (invocation.not_after(), self.clock.as_ref()) {
-                (Some(deadline), Some(clock)) if representation.bytes.is_one_shot() => {
-                    let clock = Arc::clone(clock);
-                    representation.map_body(|body| body.ending_at(deadline, clock))
-                }
-                _ => representation,
-            };
-            representation.with_expiry(effective).with_threads(threads)
+        let nothing_written = invocation.wrote_nothing();
+        let reason = representation.uncached_reason();
+        // Effective expiry propagates from the dependencies: the result is no
+        // fresher than its most volatile part. The endpoint's own expiry is met
+        // with the combined dependency expiry — `Always` if either is volatile,
+        // the earlier deadline if both are time-bounded, `Never` only if all are.
+        // The endpoint's own deadline first goes onto the kernel's clock, so one
+        // stated under a pinned future cannot outlive its window (ledger #3869,
+        // `on_kernel_clock`); its dependencies' already did, in their own invocations.
+        let own = match representation.expiry {
+            Expiry::At(until) => Expiry::At(self.on_kernel_clock(until, invocation.scope().now())),
+            other => other,
         };
-        if request.verb == Verb::Meta {
-            // Meta does not invoke the described endpoint, so it skips the note-merging
-            // above; the rewrite and the answerer still have to show on the event.
-            trace_notes = provenance_notes(&trace, alias, answered, levels, &defaulted, &collected);
-        }
-
-        // Store an idempotent result unless it's volatile (`Always`). A time-based
-        // `At` deadline is only storable when a clock is present to later evaluate
-        // it — otherwise the kernel could never tell when it expired, so it declines
-        // — and an already expired answer needs an origin validator. Such an entry
-        // is stale from the start: never served as fresh, but offered to the endpoint
-        // for revalidation under the same admission and capacity rules as any entry.
+        let mut effective = own.most_restrictive(invocation.dependency_expiry());
+        // Golden threads propagate too: the result depends on its own declared
+        // threads plus those of every sub-resource it resolved, so cutting any
+        // of them invalidates this composite.
         //
-        // Stored BEFORE the event is recorded, so the event can say whether it was:
-        // the verbs that store (`is_cacheable`) and the verbs that cut
-        // (`is_mutating`) are disjoint, so moving the store ahead of the cut below
-        // changes no request's outcome.
-        // ★ THE DEPTH IT CONSUMED, stored with the entry (ledger #3792): served later
-        // only where `depth + consumed <= max_depth`. An answer of "still valid" to an
-        // offer serves the offered computation's body, so it keeps that one's δ too.
+        // Shared, not copied (ledger #4581): a composite over one sub-request holds that
+        // child's set, and the union below and the target name each cost O(log S).
+        let mut threads = representation
+            .thread_set()
+            .union(&invocation.dependency_threads());
+        // ★ THE DUAL OF THE AUTO-CUT. A cacheable answer to `Source` or `Exists`
+        // hangs from the thread named after its own CANONICAL target — the very
+        // name the mutating-verb cut below fires on — whether or not the
+        // endpoint declared it. Before 0.1.73 the kernel stored only the
+        // declared threads plus the sub-requests', so a write through the same
+        // name invalidated a cached read only when its endpoint had remembered
+        // `.depends_on(target)` by hand: every other cacheable endpoint fronting
+        // mutable state was one forgotten line from serving stale bytes (hole A
+        // of ledger #512; `docs/formalism/README.md` R4.4, now unconditional).
+        //
+        // Attached to the REPRESENTATION, not just the stored entry, so a
+        // composite that sources this resource inherits the thread through the
+        // dependency record above and is cut by the same write — an entry-only
+        // edge would have closed the hole one level and reopened it at the
+        // next. Canonical (post-alias, post-`Resolved::canonical`), so the
+        // logical and backing names stay one thread. Only when the answer can
+        // be stored: an `Always` result is never looked up, so the edge would
+        // cost an allocation and buy nothing. Meta is served from `describe()`
+        // in its own arm and gets no target thread — a binding change, not a
+        // write, is what invalidates a description, so it hangs from
+        // `urn:kernel:bindings` instead (ledger #510) — and the `urn:kernel:*`
+        // intrinsics returned above are live state or faces derived from the
+        // bindings, which hang from the same thread. A pure function gains a
+        // thread nobody will ever cut: one generation lookup per validity
+        // check. Measured 2026-09-26
+        // (formalism §10): the first cut cost +20–28 ns (~7 %) on a ~325 ns
+        // cache-hit read — not the lookup but the hit's CLONE of a now
+        // non-empty thread set — and sharing the set behind an `Arc`
+        // (`repr.rs`) took all of it back, to 0–10 ns under main.
+        if effective != Expiry::Always {
+            threads = threads.with_name(request.target.as_str());
+        }
+        // …and from the pipe: an upstream stage's provenance folds in the same
+        // way, so a transform over a piped input is no more cacheable than that
+        // input, and inherits its threads.
+        let mut upstream = Expiry::Never;
+        if let Some(incoming) = incoming {
+            upstream = incoming.expiry;
+            effective = effective.most_restrictive(incoming.expiry);
+            threads = threads.with_names(&incoming.threads);
+        }
+        // Every cause of an `Always`, not the first: an endpoint that declared
+        // none AND joined a volatile source has two things to fix, and naming
+        // one hides the other until the first is fixed.
+        if effective == Expiry::Always {
+            why.reason = reason;
+            why.deps = invocation.take_volatile_dependencies();
+            why.upstream = upstream == Expiry::Always;
+        }
+        let mut trace_notes = invocation.take_trace_notes();
+        // The rewrite and the answering space are provenance of the invocation,
+        // so they lead the endpoint's own notes rather than being appended after.
+        let mut notes = provenance_notes(trace, alias, answered, levels, defaulted, collected);
+        notes.append(&mut trace_notes);
+        // ★ AN OPEN-ENDED BODY ENDS AT THE RUN'S DEADLINE (ledger #2237). A one-shot
+        // stream read past `not_after` ends with `OverBudget` at the first chunk that
+        // arrives late, never as a clean end: a live feed with no deadline would
+        // otherwise hold its reader for as long as it cared to produce. Checked per
+        // chunk on the kernel's clock (core owns no timer); a body that can be read
+        // again is bounded by whoever opens it.
+        let representation = match (invocation.not_after(), self.clock.as_ref()) {
+            (Some(deadline), Some(clock)) if representation.bytes.is_one_shot() => {
+                let clock = Arc::clone(clock);
+                representation.map_body(|body| body.ending_at(deadline, clock))
+            }
+            _ => representation,
+        };
+        Ok((
+            representation.with_expiry(effective).with_threads(threads),
+            notes,
+            nothing_written,
+        ))
+    }
+
+    /// The arm of [`issue_answer`](Self::issue_answer) for an invocation that ran and
+    /// failed: hand what it depended on to the issuing invocation, trace the failure, cut a
+    /// write that ran, forget an offered entry and record the failure in the constraint
+    /// window. Returns the error as it came. Out of line and synchronous, like
+    /// [`store_computed`](Self::store_computed), so a cold path's temporaries never widen
+    /// the frame of the resolution path (ledger #4672).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)] // the facts `issue_answer` holds, lent as they are
+    #[allow(clippy::type_complexity)]
+    fn invoke_failed(
+        &self,
+        error: Error,
+        invocation: &Invocation<'_>,
+        endpoint: &Arc<dyn Endpoint>,
+        request: &Request,
+        capability: &Capability,
+        (key, row, cacheable_verb): (CacheKey, u32, bool),
+        (taken, started, span, parent): (
+            crate::cache::CutSnapshot,
+            Option<Time>,
+            Option<u64>,
+            Option<u64>,
+        ),
+        incoming: Option<&Provenance>,
+        failed: Option<&mut Dependencies>,
+        trace: &Option<TraceScope>,
+        scope: &Scope,
+        offer: &Option<Arc<Offer>>,
+        (alias, answered, levels, defaulted, collected): (
+            Option<&AliasHop>,
+            Option<&Iri>,
+            &LevelPath,
+            &[String],
+            &[String],
+        ),
+    ) -> Error {
+        let depended = self.failed_dependencies(
+            invocation,
+            cacheable_verb.then_some((key, row)),
+            &error,
+            taken,
+            incoming,
+        );
+        let cached_until = depended.failure_until;
+        if let Some(failed) = failed {
+            *failed = depended;
+        }
+        if trace.is_some() {
+            let mut notes = vec![(FAILED_NOTE.to_string(), error.kind().to_string())];
+            if let Some(until) = cached_until {
+                notes.push((
+                    FAILURE_CACHED_NOTE.to_string(),
+                    format!("until {}", until.as_millis()),
+                ));
+            }
+            // A sensor, not an enforcer (ledger #1546, decision 6): the error
+            // below is returned as it came. Read only while traced, and only on
+            // a failure, so `describe()` costs nothing on the paths that matter.
+            if let Some(class) = undeclared_failure(&endpoint.describe(), request.verb, &error) {
+                notes.push((
+                    UNDECLARED_FAILURE_NOTE.to_string(),
+                    class.word().to_string(),
+                ));
+            }
+            notes.extend(provenance_notes(
+                trace, alias, answered, levels, defaulted, collected,
+            ));
+            notes.append(&mut invocation.take_trace_notes());
+            self.trace_record(
+                trace, request, capability, span, parent, started, false, notes, scope,
+            );
+        }
+        // ★ A WRITE THAT RAN AND FAILED CUTS BY DEFAULT (ledger #1105). The
+        // endpoint was entered, so it may have changed state before it
+        // failed (a script run recorded, then the run errored), and no
+        // endpoint can cut a thread itself: without this, a cached
+        // fallback over what it wrote goes on answering for the old
+        // state. Over-invalidation is the cost when the failure changed
+        // nothing unless the endpoint asserts it did not write. This arm is reached
+        // only AFTER the limiter, the declared-capability floor and the nesting budget,
+        // so a refusal before dispatch never cuts, and only a caller
+        // holding the endpoint's declared capabilities can.
+        if request.verb.is_mutating() && !invocation.wrote_nothing() {
+            self.cut_thread(request.target.as_str());
+        }
+        // A failed revalidation forgets the stale entry, as the lookup did
+        // before revalidation existed.
+        self.cache.discard(&key, offer);
+        // ★ A FAILURE SPENDS CAPACITY (ledger #4095). An endpoint that
+        // spends 30 s timing out is the constraint as surely as one that
+        // spends 30 s computing, and the trace above already records it:
+        // the window records it too, as failed. One lock, on a path that
+        // has already failed.
+        self.record_resolution(
+            request,
+            started,
+            Outcome::Failed,
+            crate::constraint::Tally::row(row),
+        );
+        error
+    }
+
+    /// The tail of [`issue_answer`](Self::issue_answer) once an answer is computed: store it
+    /// or say why not, hand the depth it reached to the issuing invocation, record the trace
+    /// event and the constraint window, and cut a mutating verb's target. Out of line and
+    /// synchronous, like [`settling`](Self::settling), so its temporaries never widen the
+    /// frame of the resolution path, which a nesting of [`DEFAULT_MAX_DEPTH`] sub-requests
+    /// stacks 64 deep: in a debug build every local of an async body takes its own stack
+    /// slot (ledger #4672).
+    #[inline(never)]
+    fn store_computed(&self, computed: Computed<'_, '_>) -> Result<Answer> {
+        let Computed {
+            request,
+            capability,
+            representation,
+            mut why,
+            mut trace_notes,
+            pool,
+            reach,
+            clean,
+            nothing_written,
+            offer,
+            key,
+            id,
+            taken,
+            started,
+            incoming,
+            scope,
+            trace,
+            span,
+            parent,
+            depth,
+            row,
+            cacheable_verb,
+            failed,
+        } = computed;
         let consumed = (reach - depth).max(offer.as_ref().map_or(0, |offer| offer.consumed));
         // …and is clean only if the offered computation was too (ledger #4581).
         let clean = clean && offer.as_ref().is_none_or(|offer| offer.clean);
