@@ -42,9 +42,11 @@ const PROBE: &str = "IKIGAI_CORE_NESTING_STACK_PROBE";
 const STACK: usize = 2 << 20;
 /// The nesting a release build must fit on `STACK`: four times `DEFAULT_MAX_DEPTH`. Measured
 /// 372 on macOS aarch64 (0.5.8).
+#[cfg(not(debug_assertions))]
 const RELEASE_FLOOR: usize = 4 * DEFAULT_MAX_DEPTH as usize;
 /// The nesting a debug build must fit on `STACK`. Measured 62 on macOS aarch64 (0.5.8), below
 /// `DEFAULT_MAX_DEPTH`: a debug host gives its workers more stack (see `with_max_depth`).
+#[cfg(debug_assertions)]
 const DEBUG_FLOOR: usize = 48;
 
 fn level(k: usize) -> Iri {
