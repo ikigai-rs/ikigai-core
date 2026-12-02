@@ -1954,6 +1954,34 @@ impl<'a> Invocation<'a> {
     /// ([`depth`](Self::depth)); past the kernel's budget it is refused with
     /// [`Error::DepthExceeded`].
     ///
+    /// **A depth refusal says "not computed within the budget", never "absent" or
+    /// "false".** An endpoint that catches one and answers anyway (a fallback, a
+    /// default, the refusal written into its value) gets three things:
+    ///
+    /// - **Its answer is never cached**, whatever it returns. A caught `DepthExceeded`
+    ///   makes this invocation's result uncacheable, as every caught failure without a
+    ///   stated expiry does, and the answers that read it inherit that.
+    /// - **Its answer is not clean**, and neither is any answer built on it: the
+    ///   computation met a refusal, so clean reuse
+    ///   ([`Kernel::with_clean_reuse`](crate::Kernel::with_clean_reuse), on by default since
+    ///   0.5.7) never serves it at a depth other than the one it was computed at. Since it
+    ///   is never stored, it is never served at all.
+    /// - **With clean reuse on, the same request at the same depth can answer
+    ///   differently, depending on what is cached.** The sub-request that was refused
+    ///   cold may later be served from a clean cache entry computed at a shallower depth,
+    ///   and then it is not refused: the catching endpoint sees the real answer and
+    ///   returns what a cold evaluation with enough depth would. Each answer is either
+    ///   the cold one at this budget or the one with enough depth, never a stale or wrong
+    ///   value, but which one you get is not fixed. With clean reuse off, every answer is
+    ///   the cold one.
+    ///
+    /// So branch on a depth refusal only where either answer is acceptable to your
+    /// caller. Where "could not be computed" must not read as a negative (an existence
+    /// check, a permission decision, a count), propagate the error instead of answering.
+    /// `tests/clean_reuse.rs` pins both halves:
+    /// `a_composite_that_catches_a_depth_refusal_is_never_stored` and
+    /// `with_the_switch_on_an_answer_that_catches_a_refusal_depends_on_what_is_cached`.
+    ///
     /// The sub-request runs under **this invocation's own capability**, unchanged.
     /// To narrow it first — the shape a module wants when it is about to resolve a
     /// caller-supplied IRI — use

@@ -15,6 +15,15 @@
 
 ### Documentation
 
+- **What catching a depth refusal does** (ledger #4679). `Invocation::issue` now says that a
+  depth refusal means "not computed within the budget", never "absent" or "false", and what an
+  endpoint that catches one and answers gets: the answer is never cached and never clean, and
+  with clean reuse on (the default since 0.5.7) the same request at the same depth can answer
+  differently depending on what is cached, either the cold answer at this budget or the one with
+  enough depth, never a stale or wrong value. Where "could not be computed" must not read as a
+  negative, propagate the error. The comments in `tests/clean_reuse.rs` that still said clean
+  reuse is off by default now say 0.5.7. No behavior change.
+
 - **The stack a nested resolution needs, measured and pinned** (ledger #4670, found moving
   ikigai-ui to 0.5.7). On a 2 MiB thread, the deepest chain of nested sub-requests that fits
   is 419 levels in a release build of 0.4.3 and 372 in 0.5.7 and 0.5.8; in a debug build, 68
