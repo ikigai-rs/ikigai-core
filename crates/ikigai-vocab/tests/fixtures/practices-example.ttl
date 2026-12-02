@@ -1,0 +1,55 @@
+@prefix ik:   <https://ikigai-rs.dev/ns#> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+@prefix xsd:  <http://www.w3.org/2001/XMLSchema#> .
+
+# The example of docs/design/host-practices.md: one version of a host's practices, with the
+# observation and attribution halves of non-collection as two statements.
+
+<urn:iki:practice:host:example:version:2> a ik:PracticeSet ;
+    prov:specializationOf <urn:iki:practice:host:example> ;
+    prov:wasRevisionOf <urn:iki:practice:host:example:version:1> ;
+    ik:practiceEffective "2026-11-27"^^xsd:date ;
+    ik:practiceSignature <urn:iki:practice:host:example:version:2:signature> ;
+    ik:practiceStatement <urn:iki:practice:host:example:version:2:statement:id:log-retention> ,
+        <urn:iki:practice:host:example:version:2:statement:id:observation-noncollection> ,
+        <urn:iki:practice:host:example:version:2:statement:id:ledger-attribution> .
+
+<urn:iki:practice:host:example:version:2:statement:id:log-retention> a ik:PracticeStatement ;
+    ik:practiceArea ik:RetentionArea ;
+    ik:practiceSubject "ikigai-log segments" ;
+    ik:keptFor "P30D"^^xsd:duration ;
+    ik:practiceConfigKey "log.retention" ;
+    ik:practiceCheck <urn:iki:practice:host:example:version:2:statement:id:log-retention:check> .
+
+<urn:iki:practice:host:example:version:2:statement:id:log-retention:check> a ik:PracticeCheck ;
+    ik:checkMethod ik:ScanMethod ;
+    ik:checkCommand "segment age scan" ;
+    ik:checkInterval "P1D"^^xsd:duration ;
+    ik:checkResult ik:PassResult ;
+    ik:checkSummary "no segment older than 31 days" ;
+    ik:checkDate "2026-11-27"^^xsd:date ;
+    ik:checkRevision "e9fa2b5" .
+
+<urn:iki:practice:host:example:version:2:statement:id:observation-noncollection> a ik:PracticeStatement ;
+    ik:practiceArea ik:NonCollectionArea ;
+    ik:practiceSubject "which party read, visited or browsed what" ;
+    ik:neverRecorded true ;
+    ik:practiceCheck <urn:iki:practice:host:example:version:2:statement:id:observation-noncollection:check> .
+
+<urn:iki:practice:host:example:version:2:statement:id:observation-noncollection:check> a ik:PracticeCheck ;
+    ik:checkMethod ik:TestMethod ;
+    ik:checkResult ik:FailResult ;
+    ik:checkSummary "the log writes a principal column for every read" ;
+    ik:checkDate "2026-11-27"^^xsd:date .
+
+<urn:iki:practice:host:example:version:2:statement:id:ledger-attribution> a ik:PracticeStatement ;
+    ik:practiceArea ik:AttributionArea ;
+    ik:practiceSubject "the author of each ledger write, claim and close" ;
+    ik:keptFor "P365D"^^xsd:duration ;
+    ik:practiceConfigKey "ledger.retention" ;
+    ik:practiceCheck <urn:iki:practice:host:example:version:2:statement:id:ledger-attribution:check> .
+
+<urn:iki:practice:host:example:version:2:statement:id:ledger-attribution:check> a ik:PracticeCheck ;
+    ik:checkMethod ik:ReviewMethod ;
+    ik:checkResult ik:BlockedResult ;
+    ik:checkSummary "no review has run yet" .

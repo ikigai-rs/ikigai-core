@@ -1280,6 +1280,50 @@
           }
         ]
       }
+    },
+    {
+      "name": "core/append-only-flat",
+      "pattern": "urn:core:history:flat",
+      "description": {
+        "id": "history",
+        "title": "History",
+        "summary": "Read retained history",
+        "verbs": [
+          "Source",
+          "Meta"
+        ],
+        "inputs": [],
+        "outputs": [
+          "text/turtle"
+        ],
+        "append_only": true
+      }
+    },
+    {
+      "name": "core/append-only-action",
+      "pattern": "urn:core:history:action",
+      "description": {
+        "id": "history",
+        "title": "History",
+        "summary": "Read retained history",
+        "verbs": [
+          "Source",
+          "Meta"
+        ],
+        "inputs": [],
+        "outputs": [
+          "text/turtle"
+        ],
+        "actions": [
+          {
+            "verb": "Source",
+            "append_only": true,
+            "outputs": [
+              "text/turtle"
+            ]
+          }
+        ]
+      }
     }
   ],
   "contracts": [
@@ -2350,6 +2394,14 @@
           "text/plain"
         ],
         "resend": "unsafe"
+      }
+    },
+    {
+      "name": "append-only-source",
+      "id": "history",
+      "action": {
+        "verb": "Source",
+        "append_only": true
       }
     }
   ],

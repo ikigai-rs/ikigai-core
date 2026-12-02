@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-### Documented
+### Documentation
 
 - **A cacheable answer computes from `Invocation::pinned_now()`, never `now()`** (ledger #4551,
   found building `ikigai-store` PR 116, ledger #4286). Under a temporal corridor whose clock
@@ -16,12 +16,159 @@
   corridor's `now()` still ticks with its clock, and with a `FixedClock` corridor (every one the
   engine's `as-of=` builds) the two agree.
 
-## 0.5.2 (2026-11-26)
+## 0.5.8 (unreleased)
+
+### Documentation
+
+- Document how a host changes a `Threaded` space's bindings (ledger #4619). Swap the
+  bindings, cut the space's thread to invalidate cached reads, then call
+  `Kernel::bindings_changed` to refresh the manifold and catalog. The doctest
+  shows a fall-through answer and a composite that caught an unresolved error
+  both recomputing. No behavior change.
+
+## 0.5.7 (unreleased)
+
+### Changed
+
+- **Clean reuse is on by default** (ledger #4598; the switch is ledger #4581). A cached answer
+  whose computation met no depth refusal anywhere is now served at any depth within the
+  nesting budget, so a warm cache answers a chain a cold evaluation at the same budget would
+  refuse, and the budget a chain needs drops to the depth of what is not yet cached. An
+  answer that is not clean is served only at the depth it was computed at, and the budget
+  check still comes first. What a reused answer is never changes: it is the answer a fresh
+  evaluation gives once it has enough depth. ⚠ An endpoint that CATCHES a depth refusal (a
+  template fallback, a Lisp handler, any code that turns an `Err` into an answer) can now
+  answer differently depending on what is cached: never stale and never a wrong value, but
+  not always the cold answer at the same budget. Such an answer is never stored.
+  `Kernel::with_clean_reuse(false)` restores the old rule (served at depth `n` only where
+  `n + δ ≤ max_depth`). No API, wire, cache-key or persisted change.
+
+## 0.5.6 (2026-11-30)
+
+### Added
+
+- Source actions can declare append-only history in their description; Meta and the catalog
+  expose the commitment (ledger #4589). Absent and false mean not established. No persisted
+  data changes; existing descriptions remain unestablished.
+
+### Changed
+
+- **An accumulator's thread-set union is no longer quadratic** (ledger #4591,
+  `docs/design/golden-thread-cost.md` §8.2.5). The root of a set made by a union or an insertion
+  now carries a containment witness: up to six sets it is known to contain and up to six sets it
+  is exactly a small delta (at most sixteen threads) over. A union asks the witnesses before it
+  walks, so an answer that reads a set whose threads it already holds, but none of whose nodes
+  it shares, costs the delta rather than the set. In `thread_fan_in` the accumulator is flat at
+  about 8 µs a request (269 µs at 8,000 steps before) and building 16,000 steps takes 130 ms.
+  Every set has exactly the members and the shape it had before; the witness is never read for
+  membership, iteration, the readout, the race check or the cut log. No public shape, wire or
+  cache-key change; nothing persisted changes.
+
+### Fixed
+
+- **A `Threaded` space now records its misses, as `DynamicSpace` does** (ledger #4593). A host
+  that swaps the space's inner bindings and cuts its thread now also drops an answer that fell
+  through the space to a later one, and a composite that caught the `Unresolved` for a name the
+  swap now binds; before, both stayed cached and stale. Ending a session (a cut of a session
+  space's thread) now also drops that session's fall-through answers, within its own cache
+  partition only. No public shape change; nothing persisted changes.
+
+## 0.5.5 (2026-11-29)
+
+A patch release: additive descriptions of fixed delegation grants in Meta and the catalog.
+A kernel with no grants serves the same descriptions as before.
+
+### Added
+
+- **A module's fixed grant is stated where the module is described** (ledger #4163). A `Meta`
+  answer (Turtle, JSON and text faces) states the grant the asked door acts under, by the rule
+  dispatch uses, and `urn:kernel:catalog` states every door of an endpoint that was given one.
+  New `Description::delegations` field (a `Vec<Delegation>`: `door`, `prefix`, `scopes`), written
+  only by the kernel: whatever an endpoint's `describe()` puts there is replaced. Omitted from
+  JSON when empty, so a kernel with no grants serves the same bytes as before. A struct literal
+  of `Description` that does not end in `..Default::default()` needs the new field.
+- **Vocabulary** (`ikigai-vocab`): `ik:Delegation`, `ik:actsUnder`, `ik:delegatedAt`,
+  `ik:delegationPrefix` and `ik:replacesCallerCapability`; scopes reuse `ik:scope`. The Turtle
+  face writes one `ik:Delegation` node per door, `urn:ikigai:endpoint:{id}:delegation:{door}`.
+  Needs a vocabulary publish and an `/ns` deploy.
+
+## 0.5.4 (2026-11-29)
+
+A patch release: how the kernel carries golden threads changes, and what they mean does not, and
+one additive builder. No public shape, wire or cache-key change, and no behavior change unless a
+host turns the new builder on.
+
+### Added
+
+- **`Kernel::with_clean_reuse(bool)`, off by default** (ledger #4581). Each cache entry (and each
+  cached failure) now records whether its computation was **clean** (no `DepthExceeded` anywhere
+  in it, a hit counting its entry's bit, a caught refusal counting too) and the depth it was
+  computed at. With the switch on, a clean entry is served at any depth within the nesting budget,
+  not only where `n + δ ≤ max_depth`, and one that is not clean only at its own depth; the budget
+  check still comes first. A chain of any height then builds under a small budget, one level per
+  request over a clean hit: on the chain benchmark, 32,000 levels under a budget of 8, at the same
+  per-request cost. Off, the rule is exactly today's. Two facts the switch rests on, pinned in
+  `tests/clean_reuse.rs`: every stored entry is clean today (a composite that catches a refusal
+  is uncacheable, R4.5), and with the switch on an answer that catches a refusal can depend on
+  what is cached, which is why it is off by default.
+
+### Changed
+
+- **Golden-thread sets are shared, not copied** (ledger #4581; `docs/design/golden-thread-cost.md`
+  §3.A). A cacheable answer carries the full closure of the threads beneath it, as before, but as
+  a persistent set of interned thread names behind an `Arc`: a composite over one sub-request
+  holds its child's set and adds its own name in O(log S) instead of copying all S. Names are
+  interned process-wide to never-reused 64-bit ids held by reference-counted handles, and the
+  table forgets a name only when nothing holds it, so a set outside the cache (an in-flight
+  request's, a held representation's) can never carry an id the table has forgotten. On the chain
+  benchmark (`examples/thread_chain.rs`) a stored miss at depth 8,000 goes from 1.52 ms to 41 µs.
+  `Representation::threads()` keeps its signature and meaning, built from the shared set the first
+  time it is asked for.
+- **A cache hit with nothing cut since its store is one comparison** (ledger #4581, the second
+  half of §3.A). An entry no longer pins one generation per thread: it records the cut sequence
+  it is valid at, and the generations table becomes each thread's last cut. A hit compares the
+  sequence; after cuts, it checks the cheaper of the cuts logged since (each a membership test)
+  and its own threads (each a lookup), then moves its sequence forward so the next hit is one
+  comparison again. A store no longer copies its threads into edges. On the chain benchmark a
+  stored miss is flat with depth (about 3.8 µs from 1,000 to 32,000 levels), and so is a hit after
+  a cut (about 0.6 µs, from 47 µs at 8,000). The cut log and the last-cut table hold each cut thread weakly,
+  and the sweep forgets a thread's last cut once no set holds it, a pass over the table instead of
+  over every entry's threads, never held up by another kernel in the process cutting the same
+  names. `urn:kernel:threads` still reports how many times each thread was cut.
+
+## 0.5.3 (2026-11-29)
+
+A patch release: one additive module in `ikigai-vocab`. No wire, cache-key or behavior change.
+
+### Added
+
+- **A renderer for a host's practices** (ledger #4562; `docs/design/host-practices.md`).
+  `ikigai_vocab::practices` builds a `PracticeSet` of statements and checks and renders it to
+  `text/turtle` (`to_turtle`, linking the version's signature with `ik:practiceSignature`),
+  `application/ld+json` (`to_json_ld`, the same graph under an inline context copied from the
+  bundled one) and `text/plain` (`to_text`, one line per statement in words, each result a
+  word), or by media type with `render`. Every node is named by the `practice_*_iri` builders,
+  never a blank node. Every face refuses, with a `PracticeError`, a statement with no check or a
+  check with no result, a Pass or Fail without a summary and a date, a Blocked without why, and
+  host text holding a control character. It signs nothing: a host composes `urn:sign:sign`.
+  Additive: nothing persisted or emitted before changes.
+
+## 0.5.2 (2026-11-28)
 
 A patch release: the delegation API below is additive public API on `Kernel` and
 `Invocation`. No wire, cache-key or behavior change for a kernel with no grants.
 
 ### Added
+
+- **A host's published practices, as vocabulary** (ledger #4561;
+  `docs/design/host-practices.md`). `ik:PracticeSet`, `ik:PracticeStatement`, `ik:PracticeCheck`,
+  their properties, the `ik:PracticeArea`, `ik:CheckMethod` and `ik:CheckResult` schemes,
+  `ik:practice` (from a host in `urn:kernel:topology`) and `ik:practiceSignature`, with
+  `urn:ikigai:shape:practice-*` shapes that refuse a blank node and a statement whose check has
+  no result. `ikigai_vocab::PRACTICE_REQUEST` reserves `urn:host:practice`, and
+  `PRACTICE_PREFIX` with `practice_iri` and its siblings the `urn:iki:practice:host:{host}`
+  family. Additive: no existing term, shape or name changes. Public at `/ns` only after a
+  vocab publish and a `/ns` deploy.
 
 - **`Invocation::nothing_written()`** (ledger #4064, from the Sink idempotency research). A
   dispatched `Sink` or `Delete` cuts its target's thread even when it changed nothing, so a

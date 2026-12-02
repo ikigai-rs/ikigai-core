@@ -9,9 +9,19 @@ members = ["crates/*"]
 # compiles changes: `MemoryContentStore::put` and `put_replay` are read by root alone, and so is a
 # hold under a capability naming no principal. A door holding a caller's content moves to
 # `put_for` or `put_replay_for`, under a capability that names the caller.
+# 0.5.7: clean reuse ON by default (ledger #4598): a clean cached answer is served at any depth within
+# the budget; `with_clean_reuse(false)` keeps the old rule. A default change, no API change.
+# 0.5.6: Source append-only contract in Meta and the catalog (ledger #4589); a thread-set union is
+# answered from containment witnesses when they know it, so an accumulator is no longer quadratic
+# (ledger #4591). Additive.
+# 0.5.5: `Description::delegations`, a module's fixed delegation grant stated in Meta and the catalog
+# (ledger #4163), with five vocabulary terms. Additive.
+# 0.5.4: golden-thread sets are shared, not copied, and an entry is judged by its last-cut sequence
+# (ledger #4581); `Kernel::with_clean_reuse`, off by default. Additive.
+# 0.5.3: `ikigai_vocab::practices`, the PracticeSet renderer (ledger #4562). Additive.
 # 0.5.2: sub-request delegation for statically enumerated grants (ledger #3769). Additive.
 # 0.5.1: `Invocation::optional_arg` and `optional_str` (ledger #4370). Additive.
-version = "0.5.2"
+version = "0.5.8"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Brian Sletten <brian.sletten@gmail.com>"]

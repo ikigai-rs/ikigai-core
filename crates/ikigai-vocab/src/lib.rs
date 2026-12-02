@@ -46,11 +46,68 @@ pub const SHAPES: &str = include_str!("shapes.ttl");
 /// JSON/YAML that lifts to the same RDF.
 pub const CONTEXT: &str = include_str!("context.jsonld");
 
+pub mod practices;
+
 /// The conventional IRI the vocabulary is bound to by [`space`].
 pub const VOCAB_IRI: &str = "urn:ikigai:vocab";
 
 /// The name [`space`] claims: `urn:iki:space:vocab`.
 pub const SPACE_ID: &str = "urn:iki:space:vocab";
+
+/// The request name a host serves its published practices at (docs/design/host-practices.md,
+/// ledger #4561): a Source answering the current [`practice_version_iri`], readable with no
+/// capability. Reserved here; no endpoint in core binds it.
+pub const PRACTICE_REQUEST: &str = "urn:host:practice";
+
+/// The family a host's practices are named under, born under the `urn:iki:` root:
+///
+/// ```text
+/// urn:iki:practice:host:{host}                                       across versions
+/// urn:iki:practice:host:{host}:version:{n}                           one ik:PracticeSet
+/// urn:iki:practice:host:{host}:version:{n}:signature                 urn:sign:sign over it
+/// urn:iki:practice:host:{host}:version:{n}:statement:id:{id}         one ik:PracticeStatement
+/// urn:iki:practice:host:{host}:version:{n}:statement:id:{id}:check   its ik:PracticeCheck
+/// ```
+///
+/// `urn:iki:practice:host:{host}` is also the thread a host cuts when its configuration
+/// changes or a check reruns. `urn:kernel:topology` links a host to it with `ik:practice`.
+pub const PRACTICE_PREFIX: &str = "urn:iki:practice:host:";
+
+/// One segment of the practice family: a name ([`ikigai_core::encode_name`]) with `:` also
+/// encoded, so a host name or statement id cannot reach into the family's own keys
+/// (`a:version:9` is one host, not host `a` at version 9). Injective: `%` is already `%25`.
+fn practice_segment(s: &str) -> String {
+    name_fragment(s).replace(':', "%3A")
+}
+
+/// `urn:iki:practice:host:{host}`: a host's practices across versions.
+pub fn practice_iri(host: &str) -> String {
+    format!("{PRACTICE_PREFIX}{}", practice_segment(host))
+}
+
+/// `urn:iki:practice:host:{host}:version:{n}`: one version, an `ik:PracticeSet`.
+pub fn practice_version_iri(host: &str, version: u64) -> String {
+    format!("{}:version:{version}", practice_iri(host))
+}
+
+/// `…:version:{n}:signature`: the version's signature, `urn:sign:sign` over its Turtle.
+pub fn practice_signature_iri(host: &str, version: u64) -> String {
+    format!("{}:signature", practice_version_iri(host, version))
+}
+
+/// `…:version:{n}:statement:id:{id}`: one statement, `{id}` stable across versions.
+pub fn practice_statement_iri(host: &str, version: u64, id: &str) -> String {
+    format!(
+        "{}:statement:id:{}",
+        practice_version_iri(host, version),
+        practice_segment(id)
+    )
+}
+
+/// `…:version:{n}:statement:id:{id}:check`: that statement's check.
+pub fn practice_check_iri(host: &str, version: u64, id: &str) -> String {
+    format!("{}:check", practice_statement_iri(host, version, id))
+}
 
 /// The plan IRI scheme — the one place it is coded, so the engine that emits a plan, the
 /// validator that reads one, and the fixtures that pin the shape agree on every IRI.
@@ -615,6 +672,27 @@ pub fn to_turtle(description: &Description) -> String {
         predicates.push(format!("ik:group <{iri}>"));
         extra_nodes.push(statement);
     }
+    // The host's fixed grants (ledger #4163): authority the endpoint acts under that its
+    // caller does not hold, one ik:Delegation node per door, skolemized under the endpoint
+    // by the door's name. ik:replacesCallerCapability is always written, so the graph
+    // states the rule rather than leaving a reader to know it.
+    for delegation in &description.delegations {
+        let node_iri = format!(
+            "{endpoint_iri}:delegation:{}",
+            name_fragment(&delegation.door)
+        );
+        predicates.push(format!("ik:actsUnder <{node_iri}>"));
+        let mut preds = vec![
+            "a ik:Delegation".to_string(),
+            format!("ik:delegatedAt {}", iri_term(&delegation.door)),
+            format!("ik:delegationPrefix {}", lit(&delegation.prefix)),
+        ];
+        for scope in &delegation.scopes {
+            preds.push(format!("ik:scope {}", cap_term(scope)));
+        }
+        preds.push("ik:replacesCallerCapability true".to_string());
+        extra_nodes.push(format!("<{node_iri}> {} .", preds.join(" ;\n    ")));
+    }
 
     // The per-verb ACTION view — the unit of selection. One ik:Action node per
     // non-Meta verb, normalized from either authoring form (explicit ActionSpec
@@ -645,6 +723,9 @@ pub fn to_turtle(description: &Description) -> String {
         }
         for class in action.failures.classes().unwrap_or_default() {
             preds.push(format!("ik:mayFail {}", failure_class_term(*class)));
+        }
+        if action.verb == ikigai_core::Verb::Source && action.append_only {
+            preds.push("ik:sourceAppendOnly true".to_string());
         }
         if action.existence_sensitive {
             preds.push("ik:existenceSensitive true".to_string());
@@ -755,6 +836,13 @@ pub fn to_text(description: &Description) -> String {
         let verbs: Vec<&str> = description.verbs.iter().map(|v| verb_name(*v)).collect();
         s.push_str(&format!("verbs: {}\n", verbs.join(", ")));
     }
+    if description
+        .action_specs()
+        .iter()
+        .any(|a| a.verb == ikigai_core::Verb::Source && a.append_only)
+    {
+        s.push_str("source history: append-only\n");
+    }
     for input in &description.inputs {
         let opt = if input.required { "" } else { " (optional)" };
         s.push_str(&format!(
@@ -779,6 +867,14 @@ pub fn to_text(description: &Description) -> String {
     }
     if !description.outputs.is_empty() {
         s.push_str(&format!("outputs: {}\n", description.outputs.join(", ")));
+    }
+    for delegation in &description.delegations {
+        s.push_str(&format!(
+            "acts under a host grant at {}: {}; each sub-request it issues under the grant \
+             runs with these scopes instead of the caller's capability\n",
+            delegation.door,
+            delegation.scopes.join(", ")
+        ));
     }
     if let Some(t) = description.transreption() {
         let lossy = if t.lossless { "" } else { " (lossy)" };

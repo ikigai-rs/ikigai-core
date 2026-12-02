@@ -1106,6 +1106,14 @@ pub struct ActionSpec {
     /// states nothing keeps its contract IRI.
     #[serde(default, skip_serializing_if = "Failures::is_unstated")]
     pub failures: Failures,
+    /// The Source retains history once exposed, unchanged and available for the lifetime of
+    /// this contract; corrections are new facts. The source documents its time semantics:
+    /// late or backdated facts are possible, and append-only alone does not make a timestamp
+    /// filter correct. Only the endpoint's `describe()` or the host binding it and its backing
+    /// data may assert this, never a caller, context, or lens. False means not established,
+    /// not known mutable. Explicit actions replace the flat declaration for their verb.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub append_only: bool,
     /// Whether this verb treats the resource's EXISTENCE as sensitive (ledger #2176, UX
     /// record D28): see [`Description::existence_sensitive`]. Like `requires`, it REPLACES
     /// the description's flat flag for this verb. Omitted from serialized output when
@@ -1145,10 +1153,17 @@ impl ActionSpec {
             arguments: Arguments::Closed,
             output_from: None,
             failures: Failures::Unstated,
+            append_only: false,
             existence_sensitive: false,
             resend: None,
             resend_window_secs: None,
         }
+    }
+
+    /// Declare the Source history commitment described by [`Self::append_only`].
+    pub fn append_only(mut self) -> Self {
+        self.append_only = true;
+        self
     }
 
     /// Publish how long a keyed resend is remembered (builder, ledger #4056): a repeat under
@@ -1563,6 +1578,45 @@ pub struct Description {
     /// says the resource exists. Omitted from serialized output when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub existence_sensitive: bool,
+    /// Flat Source history commitment; see [`ActionSpec::append_only`]. Only the endpoint
+    /// or its binding host may assert it. False means not established, not known mutable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub append_only: bool,
+    /// The fixed grants the host gave this endpoint (ledger #4163): each one a door the
+    /// host enumerated with [`Kernel::with_grants`](crate::Kernel::with_grants), so that
+    /// a sub-request the endpoint issues there with
+    /// [`Invocation::issue_granted`](crate::Invocation::issue_granted) runs under the
+    /// grant's scopes and NOT under its caller's capability. Said here because that is
+    /// authority a caller does not hold, and a reader of the description would otherwise
+    /// not see it.
+    ///
+    /// **Set by the kernel, never by an endpoint**: the kernel replaces whatever
+    /// `describe()` put here with what its grant table gives, in a `Meta` answer (the one
+    /// grant given to the door asked, if any) and in `urn:kernel:catalog` (every door of
+    /// the endpoint that was given one). A description read from `describe()` directly
+    /// carries none. Omitted from serialized output when empty, so a kernel with no grants
+    /// serves the same JSON as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegations: Vec<Delegation>,
+}
+
+/// One fixed grant the host gave an endpoint at one door
+/// ([`Description::delegations`], ledger #4163).
+///
+/// The grant **replaces** the caller's capability for each sub-request the endpoint issues
+/// under it ([`Invocation::issue_granted`](crate::Invocation::issue_granted)), for that
+/// hop only: the endpoint the hop reaches gets its own grant or none. It is never wider
+/// than the capability of the host that declared it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Delegation {
+    /// The door the grant was given to: the exact name the host's root bound the endpoint
+    /// at when the grant table was built. It identifies which endpoint acts under it.
+    pub door: String,
+    /// The host-declared target prefix that selected the door, which names the delegation
+    /// on the trace ([`GRANTED_NOTE`](crate::GRANTED_NOTE)).
+    pub prefix: String,
+    /// The capability scopes the grant holds: what a delegated sub-request may do.
+    pub scopes: Vec<String>,
 }
 
 // Every field but `contract_caching`, which is cache policy, not contract (see the field).
@@ -1588,6 +1642,8 @@ impl PartialEq for Description {
             failures,
             contract_caching: _,
             existence_sensitive,
+            append_only,
+            delegations,
         } = self;
         *id == other.id
             && *title == other.title
@@ -1604,7 +1660,9 @@ impl PartialEq for Description {
             && *arguments == other.arguments
             && *output_from == other.output_from
             && *failures == other.failures
+            && *append_only == other.append_only
             && *existence_sensitive == other.existence_sensitive
+            && *delegations == other.delegations
     }
 }
 
@@ -1821,6 +1879,12 @@ impl Description {
         }
     }
 
+    /// Declare the flat Source history commitment; see [`ActionSpec::append_only`].
+    pub fn append_only(mut self) -> Self {
+        self.append_only = true;
+        self
+    }
+
     /// Set the title (builder).
     pub fn title(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
@@ -2026,6 +2090,7 @@ impl Description {
                         arguments: self.arguments.clone(),
                         output_from: self.output_from.clone(),
                         failures: self.failures.clone(),
+                        append_only: *verb == Verb::Source && self.append_only,
                         existence_sensitive: self.existence_sensitive,
                         resend: None,
                         resend_window_secs: None,

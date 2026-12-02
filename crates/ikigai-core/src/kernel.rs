@@ -847,6 +847,10 @@ pub struct Kernel {
     /// [`with_max_depth`](Self::with_max_depth) for what it does and does not
     /// bound.
     max_depth: u32,
+    /// Whether a CLEAN cached answer is reused at any depth within the budget, not only
+    /// where its depth consumed still fits (ledger #4581); see
+    /// [`with_clean_reuse`](Self::with_clean_reuse). On by default since 0.5.7.
+    clean_reuse: bool,
     /// The longest a failure with a stated expiry is cached for (ledger #2657); see
     /// [`with_failure_ceiling`](Self::with_failure_ceiling).
     failure_ceiling: std::time::Duration,
@@ -2101,6 +2105,7 @@ impl Kernel {
             aliases: None,
             subclass_closure: BTreeMap::new(),
             max_depth: DEFAULT_MAX_DEPTH,
+            clean_reuse: true,
             failure_ceiling: DEFAULT_FAILURE_CEILING,
             retry: None,
             memory: crate::run::MemoryLimits::default(),
@@ -2388,14 +2393,7 @@ impl Kernel {
         self.grants
             .entries()
             .iter()
-            .map(|grant| {
-                let scopes = grant
-                    .capability()
-                    .scopes()
-                    .map(|held| held.iter().cloned().collect())
-                    .unwrap_or_default();
-                (grant.prefix().to_string(), scopes)
-            })
+            .map(|grant| (grant.prefix().to_string(), grant.scopes()))
             .collect()
     }
 
@@ -2405,13 +2403,9 @@ impl Kernel {
     /// where it is enforced. `None` for any other name under a grant's prefix: a template or
     /// fallback binding, a mounted peer, or a door added after the table was built.
     pub fn grant_for(&self, target: &Iri) -> Option<Vec<String>> {
-        self.grants.at_door(target.as_str()).map(|grant| {
-            grant
-                .capability()
-                .scopes()
-                .map(|held| held.iter().cloned().collect())
-                .unwrap_or_default()
-        })
+        self.grants
+            .at_door(target.as_str())
+            .map(|grant| grant.scopes())
     }
 
     /// The grant an endpoint resolved at the canonical `target` runs with (ledger #3769).
@@ -3008,6 +3002,12 @@ impl Kernel {
     /// that swallows one and returns a cacheable fallback is forced uncacheable,
     /// so a refusal at the bound is never served to a shallower request.
     ///
+    /// A cached answer records the depth its computation consumed, δ (ledger #3792). By
+    /// default a CLEAN answer (one whose computation met no depth refusal) is served at any
+    /// depth within the budget; with [`with_clean_reuse`](Self::with_clean_reuse) off, an
+    /// answer is served at depth `n` only where `n + δ ≤ max_depth`, so a warm cache needs
+    /// the same budget a cold evaluation does.
+    ///
     /// ```
     /// use std::sync::Arc;
     /// use futures::executor::block_on;
@@ -3035,6 +3035,84 @@ impl Kernel {
     /// ```
     pub fn with_max_depth(mut self, max_depth: u32) -> Self {
         self.max_depth = max_depth;
+        self
+    }
+
+    /// Reuse a **clean** cached answer at any depth within the nesting budget (builder;
+    /// ledger #4581). **On by default since 0.5.7** (ledger #4598); `false` restores the rule
+    /// of [`with_max_depth`](Self::with_max_depth) exactly: an entry is served at depth `n`
+    /// only where `n + δ ≤ max_depth`.
+    ///
+    /// An answer is clean when no [`Error::DepthExceeded`] occurred anywhere in its
+    /// computation, including inside the computation of every cached entry it hit, and
+    /// whether or not an endpoint caught the refusal. With this on:
+    ///
+    /// - a clean entry is served at any depth `n ≤ max_depth`;
+    /// - an entry that is not clean is served only at the depth it was computed at;
+    /// - the budget check still comes first: a request deeper than `max_depth` is refused
+    ///   before the cache is consulted, so no stack goes deeper than the budget.
+    ///
+    /// So a warm cache can answer a request that a cold evaluation at the same budget
+    /// would refuse. The budget a chain needs drops to the depth of what is not yet
+    /// cached. δ is still recorded; it stays the depth a cold evaluation would need.
+    ///
+    /// What a reused answer is: the answer a fresh evaluation gives once it has enough
+    /// depth, never a different one. Depth decides whether an answer is produced, never
+    /// what it is. That holds across requests, cuts and evictions, under the kernel's
+    /// contract that an endpoint uses its scope only by issuing requests into it.
+    ///
+    /// ⚠ **An endpoint that CATCHES a depth refusal can answer differently depending on what
+    /// is cached.** A template fallback, a Lisp handler or any code that turns an `Err` into
+    /// an answer catches a `DepthExceeded` like any other error. Cold, it takes its
+    /// fallback; warm, the name it reads may be a clean hit, and it answers with the real
+    /// value. Neither answer is stale and neither is a wrong value for any resource, but
+    /// the warm one is not the answer a cold evaluation at the same budget gives. Such an
+    /// answer is never stored (it is uncacheable, R4.5), so the variation never outlives
+    /// the request (`tests/clean_reuse.rs`). A host whose endpoints branch on a depth
+    /// refusal and need the cold answer turns this off.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use futures::executor::block_on;
+    /// use ikigai_core::{
+    ///     AsyncFnEndpoint, Capability, EndpointSpace, Error, Iri, Kernel, ReprType,
+    ///     Representation, Request, UriTemplate, Verb,
+    /// };
+    ///
+    /// // `urn:chain:{n}` sources `urn:chain:{n-1}`, down to a leaf at 0: δ = n.
+    /// let level = || AsyncFnEndpoint::new("level", |inv| {
+    ///     let n: u32 = inv.bindings.get("n").unwrap().parse().unwrap();
+    ///     Box::pin(async move {
+    ///         if n == 0 {
+    ///             return Ok(Representation::new(ReprType::new("text/plain"), b"leaf".to_vec()).cacheable());
+    ///         }
+    ///         let below = Iri::parse(format!("urn:chain:{}", n - 1)).unwrap();
+    ///         Ok(inv.source(&below).await?.cacheable())
+    ///     })
+    /// });
+    /// let build = |clean_reuse: bool| {
+    ///     let space = EndpointSpace::new().bind(UriTemplate::parse("urn:chain:{n}").unwrap(), level());
+    ///     Kernel::new(Arc::new(space)).with_max_depth(2).with_clean_reuse(clean_reuse)
+    /// };
+    /// let source = |kernel: &Kernel, n: u32| {
+    ///     let target = Iri::parse(format!("urn:chain:{n}")).unwrap();
+    ///     block_on(kernel.issue(Request::new(Verb::Source, target), &Capability::root()))
+    /// };
+    /// // Built level by level, each request computes one level over a hit on the one below.
+    /// let reusing = build(true);
+    /// for n in 0..=10 {
+    ///     assert!(source(&reusing, n).is_ok());
+    /// }
+    /// // Off: level 3's hit on level 2 (δ = 2) at depth 1 does not fit a budget of 2, and
+    /// // the cold evaluation below it is refused.
+    /// let fitting = build(false);
+    /// for n in 0..=2 {
+    ///     assert!(source(&fitting, n).is_ok());
+    /// }
+    /// assert!(matches!(source(&fitting, 3), Err(Error::DepthExceeded { .. })));
+    /// ```
+    pub fn with_clean_reuse(mut self, clean_reuse: bool) -> Self {
+        self.clean_reuse = clean_reuse;
         self
     }
 
@@ -3424,8 +3502,14 @@ impl Kernel {
         // ★ A HIT ONLY WHERE IT FITS (ledger #3792): the budget left at this depth must
         // cover the depth the stored computation consumed, or a fresh evaluation would be
         // refused below and the entry is a miss here. Checked before this function is
-        // reached: `depth <= max_depth`.
-        let room = self.max_depth.saturating_sub(depth);
+        // reached: `depth <= max_depth`. With clean reuse on (ledger #4581), a CLEAN entry
+        // is served at any depth instead, and one that is not clean only at the depth it
+        // was computed at (`Admit`).
+        let admit = crate::cache::Admit {
+            room: self.max_depth.saturating_sub(depth),
+            at: depth,
+            clean_reuse: self.clean_reuse,
+        };
         let Hit {
             trace,
             request,
@@ -3448,7 +3532,7 @@ impl Kernel {
             })
         };
         if self.cache.has_failures() {
-            if let Some(cached) = self.cache.get_failure(&key, started, incoming, room) {
+            if let Some(cached) = self.cache.get_failure(&key, started, incoming, admit) {
                 if trace.is_some() {
                     let mut notes = vec![
                         (FAILED_NOTE.to_string(), cached.error.kind().to_string()),
@@ -3469,18 +3553,21 @@ impl Kernel {
                         threads: cached.threads,
                         failure_until: Some(cached.until),
                         reach: depth + cached.consumed,
+                        clean: cached.clean,
                     };
                 }
                 return Some(Err(cached.error));
             }
         }
-        let (cached, consumed, stored_row) = self
+        let (cached, consumed, stored_row, clean) = self
             .cache
-            .get_or_offer(&key, started, buffer, incoming, offer, room)?;
+            .get_or_offer(&key, started, buffer, incoming, offer, admit)?;
         // A hit at depth `d` for an entry that consumed δ reaches `d + δ`: what the
-        // issuing invocation's own δ counts (ledger #3792).
+        // issuing invocation's own δ counts (ledger #3792). And it is clean exactly when
+        // the stored computation was (ledger #4581).
         if let Some(failed) = failed {
             failed.reach = depth + consumed;
+            failed.clean = clean;
         }
         // A stored `Replay` is collected by a buffer caller under the run's pool,
         // admitted here only for such a hit: a buffer hit admits nothing.
@@ -3531,7 +3618,11 @@ impl Kernel {
                 &depended,
                 taken,
                 incoming,
-                depended.reach.saturating_sub(invocation.depth()),
+                crate::cache::DepthFacts {
+                    consumed: depended.reach.saturating_sub(invocation.depth()),
+                    at: invocation.depth(),
+                    clean: depended.clean,
+                },
                 row,
             );
         }
@@ -3557,7 +3648,7 @@ impl Kernel {
         depended: &Dependencies,
         taken: crate::cache::CutSnapshot,
         incoming: Option<&Provenance>,
-        consumed: u32,
+        depth: crate::cache::DepthFacts,
         row: u32,
     ) -> Option<Time> {
         let stated = stated?;
@@ -3610,7 +3701,7 @@ impl Kernel {
                 &threads,
                 taken,
                 incoming,
-                consumed,
+                depth,
                 row,
             )
             .ok()?;
@@ -4706,6 +4797,7 @@ impl Kernel {
     fn meta_answering<'a>(
         &'a self,
         endpoint: &'a Arc<dyn Endpoint>,
+        delegated: Option<Arc<crate::grant::Grant>>,
         request: &'a Request,
         bindings: &'a Bindings,
         capability: &'a Capability,
@@ -4718,6 +4810,7 @@ impl Kernel {
         run: &'a crate::run::IssueContext,
         pool: &'a mut Option<crate::MemoryBudget>,
         reach: &'a mut u32,
+        clean: &'a mut bool,
     ) -> MetaAnswering<'a> {
         Box::pin(async move {
             // Selection-driven Meta: the renderer emits the endpoint's description in its
@@ -4739,7 +4832,14 @@ impl Kernel {
             // C6). Resolving it in the request's chain instead described the root's binding
             // of a name a level shadows, while a `Source` through the view reached the
             // level's (ledger #3867).
-            let description = self.meta_description(endpoint, &resolved_scope, capability);
+            let mut description = self.meta_description(endpoint, &resolved_scope, capability);
+            // ★ AUTHORITY THE CALLER DOES NOT HOLD IS STATED (ledger #4163): the fixed grant
+            // the host gave this door, which replaces the caller's capability on each
+            // sub-request the endpoint issues under it. Only the kernel says this, so
+            // whatever `describe()` put here is replaced.
+            description.delegations = delegated
+                .map(|grant| vec![grant.delegation(request.target.as_str())])
+                .unwrap_or_default();
             let target = meta_target(request);
             let policy = meta_policy(request)?;
             let rendered = match renderer.render(&description, &target) {
@@ -4764,6 +4864,7 @@ impl Kernel {
                         .transrept_meta(&description, &target, &policy, &invocation)
                         .await?;
                     *reach = invocation.reach();
+                    *clean = invocation.is_clean();
                     rendered
                 }
             };
@@ -4878,8 +4979,7 @@ impl Kernel {
                 }
             };
         let representation = if let Some(incoming) = &incoming {
-            let mut threads = representation.threads().clone();
-            threads.extend(incoming.threads.iter().cloned());
+            let threads = representation.thread_set().with_names(&incoming.threads);
             let expiry = representation.expiry.most_restrictive(incoming.expiry);
             representation.with_expiry(expiry).with_threads(threads)
         } else {
@@ -4904,8 +5004,9 @@ impl Kernel {
                 taken,
                 self.elapsed_since(started),
                 incoming.as_ref(),
-                // A kernel operation issues no sub-request: it consumes no depth.
-                0,
+                // A kernel operation issues no sub-request: it consumes no depth, and
+                // nothing in it can be refused for depth.
+                crate::cache::DepthFacts::ISSUED_NOTHING,
                 // Nor is it a constraint: introspection, not throughput.
                 crate::constraint::NO_ROW,
             ) {
@@ -5453,10 +5554,20 @@ impl Kernel {
         // The deepest level this computation reached, absolute (ledger #3792): its own
         // depth, raised by every sub-request it issued, a hit counting its entry's δ.
         let mut reach = depth;
+        // Whether no depth refusal occurred anywhere in this computation (ledger #4581).
+        let mut clean = true;
         let mut nothing_written = false;
         let representation = if request.verb == Verb::Meta {
             self.meta_answering(
                 &resolved.endpoint,
+                // The grant an invocation here would run under (ledger #4163), by the very
+                // rule dispatch uses below, so the description states what a `Source`
+                // would act under and nothing else.
+                if confined_hit || self.grants.is_empty() {
+                    None
+                } else {
+                    self.grant_at(&request.target, probed_as.as_ref(), answering.as_ref())
+                },
                 &request,
                 &bindings,
                 capability,
@@ -5469,6 +5580,7 @@ impl Kernel {
                 &run,
                 &mut pool,
                 &mut reach,
+                &mut clean,
             )
             .await?
         } else {
@@ -5524,6 +5636,7 @@ impl Kernel {
             let representation = match endpoint.invoke_body(&invocation).await {
                 Ok(representation) => {
                     reach = invocation.reach();
+                    clean = invocation.is_clean();
                     representation
                 }
                 // ★ A FAILURE CARRIES ITS DEPENDENCIES (ledger #611). What this
@@ -5633,8 +5746,12 @@ impl Kernel {
             // Golden threads propagate too: the result depends on its own declared
             // threads plus those of every sub-resource it resolved, so cutting any
             // of them invalidates this composite.
-            let mut threads = representation.threads().clone();
-            threads.extend(invocation.dependency_threads());
+            //
+            // Shared, not copied (ledger #4581): a composite over one sub-request holds that
+            // child's set, and the union below and the target name each cost O(log S).
+            let mut threads = representation
+                .thread_set()
+                .union(&invocation.dependency_threads());
             // ★ THE DUAL OF THE AUTO-CUT. A cacheable answer to `Source` or `Exists`
             // hangs from the thread named after its own CANONICAL target — the very
             // name the mutating-verb cut below fires on — whether or not the
@@ -5665,7 +5782,7 @@ impl Kernel {
             // non-empty thread set — and sharing the set behind an `Arc`
             // (`repr.rs`) took all of it back, to 0–10 ns under main.
             if effective != Expiry::Always {
-                threads.insert(Thread::from(request.target.as_str()));
+                threads = threads.with_name(request.target.as_str());
             }
             // …and from the pipe: an upstream stage's provenance folds in the same
             // way, so a transform over a piped input is no more cacheable than that
@@ -5674,7 +5791,7 @@ impl Kernel {
             if let Some(incoming) = &incoming {
                 upstream = incoming.expiry;
                 effective = effective.most_restrictive(incoming.expiry);
-                threads.extend(incoming.threads.iter().cloned());
+                threads = threads.with_names(&incoming.threads);
             }
             // Every cause of an `Always`, not the first: an endpoint that declared
             // none AND joined a volatile source has two things to fix, and naming
@@ -5727,6 +5844,8 @@ impl Kernel {
         // only where `depth + consumed <= max_depth`. An answer of "still valid" to an
         // offer serves the offered computation's body, so it keeps that one's δ too.
         let consumed = (reach - depth).max(offer.as_ref().map_or(0, |offer| offer.consumed));
+        // …and is clean only if the offered computation was too (ledger #4581).
+        let clean = clean && offer.as_ref().is_none_or(|offer| offer.clean);
         // What this computation adds to its totals row (ledger #4096): set below once
         // the store has said whether it kept the answer, and why not.
         let mut tally = crate::constraint::Tally::row(row);
@@ -5771,7 +5890,11 @@ impl Kernel {
                     taken,
                     self.elapsed_since(started),
                     incoming.as_ref(),
-                    consumed,
+                    crate::cache::DepthFacts {
+                        consumed,
+                        at: depth,
+                        clean,
+                    },
                     row,
                 ) {
                     // Remember what the fingerprint meant, for the readout. Off the
@@ -5802,6 +5925,7 @@ impl Kernel {
         // How deep this computation went, for the invocation that issued it (ledger #3792).
         if let Some(failed) = failed {
             failed.reach = reach;
+            failed.clean = clean;
         }
 
         // Computed (not served from cache) — record after the invocation completes.
@@ -6017,6 +6141,8 @@ impl Kernel {
     /// `Kernel::set_root` — who may replace a running kernel's root — sits on the same
     /// trust line as [`Capability::root`] and is its own design question, deliberately
     /// not answered here.
+    ///
+    /// For a host-managed mount, see [Changing what it binds](crate::Threaded#changing-what-it-binds).
     ///
     /// ```
     /// use ikigai_core::{builtins, Capability, EndpointSpace, Exact, Iri, Kernel, Request, Verb};
@@ -6529,6 +6655,8 @@ impl Kernel {
                     .ok_or_else(|| Error::Endpoint("no Meta renderer configured".to_string()))?;
                 let turtle = ReprType::new("text/turtle");
                 let mut described: Vec<Description> = Vec::new();
+                // Each listed description's fixed grants, by position (ledger #4163).
+                let mut granted: Vec<Vec<crate::Delegation>> = Vec::new();
                 // The tightest bound of every contract read, folded BEFORE the dedup: a
                 // description equal to one already listed may still be kept for less
                 // (equality ignores cache policy), and the catalog says what it says.
@@ -6549,11 +6677,25 @@ impl Kernel {
                     // Through the shared probe: a hit on ⊥ is dropped, so a name a
                     // limiter carved out is listed by no catalog (the subtraction
                     // of the reachability algebra, at the face that computes reach).
+                    let delegations = self.delegations_at(&space, &iri);
                     if let Some(resolved) = crate::select::probe(&space, iri) {
                         let description = resolved.endpoint.describe();
                         caching = caching.most_restrictive(description.contract_caching);
-                        if !described.contains(&description) {
-                            described.push(description);
+                        // The endpoint's fixed grants (ledger #4163), kept beside its
+                        // contract rather than in it, so an endpoint given one at each of
+                        // two doors is still one contract, listing both.
+                        let at = match described.iter().position(|d| *d == description) {
+                            Some(at) => at,
+                            None => {
+                                described.push(description);
+                                granted.push(Vec::new());
+                                described.len() - 1
+                            }
+                        };
+                        for delegation in delegations {
+                            if !granted[at].contains(&delegation) {
+                                granted[at].push(delegation);
+                            }
                         }
                     }
                 }
@@ -6564,7 +6706,13 @@ impl Kernel {
                     caching = caching.most_restrictive(entry.description.contract_caching);
                     if !described.contains(&entry.description) {
                         described.push(entry.description);
+                        granted.push(Vec::new());
                     }
+                }
+                // Only the kernel states a delegation: whatever `describe()` put there is
+                // replaced by what the grant table gives.
+                for (description, delegations) in described.iter_mut().zip(granted) {
+                    description.delegations = delegations;
                 }
                 let mut body = String::new();
                 let mut copies: BTreeMap<&str, usize> = BTreeMap::new();
@@ -7177,6 +7325,24 @@ impl Kernel {
                 });
                 Some(crate::forward::project(&forward, own, inner.as_ref()))
             }
+        }
+    }
+
+    /// The fixed grant the host gave the endpoint `space` answers the exact `iri` with, as
+    /// [`Description::delegations`] states it (ledger #4163): the grant given to that door
+    /// AND that endpoint, by the identity rule dispatch uses (`Grants::given`), so a door
+    /// swapped in after the table was built is listed with none. Empty with no grants.
+    fn delegations_at(&self, space: &dyn Space, iri: &Iri) -> Vec<crate::Delegation> {
+        if self.grants.at_door(iri.as_str()).is_none() {
+            return Vec::new();
+        }
+        match space.resolve(&Request::new(Verb::Meta, iri.clone()), &Scope::empty()) {
+            Resolution::Hit(hit) if hit.canonical.is_none() => self
+                .grants
+                .given(iri.as_str(), &hit.endpoint)
+                .map(|grant| vec![grant.delegation(iri.as_str())])
+                .unwrap_or_default(),
+            _ => Vec::new(),
         }
     }
 

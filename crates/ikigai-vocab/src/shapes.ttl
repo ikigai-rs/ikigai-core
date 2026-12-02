@@ -467,6 +467,150 @@
     sh:nodeKind sh:IRI ;
     sh:message "ik:needs names another input node of the same contract" .
 
+# ---- a host's published practices (docs/design/host-practices.md, ledger #4561) -
+# Every version, statement and check is a named IRI, never a blank node, so two answers
+# diff and a reader can cite one statement. Each shape also targets the subjects of the
+# property only its class carries, so an untyped blank node is refused too. A statement
+# is never served without exactly one check carrying exactly one result.
+
+<urn:ikigai:shape:practice-set> a sh:NodeShape ;
+    rdfs:label "PracticeSet" ;
+    rdfs:comment "One version of a host's practices: a named IRI with at least one statement, at most one effective date and at most one signature." ;
+    sh:targetClass ik:PracticeSet ;
+    sh:targetSubjectsOf ik:practiceStatement ;
+    sh:nodeKind sh:IRI ;
+    sh:message "a practice set is a named IRI (urn:iki:practice:host:{host}:version:{n}), never a blank node" ;
+    sh:property <urn:ikigai:shape:practice-set:statement> ,
+                <urn:ikigai:shape:practice-set:effective> ,
+                <urn:ikigai:shape:practice-set:signature> .
+
+<urn:ikigai:shape:practice-set:statement> a sh:PropertyShape ;
+    sh:path ik:practiceStatement ;
+    sh:minCount 1 ;
+    sh:nodeKind sh:IRI ;
+    sh:message "a practice set names at least one statement, each a named IRI" .
+
+<urn:ikigai:shape:practice-set:effective> a sh:PropertyShape ;
+    sh:path ik:practiceEffective ;
+    sh:maxCount 1 ;
+    sh:datatype xsd:date ;
+    sh:message "ik:practiceEffective is at most one xsd:date" .
+
+<urn:ikigai:shape:practice-set:signature> a sh:PropertyShape ;
+    sh:path ik:practiceSignature ;
+    sh:maxCount 1 ;
+    sh:nodeKind sh:IRI ;
+    sh:message "ik:practiceSignature names at most one signature, by IRI" .
+
+<urn:ikigai:shape:practice-statement> a sh:NodeShape ;
+    rdfs:label "PracticeStatement" ;
+    rdfs:comment "One practice: a named IRI in exactly one area, with exactly one check that carries exactly one result." ;
+    sh:targetClass ik:PracticeStatement ;
+    sh:targetSubjectsOf ik:practiceCheck ;
+    sh:targetObjectsOf ik:practiceStatement ;
+    sh:nodeKind sh:IRI ;
+    sh:message "a practice statement is a named IRI (…:version:{n}:statement:id:{id}), never a blank node" ;
+    sh:property <urn:ikigai:shape:practice-statement:check> ,
+                <urn:ikigai:shape:practice-statement:result> ,
+                <urn:ikigai:shape:practice-statement:area> ,
+                <urn:ikigai:shape:practice-statement:subject> .
+
+<urn:ikigai:shape:practice-statement:check> a sh:PropertyShape ;
+    sh:path ik:practiceCheck ;
+    sh:minCount 1 ;
+    sh:maxCount 1 ;
+    sh:nodeKind sh:IRI ;
+    sh:message "a practice statement has exactly one check with a result, a named IRI" .
+
+<urn:ikigai:shape:practice-statement:result> a sh:PropertyShape ;
+    sh:path ( ik:practiceCheck ik:checkResult ) ;
+    sh:minCount 1 ;
+    sh:maxCount 1 ;
+    sh:message "a practice statement has exactly one check with a result: never served without one" .
+
+<urn:ikigai:shape:practice-statement:area> a sh:PropertyShape ;
+    sh:path ik:practiceArea ;
+    sh:minCount 1 ;
+    sh:maxCount 1 ;
+    sh:in ( ik:RetentionArea ik:NonCollectionArea ik:AttributionArea ik:KeyArea ik:RevocationArea ik:DisclosureArea ) ;
+    sh:message "a practice statement is in exactly one ik:PracticeArea" .
+
+<urn:ikigai:shape:practice-statement:subject> a sh:PropertyShape ;
+    sh:path ik:practiceSubject ;
+    sh:maxCount 1 ;
+    sh:datatype xsd:string ;
+    sh:message "ik:practiceSubject is at most one string" .
+
+<urn:ikigai:shape:practice-check> a sh:NodeShape ;
+    rdfs:label "PracticeCheck" ;
+    rdfs:comment "How a statement is confirmed: a named IRI with exactly one result; a Pass or Fail also has a summary and a date." ;
+    sh:targetClass ik:PracticeCheck ;
+    sh:targetSubjectsOf ik:checkResult ;
+    sh:targetObjectsOf ik:practiceCheck ;
+    sh:nodeKind sh:IRI ;
+    sh:message "a practice check is a named IRI (…:statement:id:{id}:check), never a blank node" ;
+    sh:property <urn:ikigai:shape:practice-check:result> ,
+                <urn:ikigai:shape:practice-check:method> ,
+                <urn:ikigai:shape:practice-check:summary> ,
+                <urn:ikigai:shape:practice-check:date> .
+
+<urn:ikigai:shape:practice-check:result> a sh:PropertyShape ;
+    sh:path ik:checkResult ;
+    sh:minCount 1 ;
+    sh:maxCount 1 ;
+    sh:in ( ik:PassResult ik:FailResult ik:BlockedResult ) ;
+    sh:message "a practice check has exactly one result: Pass, Fail or Blocked" .
+
+<urn:ikigai:shape:practice-check:method> a sh:PropertyShape ;
+    sh:path ik:checkMethod ;
+    sh:maxCount 1 ;
+    sh:in ( ik:TestMethod ik:ScanMethod ik:ProbeMethod ik:ReviewMethod ) ;
+    sh:message "ik:checkMethod is at most one ik:CheckMethod" .
+
+<urn:ikigai:shape:practice-check:summary> a sh:PropertyShape ;
+    sh:path ik:checkSummary ;
+    sh:maxCount 1 ;
+    sh:datatype xsd:string ;
+    sh:message "ik:checkSummary is at most one sentence" .
+
+<urn:ikigai:shape:practice-check:date> a sh:PropertyShape ;
+    sh:path ik:checkDate ;
+    sh:maxCount 1 ;
+    sh:datatype xsd:date ;
+    sh:message "ik:checkDate is at most one xsd:date" .
+
+# A Pass or Fail carries a summary and a date; a Blocked may not have run, so needs neither.
+# Core SHACL rather than SPARQL, so a blank focus node is still validated (and refused by
+# the nodeKind above) rather than failing the query.
+<urn:ikigai:shape:practice-check-evidenced> a sh:NodeShape ;
+    rdfs:label "PracticeCheck evidence" ;
+    rdfs:comment "A Pass or Fail check has a summary and a date." ;
+    sh:targetClass ik:PracticeCheck ;
+    sh:targetSubjectsOf ik:checkResult ;
+    sh:targetObjectsOf ik:practiceCheck ;
+    sh:message "a Pass or Fail has a summary and a date" ;
+    sh:or ( <urn:ikigai:shape:practice-check-evidenced:blocked>
+            <urn:ikigai:shape:practice-check-evidenced:dated> ) .
+
+<urn:ikigai:shape:practice-check-evidenced:blocked> a sh:NodeShape ;
+    sh:property <urn:ikigai:shape:practice-check-evidenced:blocked:result> .
+
+<urn:ikigai:shape:practice-check-evidenced:blocked:result> a sh:PropertyShape ;
+    sh:path ik:checkResult ;
+    sh:hasValue ik:BlockedResult .
+
+<urn:ikigai:shape:practice-check-evidenced:dated> a sh:NodeShape ;
+    sh:property <urn:ikigai:shape:practice-check-evidenced:dated:summary> ,
+                <urn:ikigai:shape:practice-check-evidenced:dated:date> .
+
+<urn:ikigai:shape:practice-check-evidenced:dated:summary> a sh:PropertyShape ;
+    sh:path ik:checkSummary ;
+    sh:minCount 1 .
+
+<urn:ikigai:shape:practice-check-evidenced:dated:date> a sh:PropertyShape ;
+    sh:path ik:checkDate ;
+    sh:minCount 1 .
+
 # sh:prefixes target: SHACL-SPARQL resolves the `ik:` prefix in the queries above from
 # these declarations rather than from the Turtle prologue.
 <https://ikigai-rs.dev/ns#> sh:declare <urn:ikigai:shape:prefix:ik> .

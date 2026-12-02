@@ -84,6 +84,7 @@ fn sparql() -> FnEndpoint {
     .with_description(
         Description::new("sparql")
             .verb(Verb::Source)
+            .append_only()
             .input(ArgSpec::new("graph").summary("the graph"))
             .input(ArgSpec::new("query").summary("the query"))
             .input(
@@ -469,4 +470,27 @@ fn an_attached_body_rides_through_a_view_to_a_target_that_reads_it_as_a_body() {
         "the target read its first chunk before the producer ended: nothing was collected at \
          the view ({log:?})"
     );
+}
+
+#[test]
+fn forwarder_reports_the_target_source_history_contract() {
+    let k = kernel();
+    for name in [
+        "urn:example:sparql",
+        "urn:example:count",
+        "urn:example:count-view",
+    ] {
+        let d = meta(&k, name);
+        assert!(
+            d.action_specs()
+                .iter()
+                .any(|a| a.verb == Verb::Source && a.append_only),
+            "{name}"
+        );
+        assert!(d
+            .action_specs()
+            .iter()
+            .all(|a| a.verb == Verb::Source || !a.append_only));
+    }
+    assert!(!meta(&k, "urn:example:shout").action_specs()[0].append_only);
 }

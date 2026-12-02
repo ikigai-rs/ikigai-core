@@ -303,13 +303,13 @@ bullets = [
 [[file.note]]
 anchor = "pub struct CutSnapshot"
 bullets = [
-  "Taken before a request invokes anything. Pinning an entry's threads to the generations read AFTER the invocation returns files a representation built from pre-cut state as valid against the very cut that should have invalidated it — silently, and until some later cut.",
+  "Taken before a request invokes anything. Judging an entry valid from the cut sequence read AFTER the invocation returns files a representation built from pre-cut state as valid against the very cut that should have invalidated it — silently, and until some later cut.",
   "The check is per-thread, not global: only a cut to a thread this result depends on declines the store, so a busy host writing elsewhere does not stop expensive results from ever being cached.",
 ]
 [[file.note]]
-anchor = "fn sweep_generations"
+anchor = "fn sweep_last_cuts"
 bullets = [
-  "The generation map is keyed by thread NAME, and a name can derive from caller input — the same exhaustion vector as the entry map with a different key. Forgetting is safe exactly when nothing pins the thread: a generation is only ever compared against an entry's pin.",
+  "The last-cut map is keyed by thread, and a thread name can derive from caller input — the same exhaustion vector as the entry map with a different key. Forgetting is safe exactly when no set holds the thread: every set holds a handle on each member, so a handle only this map holds belongs to no entry, no in-flight request and no held representation.",
 ]
 
 # --------------------------------------------------------------- ikigai-vocab

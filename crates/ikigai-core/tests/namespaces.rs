@@ -43,6 +43,11 @@ const REAL: &[&str] = &[
     // the name a configuration-free module space claims, `urn:iki:space:<module>`.
     // Nothing used it before; no space in core or vocab claims one yet.
     "space",
+    // BORN here, RESERVED — ikigai-vocab's `PRACTICE_PREFIX` (ledger #4561): a host's
+    // published practices, `urn:iki:practice:host:{host}` (with `:version:{n}`,
+    // `:statement:id:{id}`, `:check`, `:signature`), served at the request name
+    // `urn:host:practice`. Reserved with the vocabulary; no endpoint binds it yet.
+    "practice",
 ];
 
 /// Every `urn:iki:<name>` occurrence in `text`, with its line number.
