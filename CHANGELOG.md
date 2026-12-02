@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Changed
+
+- **Live clock reads are cache dependencies** (ledger #4680). This is a behavior change.
+  When an endpoint reads world time through `Invocation::now()` from a clock not fixed
+  at the keyed corridor instant, it and any composite built on its answer are recomputed
+  on every read, even if the endpoint declares the result cacheable. The uncached trace
+  note and `urn:kernel:uncached` say "read the live clock". Use `pinned_now()` for cacheable
+  as-of data and `operational_now()` for timeouts, budgets, and expiry. An attached clock,
+  even a fixed one, is not covered by the key. Readings from a `FixedClock` corridor can
+  still be cached. No persisted data changes.
+
 ### Documentation
 
 - **The stack a nested resolution needs, measured and pinned** (ledger #4670, found moving
@@ -24,7 +35,8 @@
   `Scope::now()` and `clock_pinned()` point to it, and `clock_pinned()`'s example computes from
   `pinned_now()`. `tests/pinned_now.rs` pins the cache consequence. No behavior change: a
   corridor's `now()` still ticks with its clock, and with a `FixedClock` corridor (every one the
-  engine's `as-of=` builds) the two agree.
+  engine's `as-of=` builds) the two agree. The stale-cache behavior documented here
+  was superseded by ledger #4680 above.
 
 ## 0.5.8 (unreleased)
 

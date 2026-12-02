@@ -131,6 +131,8 @@ pub(crate) struct Uncached {
     pub(crate) deps: VolatileDeps,
     /// The piped input the stage folded in was `Always`.
     pub(crate) upstream: bool,
+    /// The invocation read world time not covered by the cache key.
+    pub(crate) live_clock: bool,
     /// The answer's body is a one-shot stream (ledger #2237): it can be read once, so
     /// it is never stored, whatever its expiry says.
     pub(crate) one_shot: bool,
@@ -145,16 +147,19 @@ impl Uncached {
         self.reason.is_none()
             && self.deps.is_empty()
             && !self.upstream
+            && !self.live_clock
             && !self.one_shot
             && self.declined.is_none()
     }
 }
 
+const LIVE_CLOCK: &str = "read the live clock";
+
 /// The kinds of reason a computed answer was not stored, in the order the rendering
 /// lists them: the words `urn:kernel:uncached` already uses, without the names and
 /// deadlines it attaches (`dependency urn:x:clock` is the kind `dependency`). The
 /// constraint totals (`urn:kernel:constraint over=start`) count each kind, never the text.
-pub(crate) const REASON_KINDS: [&str; 12] = [
+pub(crate) const REASON_KINDS: [&str; 13] = [
     "declared",
     "mounted",
     "dependency",
@@ -167,6 +172,7 @@ pub(crate) const REASON_KINDS: [&str; 12] = [
     "expired",
     "cut-in-flight",
     "policy",
+    LIVE_CLOCK,
 ];
 
 impl Uncached {
@@ -195,6 +201,9 @@ impl Uncached {
             Some(Declined::CutInFlight) => 1 << 10,
             Some(Declined::Policy) => 1 << 11,
         };
+        if self.live_clock {
+            mask |= 1 << 12;
+        }
         mask
     }
 }
@@ -243,6 +252,9 @@ impl fmt::Display for Uncached {
             Some(Declined::Expired(at)) => clauses.push(format!("expired {}", at.as_millis())),
             Some(Declined::CutInFlight) => clauses.push("cut-in-flight".to_string()),
             Some(Declined::Policy) => clauses.push("policy".to_string()),
+        }
+        if self.live_clock {
+            clauses.push(LIVE_CLOCK.to_string());
         }
         f.write_str(&clauses.join("; "))
     }

@@ -165,7 +165,10 @@ fn fresh_for_a_minute(calls: &Arc<AtomicU32>) -> FnEndpoint {
     let calls = Arc::clone(calls);
     FnEndpoint::new("a minute", move |inv| {
         calls.fetch_add(1, Ordering::SeqCst);
-        let now = inv.now().expect("a clock");
+        let now = inv
+            .pinned_now()
+            .or_else(|| inv.operational_now())
+            .expect("a clock");
         Ok(text(b"v").cacheable_until(now.plus_millis(MINUTE)))
     })
 }

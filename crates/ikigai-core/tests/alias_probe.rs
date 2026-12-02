@@ -41,7 +41,7 @@ fn http_get(calls: &'static AtomicU32) -> EndpointSpace {
         Exact::new(CANONICAL),
         FnEndpoint::new("get", move |inv: &Invocation<'_>| {
             calls.fetch_add(1, Ordering::SeqCst);
-            let now = inv.now().expect("the kernel has a clock");
+            let now = inv.operational_now().expect("the kernel has a clock");
             Ok(
                 Representation::new(ReprType::new("text/plain"), b"body".to_vec())
                     .cacheable_until(now.plus_millis(120_000)),

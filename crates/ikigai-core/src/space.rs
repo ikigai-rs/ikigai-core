@@ -280,8 +280,9 @@ impl Scope {
     /// 3339>`) shares entries exactly as before. The clock itself is not hashed (an
     /// `Arc<dyn Clock>` has no stable identity), so a clock that MOVES is identified
     /// by the instant it read at injection: two injections a millisecond apart do not
-    /// share, which is sound and caches little. Pin time with a clock that does not
-    /// move ([`FixedClock`](crate::FixedClock)).
+    /// share. A ticking clock also has a different fingerprint than a fixed clock
+    /// pinned at the same instant. Pin time with a clock that does not move
+    /// ([`FixedClock`](crate::FixedClock)) to let endpoints cache readings from it.
     ///
     /// ```
     /// use std::sync::Arc;
@@ -1111,7 +1112,14 @@ impl Chain {
         // The chain's instant, only when a temporal corridor set one (ledger #3869), so
         // a chain without a clock hashes exactly the bytes it hashed before.
         if let Some(instant) = self.instant {
-            crate::hashing::feed_u8(&mut hasher, 4);
+            // A fixed corridor's cached answer must not serve a ticking corridor
+            // that happened to start at the same instant.
+            let tag = if self.clock.as_ref().is_some_and(|clock| clock.is_fixed()) {
+                4
+            } else {
+                5
+            };
+            crate::hashing::feed_u8(&mut hasher, tag);
             hasher.update(&instant.as_millis().to_le_bytes());
         }
         // The level stack, only when there is one — so a chain without levels hashes
