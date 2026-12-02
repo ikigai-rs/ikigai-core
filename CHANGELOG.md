@@ -4,6 +4,16 @@
 
 ### Documentation
 
+- **The stack a nested resolution needs, measured and pinned** (ledger #4670, found moving
+  ikigai-ui to 0.5.7). On a 2 MiB thread, the deepest chain of nested sub-requests that fits
+  is 419 levels in a release build of 0.4.3 and 372 in 0.5.7 and 0.5.8; in a debug build, 68
+  and 62. A debug build therefore does not fit `DEFAULT_MAX_DEPTH` (64) on a tokio worker's
+  default stack, and a stack overflow aborts the process. `Kernel::with_max_depth` now states
+  the stack a host must give its workers (about 5.6 KiB a level in release, about 33 KiB in
+  debug, plus the endpoints' own frames). `tests/nesting_stack.rs` probes the chain in a child
+  process on a 2 MiB thread and pins a floor: 256 levels in release, 48 in debug. No behavior
+  change.
+
 - **A cacheable answer computes from `Invocation::pinned_now()`, never `now()`** (ledger #4551,
   found building `ikigai-store` PR 116, ledger #4286). Under a temporal corridor whose clock
   ticks, `now()` (through `Scope::now()`) reads that clock again on every call, while
