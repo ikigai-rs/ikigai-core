@@ -99,8 +99,8 @@ pub const DYNAMIC_PREFIX: &str = "urn:iki:space:dynamic:";
 ///
 /// Transparent otherwise: its [`entries`](Space::entries) and
 /// [`topology`](Space::topology) are the inner space's, and a hit keeps everything the
-/// inner resolution reported ([`Resolution::map_endpoint`]). A limiter's hit is not
-/// wrapped, because a limiter is never invoked.
+/// inner resolution reported ([`Resolution::map_endpoint`]). A limiter's hit records
+/// the thread like a miss, because a limiter is never invoked.
 ///
 /// # Its name is its own, never the inner space's
 ///
@@ -411,8 +411,10 @@ impl Space for Framed {
 
 /// Wrap a hit or record a miss so the eventual answer hangs from `thread`.
 fn thread_resolution(resolution: Resolution, thread: &Thread) -> Resolution {
-    if matches!(resolution, Resolution::Miss) {
-        // A later space's answer depends on this space not binding the name.
+    if matches!(&resolution, Resolution::Miss)
+        || matches!(&resolution, Resolution::Hit(hit) if hit.endpoint.is_limiter())
+    {
+        // A fall-through or a limited name depends on this space's bindings.
         record_miss(thread);
     }
     resolution.map_endpoint(|endpoint| {
