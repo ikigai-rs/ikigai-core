@@ -15,6 +15,20 @@
 
 ### Internal
 
+- **The cone's shadow compares cuts and dependents, and the cone is measured** (ledger #4681,
+  Steps 3 and 4). `Kernel::with_cone_validity` is still off by default, so nothing a host
+  caches changes. With the doc-hidden shadow on, each cut now compares the entries and cached
+  failures each path says it reached, then every entry's validity. `urn:kernel:dependents` and
+  the listeners' dependents are compared the same way. Hits and stores were compared already.
+  The oracle composition in `tests/thread_sets.rs` now also runs with the cone on, with cuts
+  landing inside evaluations, and with clean reuse set explicitly on and off. A kernel-level
+  test pins that a set another kernel admitted is flattened, so cuts stay per cache. A test
+  counts the sets alive after every entry is evicted. A cone's index rows and stamps are now
+  pruned on an amortized schedule, so dead registrations stay bounded. The benchmark examples
+  take `IKIGAI_CONE=1` to measure with the switch on, and the doc-hidden
+  `Representation::cone_shape`, `Kernel::cone_census` and `Kernel::cone_sets_alive` read
+  what a set holds. No public API or persisted data change.
+
 - **The cone's structure, not yet consulted** (ledger #4681, design §8.2.6). A crate-private
   `cone` module holds dependency sets that point at their children's sets, per-cache stamps,
   a thread index, and a cut that walks its cone. Tests pin conditions 1, 3 and 4 and C4

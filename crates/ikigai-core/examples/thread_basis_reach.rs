@@ -99,6 +99,7 @@ fn kernel() -> Kernel {
     let space = bind(space, "urn:acc:plain:{s}:{n}", accumulator("plain"));
     let space = bind(space, "urn:acc:declaring:{s}:{n}", accumulator("declaring"));
     Kernel::new(Arc::new(space))
+        .with_cone_validity(cone())
         .with_cache_policy(Arc::new(Lru::with_bound(CacheBound::new(64, usize::MAX))))
         .with_max_depth(u32::MAX / 2)
 }
@@ -133,7 +134,16 @@ fn measure(chain: &str, stride: u64, size: u64) -> String {
     per(timed, SAMPLES)
 }
 
+/// Whether the cone decides validity (ledger #4681, Step 4): set `IKIGAI_CONE=1` to measure
+/// with the switch on; unset, today's path, as on main.
+fn cone() -> bool {
+    std::env::var_os("IKIGAI_CONE").is_some()
+}
+
 fn main() {
+    if cone() {
+        println!("cone validity ON (IKIGAI_CONE)\n");
+    }
     let sizes: Vec<u64> = std::env::var("THREAD_BASIS_REACH_SIZES")
         .ok()
         .map(|list| {
