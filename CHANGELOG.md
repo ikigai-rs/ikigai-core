@@ -13,6 +13,14 @@
   even a fixed one, is not covered by the key. Readings from a `FixedClock` corridor can
   still be cached. No persisted data changes.
 
+### Internal
+
+- **The cone's structure, not yet consulted** (ledger #4681, design §8.2.6). A crate-private
+  `cone` module holds dependency sets that point at their children's sets, per-cache stamps,
+  a thread index, and a cut that walks its cone. Tests pin conditions 1, 3 and 4 and C4
+  eviction on the structure. No kernel builds these sets and no cache decision reads them,
+  so nothing a host caches changes. No public API or persisted data change.
+
 ### Documentation
 
 - **Time-bucketed answers** (ledger #4698). Document the exception allowing an
