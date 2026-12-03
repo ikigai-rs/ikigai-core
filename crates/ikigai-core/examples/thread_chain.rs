@@ -74,6 +74,7 @@ fn chain(stored: bool) -> Kernel {
     });
     let space = EndpointSpace::new().bind(UriTemplate::parse("urn:chain:{n}").unwrap(), level);
     let kernel = Kernel::new(Arc::new(space))
+        .with_cone_validity(cone())
         .with_cache_policy(Arc::new(Lru::with_bound(CacheBound::new(64, usize::MAX))));
     if clean_reuse() {
         // A clean hit is served at any depth (ledger #4581), so one level over the hit on
@@ -154,7 +155,16 @@ fn unstored(depth: u64) -> String {
     per(best, u32::try_from(depth + 1).unwrap_or(u32::MAX))
 }
 
+/// Whether the cone decides validity (ledger #4681, Step 4): set `IKIGAI_CONE=1` to measure
+/// with the switch on; unset, today's path, as on main.
+fn cone() -> bool {
+    std::env::var_os("IKIGAI_CONE").is_some()
+}
+
 fn main() {
+    if cone() {
+        println!("cone validity ON (IKIGAI_CONE)\n");
+    }
     let depths: Vec<u64> = std::env::var("THREAD_CHAIN_DEPTHS")
         .ok()
         .map(|list| {

@@ -106,6 +106,7 @@ fn answer(declared: Option<String>) -> Representation {
 
 fn kernel(space: EndpointSpace, bound: usize) -> Kernel {
     Kernel::new(Arc::new(space))
+        .with_cone_validity(cone())
         .with_cache_policy(Arc::new(Lru::with_bound(CacheBound::new(
             bound,
             usize::MAX,
@@ -162,10 +163,10 @@ fn chain(depth: u64) -> Kernel {
 fn by_depth() {
     println!("### chain, by depth\n");
     println!(
-        "| depth | hit | cut, no listener | cut, listener hears all | heap per resident entry |"
+        "| depth | hit | cut, no listener | cut, listener hears all | heap per resident entry | top's cone set (nodes, edges) |"
     );
     println!(
-        "|------:|----:|-----------------:|------------------------:|------------------------:|"
+        "|------:|----:|-----------------:|------------------------:|------------------------:|------------------------------:|"
     );
     for depth in [10u64, 100, 1_000, 4_000] {
         let before = LIVE.load(Ordering::Relaxed);
@@ -173,6 +174,11 @@ fn by_depth() {
         let held = LIVE.load(Ordering::Relaxed) - before;
         let entries = depth + 1;
         let top = format!("urn:chain:{depth}");
+        let shape =
+            block_on(kernel.issue(Request::new(Verb::Source, iri(&top)), &Capability::root()))
+                .expect("the top")
+                .cone_shape()
+                .map_or_else(|| "–".to_string(), |(n, e)| format!("{n}, {e}"));
         let hit: Duration = (0..SAMPLES).map(|_| source(&kernel, &top)).sum();
         // Distinct unrelated names would be cheaper; the leaf is what the cone pays most for.
         let started = Instant::now();
@@ -190,12 +196,15 @@ fn by_depth() {
         let heard = started.elapsed();
         drop(listener);
         println!(
-            "| {depth} | {} | {} | {} | {} B |",
+            "| {depth} | {} | {} | {} | {} B | {shape} |",
             per(hit, SAMPLES),
             per(quiet, SAMPLES),
             per(heard, SAMPLES),
             held / entries as isize,
         );
+        if cone() {
+            println!("<!-- depth {depth}: {:?} -->", kernel.cone_census());
+        }
     }
     println!();
 }
@@ -473,7 +482,16 @@ fn race_check() {
     println!();
 }
 
+/// Whether the cone decides validity (ledger #4681, Step 4): set `IKIGAI_CONE=1` to measure
+/// with the switch on; unset, today's path, as on main.
+fn cone() -> bool {
+    std::env::var_os("IKIGAI_CONE").is_some()
+}
+
 fn main() {
+    if cone() {
+        println!("cone validity ON (IKIGAI_CONE)\n");
+    }
     let worker = std::thread::Builder::new()
         .stack_size(5_000 * STACK_PER_LEVEL)
         .spawn(|| {

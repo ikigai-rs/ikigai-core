@@ -264,3 +264,55 @@ fn the_accessors_name_the_same_closure_on_and_off() {
     }
     finish(&on);
 }
+
+/// Condition 3 at kernel level: the one way a set crosses kernels is an endpoint that
+/// returns another kernel's answer as it is (here `urn:pass:{d}` on kernel `two` hands back
+/// what kernel `one` answered for `urn:r:{d}`, set and all). A set is stamped only by the
+/// cache that admitted it, so `two` flattens the foreign set into one of its own, indexed
+/// in its own cone. Without that, `two`'s cut of the leaf's thread would never reach its
+/// entry (the set's threads are indexed in `one`), and `one`'s cuts would be read against
+/// `two`'s count. So each kernel's cuts reach exactly its own entries.
+#[test]
+fn a_set_another_kernel_admitted_is_flattened_and_cut_only_where_it_is_stored() {
+    let one = Arc::new(cone_kernel(chain_space(&Gate::default())));
+    let upstream = Arc::clone(&one);
+    let two = cone_kernel(EndpointSpace::new().bind(
+        UriTemplate::parse("urn:pass:{d}").unwrap(),
+        AsyncFnEndpoint::new("pass", move |inv| {
+            let one = Arc::clone(&upstream);
+            let d = inv.bindings.get("d").unwrap().to_string();
+            Box::pin(async move {
+                one.issue(source(&format!("urn:r:{d}")), &Capability::root())
+                    .await
+            })
+        }),
+    ));
+    let answer = read(&two, "urn:pass:3");
+    assert!(names(&answer).contains("urn:t:leaf"));
+    assert!(cached(&two, "urn:pass:3"));
+    // Flattened: `two`'s set (its target's name) over ONE leaf of its own holding the
+    // foreign set's whole closure, not over `one`'s chain of four.
+    assert_eq!(answer.cone_shape(), Some((2, 1)));
+    assert_eq!(read(&one, "urn:r:3").cone_shape(), Some((4, 3)));
+
+    one.cut("urn:t:leaf");
+    assert!(!cached(&one, "urn:r:3"));
+    assert!(
+        cached(&two, "urn:pass:3"),
+        "one's cut left two's entry alone"
+    );
+
+    two.cut("urn:t:leaf");
+    assert!(
+        !cached(&two, "urn:pass:3"),
+        "two's own cut of a thread the foreign set added reaches its entry"
+    );
+
+    read(&one, "urn:r:3");
+    read(&two, "urn:pass:3");
+    two.cut("urn:r:0");
+    assert!(cached(&one, "urn:r:3"), "two's cut left one's entry alone");
+    assert!(!cached(&two, "urn:pass:3"));
+    finish(&one);
+    finish(&two);
+}

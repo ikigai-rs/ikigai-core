@@ -1424,6 +1424,11 @@ impl ReprCache {
         self.state.lock().expect("cache lock").cone.owns(set)
     }
 
+    /// What this cache's cone holds ([`Cone::census`]).
+    pub(crate) fn cone_census(&self) -> crate::cone::ConeCensus {
+        self.state.lock().expect("cache lock").cone.census()
+    }
+
     /// Every disagreement the shadow found between the cone and today's path.
     pub(crate) fn cone_disagreements(&self) -> Vec<String> {
         let state = self.state.lock().expect("cache lock");
@@ -1985,6 +1990,7 @@ impl ReprCache {
         let (seq, _, _) = state.record_cut(thread.clone());
         if state.cone_on {
             state.cone.cut_to(seq, [&thread]);
+            state.shadow_cut(&thread, seq);
         }
         // Published last: a snapshot that sees this value has seen the record above.
         self.cut_seq.store(seq, Ordering::Release);
@@ -2007,6 +2013,7 @@ impl ReprCache {
         let (seq, handle, previous) = state.record_cut(thread.clone());
         if state.cone_on {
             state.cone.cut_to(seq, [&thread]);
+            state.shadow_cut(&thread, seq);
         }
         self.cut_seq.store(seq, Ordering::Release);
         // Judged against the thread's PREVIOUS cut: `record_cut` just replaced it.
@@ -2120,6 +2127,10 @@ impl ReprCache {
     /// recomputed on its next read whatever happens to `thread`, so a cut changes
     /// nothing for it and it is not listed. Read-only.
     pub(crate) fn dependents_at(&self, thread: &Thread, now: Option<Time>) -> Vec<EntryEdges> {
+        self.state
+            .lock()
+            .expect("cache lock")
+            .shadow_dependents(thread, None);
         self.edges_at(now)
             .into_iter()
             .filter(|entry| {
@@ -2394,6 +2405,65 @@ impl CacheState {
             .expect("shadow lock")
             .push(found.clone());
         assert!(!forced_shadow(), "cone disagreement: {found}");
+    }
+
+    /// The shadow of a cut (ledger #4681, Step 3): with the shadow on, compare which entries
+    /// and cached failures each path says the cut of `thread` (numbered `seq`) reached, and
+    /// then every one's validity after it. Today's path: the entry's flat set names the
+    /// thread (what the listeners and `urn:kernel:dependents` list). The cone's: the walk
+    /// stamped the entry's set. Costs a pass over every entry, so only under the shadow.
+    fn shadow_cut(&self, thread: &Thread, seq: u64) {
+        if !self.cone_shadow {
+            return;
+        }
+        self.shadow_dependents(thread, Some(seq));
+        for entry in self.entries.values() {
+            self.cut_since_stored(
+                entry.representation.thread_set(),
+                entry.cone.as_ref(),
+                entry.valid_at,
+                &entry.target,
+            );
+        }
+        for slot in self.failures.values() {
+            self.cut_since_stored(&slot.set, slot.cone.as_ref(), slot.valid_at, &slot.target);
+        }
+    }
+
+    /// The shadow of a dependents query: for every entry and cached failure with a cone
+    /// set, whether today's path says it hangs from `thread` (its flat set names it) and
+    /// whether the cone does (`thread`'s cone holds its set; or, just after the cut
+    /// numbered `cut`, the walk stamped it). A difference is recorded.
+    fn shadow_dependents(&self, thread: &Thread, cut: Option<u64>) {
+        if !self.cone_shadow {
+            return;
+        }
+        let reach = self.cone.reach([thread]);
+        let names = |set: &ThreadSet| set.iter().any(|t| t.thread().as_str() == thread.as_str());
+        let by_cone = |set: &Arc<ConeSet>| match cut {
+            Some(seq) => self.cone.stamp(set) == seq,
+            None => reach.contains(&set.id()),
+        };
+        let what = if cut.is_some() { "cut" } else { "dependents" };
+        let rows = self
+            .entries
+            .values()
+            .map(|e| (&e.target, e.representation.thread_set(), e.cone.as_ref()))
+            .chain(
+                self.failures
+                    .values()
+                    .map(|f| (&f.target, &f.set, f.cone.as_ref())),
+            );
+        for (target, set, cone) in rows {
+            let Some(cone) = cone else { continue };
+            let (log, walked) = (names(set), by_cone(cone));
+            if log != walked {
+                self.record_disagreement(format!(
+                    "{what} of {thread}: {target}: the cone reaches it={walked}, today's path says it hangs from it={log}",
+                    thread = thread.as_str()
+                ));
+            }
+        }
     }
 
     /// A cone set adding `own` over `children`, registered and admitted: the caller holds

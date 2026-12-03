@@ -26,7 +26,7 @@
 //!   live entries a cut will drop, and the cut drops exactly those.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 
 use futures::executor::block_on;
 use ikigai_core::{
@@ -506,6 +506,13 @@ struct World {
     nodes: Vec<Node>,
     own: Vec<u64>,
     external: Vec<u64>,
+    /// A cut armed to land INSIDE an evaluation (ledger #4681): when node `.0` has read all
+    /// its children and before it answers, the world changes under thread `.1` and the
+    /// thread is cut, racing the store and the registration of the node's set and every
+    /// ancestor's above it.
+    race: Option<(usize, String)>,
+    /// How many armed cuts fired.
+    raced: usize,
 }
 
 impl World {
@@ -531,6 +538,18 @@ impl World {
             nodes,
             own: vec![0; NODES],
             external: vec![0; EXTERNAL],
+            race: None,
+            raced: 0,
+        }
+    }
+
+    /// What changes in the world when `thread` is cut: a node's own version, or an
+    /// external thread's; a missing name changes nothing.
+    fn change(&mut self, thread: &str) {
+        if let Some(i) = thread.strip_prefix("urn:n:") {
+            self.own[i.parse::<usize>().unwrap()] += 1;
+        } else if let Some(k) = thread.strip_prefix("urn:ext:") {
+            self.external[k.parse::<usize>().unwrap()] += 1;
         }
     }
 
@@ -601,21 +620,29 @@ impl World {
 struct Budget {
     max_depth: u32,
     clean_reuse: bool,
+    /// Whether the cone decides validity (ledger #4681), with the shadow comparing every
+    /// hit, store, cut and dependents query against today's path.
+    cone: bool,
 }
 
 const UNBOUNDED: Budget = Budget {
     max_depth: 64,
     clean_reuse: false,
+    cone: false,
 };
 
-fn world_kernel(world: &Arc<Mutex<World>>, budget: Budget) -> Kernel {
+fn world_kernel(world: &Arc<Mutex<World>>, budget: Budget) -> Arc<Kernel> {
     let nodes = Arc::clone(world);
+    // The kernel the armed race cuts, set once the kernel exists.
+    let cutter: Arc<OnceLock<Weak<Kernel>>> = Arc::default();
+    let raced_kernel = Arc::clone(&cutter);
     let node = AsyncFnEndpoint::new("node", move |inv| {
         let i: usize = inv.bindings.get("i").unwrap().parse().unwrap();
         let (node, own, external) = {
             let world = nodes.lock().unwrap();
             (world.nodes[i].clone(), world.own[i], world.external.clone())
         };
+        let (nodes, raced_kernel) = (Arc::clone(&nodes), Arc::clone(&raced_kernel));
         Box::pin(async move {
             let mut out = format!("n{i}v{own}");
             for &k in &node.declared {
@@ -635,6 +662,24 @@ fn world_kernel(world: &Arc<Mutex<World>>, budget: Budget) -> Kernel {
                         Ok(_) => panic!("{name} is unbound"),
                     },
                 }
+            }
+            let armed = {
+                let mut world = nodes.lock().unwrap();
+                match world.race.take() {
+                    Some((at, thread)) if at == i => {
+                        world.change(&thread);
+                        world.raced += 1;
+                        Some(thread)
+                    }
+                    other => {
+                        world.race = other;
+                        None
+                    }
+                }
+            };
+            if let Some(thread) = armed {
+                let kernel = raced_kernel.get().and_then(Weak::upgrade).unwrap();
+                kernel.cut(thread);
             }
             let mut answer = text(out);
             for &k in &node.declared {
@@ -662,10 +707,16 @@ fn world_kernel(world: &Arc<Mutex<World>>, budget: Budget) -> Kernel {
             .bind(UriTemplate::parse("urn:n:{i}").unwrap(), node)
             .bind(UriTemplate::parse("urn:pipe:{i}").unwrap(), pipe),
     );
-    Kernel::new(Arc::new(space))
-        .with_cache_policy(Arc::new(Lru::with_bound(CacheBound::new(6, usize::MAX))))
-        .with_max_depth(budget.max_depth)
-        .with_clean_reuse(budget.clean_reuse)
+    let kernel = Arc::new(
+        Kernel::new(Arc::new(space))
+            .with_cache_policy(Arc::new(Lru::with_bound(CacheBound::new(6, usize::MAX))))
+            .with_max_depth(budget.max_depth)
+            .with_clean_reuse(budget.clean_reuse)
+            .with_cone_validity(budget.cone)
+            .with_cone_shadow(budget.cone),
+    );
+    cutter.set(Arc::downgrade(&kernel)).ok().unwrap();
+    kernel
 }
 
 /// One resident entry as the Turtle face of `urn:kernel:cache` (or `urn:kernel:dependents`)
@@ -858,9 +909,25 @@ fn answered(
     }
 }
 
-/// Drives one seed; returns how many cuts reached a stored parent of an evicted child
-/// (`cut_and_check`).
-fn drive(seed: u64, budget: Budget) -> usize {
+/// What one seed's drive met.
+#[derive(Clone, Copy, Default)]
+struct Driven {
+    /// How many cuts reached a stored parent of an evicted child (`cut_and_check`).
+    orphans: usize,
+    /// How many armed cuts fired inside an evaluation, in this seed's world alone.
+    raced: usize,
+}
+
+impl std::ops::AddAssign for Driven {
+    fn add_assign(&mut self, other: Driven) {
+        self.orphans += other.orphans;
+        self.raced += other.raced;
+    }
+}
+
+/// Drives one seed; returns what it met. Each count is this drive's own, never another
+/// test's: the tests in this binary run in parallel.
+fn drive(seed: u64, budget: Budget) -> Driven {
     let mut orphans = 0;
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let world = Arc::new(Mutex::new(World::generate(&mut rng)));
@@ -935,20 +1002,66 @@ fn drive(seed: u64, budget: Budget) -> usize {
                 seed,
                 step,
             );
-        } else {
+        } else if roll < 97 {
             force_sweep(&kernel, &format!("{seed}-{step}"));
+        } else {
+            // A cut racing an evaluation: armed on node `j` with one of `i`'s threads (or a
+            // name nothing holds), it lands after `j` read its children and before it
+            // answers, so `j`'s set and every ancestor's are registered against a cut
+            // they must not lose. The racing answer itself may be stale; the next read of
+            // `i` must be fresh, so nothing stale was stored or served.
+            let i = rng.below(NODES);
+            let closure: Vec<String> = world.lock().unwrap().closure(i).into_iter().collect();
+            let j = rng.below(i + 1);
+            let thread = if closure.is_empty() || rng.chance(20) {
+                format!("urn:ext:{}", rng.below(EXTERNAL))
+            } else {
+                closure[rng.below(closure.len())].clone()
+            };
+            world.lock().unwrap().race = Some((j, thread.clone()));
+            let what = format!(
+                "seed {seed} step {step} {budget:?}: race {thread} at urn:n:{j} under urn:n:{i}"
+            );
+            let issued = block_on(kernel.issue(source(&format!("urn:n:{i}")), &Capability::root()));
+            world.lock().unwrap().race = None;
+            if let Some(answer) = answered(issued, budget, &what) {
+                let w = world.lock().unwrap();
+                assert_eq!(&names(&answer), &w.closure(i), "{what}: the closure");
+            }
+            let issued = block_on(kernel.issue(source(&format!("urn:n:{i}")), &Capability::root()));
+            if let Some(answer) = answered(issued, budget, &what) {
+                let w = world.lock().unwrap();
+                check_answer(
+                    &w,
+                    &answer,
+                    &w.fresh(i),
+                    w.storable(i),
+                    &w.closure(i),
+                    &format!("{what}, read again"),
+                );
+            }
         }
     }
-    orphans
+    let found = kernel.cone_disagreements();
+    assert!(
+        found.is_empty(),
+        "seed {seed} {budget:?}: the cone and today's path disagreed: {found:#?}"
+    );
+    let raced = world.lock().unwrap().raced;
+    Driven { orphans, raced }
 }
 
 #[test]
 fn every_answer_and_every_cut_matches_the_oracle() {
-    let orphans: usize = (0..SEEDS).map(|seed| drive(seed, UNBOUNDED)).sum();
+    let mut met = Driven::default();
+    for seed in 0..SEEDS {
+        met += drive(seed, UNBOUNDED);
+    }
+    assert!(met.raced > 0, "no armed cut fired");
     // The cuts above include children evicted before their thread was cut while a parent
     // stayed stored, and every such parent was dropped (`cut_and_check`).
     assert!(
-        orphans > 0,
+        met.orphans > 0,
         "no cut reached a stored parent of an evicted child"
     );
 }
@@ -962,14 +1075,52 @@ fn every_answer_and_every_cut_matches_the_oracle() {
 #[test]
 fn under_a_small_budget_every_answer_and_every_cut_matches_the_oracle() {
     for clean_reuse in [true, false] {
+        let mut met = Driven::default();
         for seed in 0..SEEDS {
-            drive(
+            met += drive(
                 seed,
                 Budget {
                     max_depth: 3,
                     clean_reuse,
+                    cone: false,
                 },
             );
         }
+        assert!(
+            met.raced > 0,
+            "clean reuse {clean_reuse}: no armed cut fired"
+        );
     }
+}
+
+/// ★ THE CONE AGAINST THE ORACLE (ledger #4681, Step 3). The same compositions, including
+/// cuts racing evaluations (and so the registration of every set built above the cut), with
+/// the cone deciding validity and the shadow comparing every hit, store, cut and dependents
+/// query with today's path: unbounded, and under a budget of 3 with clean reuse on and off,
+/// each set explicitly. Every disagreement fails the seed that met it.
+#[test]
+fn with_the_cone_every_answer_and_every_cut_matches_the_oracle() {
+    let mut orphans = 0;
+    for (max_depth, clean_reuse) in [(64, false), (64, true), (3, true), (3, false)] {
+        let mut met = Driven::default();
+        for seed in 0..SEEDS {
+            met += drive(
+                seed,
+                Budget {
+                    max_depth,
+                    clean_reuse,
+                    cone: true,
+                },
+            );
+        }
+        assert!(
+            met.raced > 0,
+            "depth {max_depth}, clean reuse {clean_reuse}: no armed cut fired"
+        );
+        orphans += met.orphans;
+    }
+    assert!(
+        orphans > 0,
+        "no cut reached a stored parent of an evicted child"
+    );
 }

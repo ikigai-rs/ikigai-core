@@ -696,6 +696,14 @@ impl<B> Representation<B> {
         self.facts.as_deref().and_then(|facts| facts.cone.as_ref())
     }
 
+    /// How many sets (nodes) and child references (edges) this answer's cone set holds,
+    /// each set counted once; `None` without one (ledger #4681, Step 4's memory readout).
+    /// For tests and measurement only.
+    #[doc(hidden)]
+    pub fn cone_shape(&self) -> Option<(usize, usize)> {
+        self.cone().map(|set| set.nodes_and_edges())
+    }
+
     /// Install the cone's set (kernel use), beside the threads it names.
     pub(crate) fn with_cone(mut self, cone: Arc<crate::cone::ConeSet>) -> Self {
         Arc::make_mut(self.facts.get_or_insert_with(Default::default)).cone = Some(cone);

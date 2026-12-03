@@ -3384,6 +3384,20 @@ impl Kernel {
         self.cone_validity
     }
 
+    /// What this kernel's cone holds (ledger #4681, Step 4): stamps, index rows, and the
+    /// weak registrations in those rows, live and dead. For tests and measurement only.
+    #[doc(hidden)]
+    pub fn cone_census(&self) -> crate::cone::ConeCensus {
+        self.cache.cone_census()
+    }
+
+    /// How many cone sets are alive in the whole process, every kernel's (ledger #4681,
+    /// Step 4: what stays after every entry is evicted). For tests and measurement only.
+    #[doc(hidden)]
+    pub fn cone_sets_alive() -> u64 {
+        crate::cone::alive()
+    }
+
     /// What the shadow found: each cache decision where the cone and today's path differed.
     #[doc(hidden)]
     pub fn cone_disagreements(&self) -> Vec<String> {

@@ -140,6 +140,7 @@ fn kernel(bound: usize) -> Kernel {
     let space = bind(space, "urn:crossed:a:{n}", rung("crossed", false));
     let space = bind(space, "urn:crossed:b:{n}", rung("crossed", true));
     Kernel::new(Arc::new(space))
+        .with_cone_validity(cone())
         .with_cache_policy(Arc::new(Lru::with_bound(CacheBound::new(
             bound,
             usize::MAX,
@@ -218,7 +219,16 @@ fn accumulator(name: &str, size: u64) -> (String, Duration) {
     (per(timed, SAMPLES), build)
 }
 
+/// Whether the cone decides validity (ledger #4681, Step 4): set `IKIGAI_CONE=1` to measure
+/// with the switch on; unset, today's path, as on main.
+fn cone() -> bool {
+    std::env::var_os("IKIGAI_CONE").is_some()
+}
+
 fn main() {
+    if cone() {
+        println!("cone validity ON (IKIGAI_CONE)\n");
+    }
     let sizes: Vec<u64> = std::env::var("THREAD_FAN_IN_SIZES")
         .ok()
         .map(|list| {

@@ -113,6 +113,8 @@ mod cache_graph;
 mod capability;
 mod check;
 mod cone;
+#[doc(hidden)]
+pub use cone::ConeCensus;
 pub mod config;
 mod confine;
 mod constraint;
