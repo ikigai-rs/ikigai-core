@@ -29,6 +29,13 @@
 //!     declaring its own thread, as a CMS composes a long document. Cold build, hit, and an
 //!     edit of one section followed by a read of the library.
 //!
+//! - **race check, per shape** (ledger #4696, `docs/design/validate-and-retry.md` §7): the
+//!   check validate-and-retry reads at the top, which every store already runs. Each host
+//!   shape's top answer, with its real thread set, is offered to a cache of its own whose policy
+//!   admits nothing, so the store returns right after the check: quiet (no cut since the
+//!   snapshot), with 64 or 4,095 cuts of other live threads since it, and declined (a cut of one
+//!   of its own threads, then 4,095 others, so the whole log is walked before it is found).
+//!
 //! Release builds only; single runs, so read the numbers within a few percent of noise.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -38,8 +45,8 @@ use std::time::{Duration, Instant};
 
 use futures::executor::block_on;
 use ikigai_core::{
-    AsyncFnEndpoint, CacheBound, Capability, EndpointSpace, Iri, Kernel, ListenSpec, Lru, ReprType,
-    Representation, Request, UriTemplate, Verb,
+    AsyncFnEndpoint, CacheBound, CacheKey, CachePolicy, Capability, EndpointSpace, EntryFacts, Iri,
+    Kernel, ListenSpec, Lru, ReprCache, ReprType, Representation, Request, UriTemplate, Verb,
 };
 
 /// Bytes currently allocated by the process.
@@ -389,12 +396,90 @@ fn hosts() {
     println!();
 }
 
+/// A policy that admits nothing: a store it is offered returns right after the race check.
+struct AdmitNothing;
+
+impl CachePolicy for AdmitNothing {
+    fn admit(&self, _: &EntryFacts<'_>) -> bool {
+        false
+    }
+
+    fn victim(&self, _: &[EntryFacts<'_>]) -> Option<usize> {
+        None
+    }
+}
+
+/// The race check on `top`'s threads, per store: `SAMPLES` stores, each after a fresh snapshot,
+/// when `own` a cut of one of them, and then `others` cuts of live threads outside it.
+/// Only the store is timed.
+fn check(top: &Representation, others: usize, own: bool) -> Duration {
+    let cache = ReprCache::new(Arc::new(AdmitNothing));
+    let member = top.threads().iter().next().cloned();
+    // The other threads are held by a representation, as threads entries hang from are, so
+    // each logged cut is judged by a live handle rather than looked up by name.
+    let noise: Vec<String> = (0..others).map(|i| format!("urn:noise:{i}")).collect();
+    let _held = noise
+        .iter()
+        .fold(answer(None), |held, name| held.depends_on(name.as_str()));
+    let key = CacheKey::new(Request::new(Verb::Source, iri("urn:top")).id(), 0);
+    let mut total = Duration::ZERO;
+    for _ in 0..SAMPLES {
+        let taken = cache.snapshot();
+        if own {
+            cache.cut(member.clone().expect("a thread"));
+        }
+        for name in &noise {
+            cache.cut(name.as_str().into());
+        }
+        let offered = top.clone();
+        let started = Instant::now();
+        let stored = cache.store(key, "urn:top".into(), offered, taken, None);
+        total += started.elapsed();
+        assert!(!stored, "the policy admits nothing");
+    }
+    total / SAMPLES
+}
+
+fn race_check() {
+    println!("### race check, per shape\n");
+    println!(
+        "| shape | threads | hit | quiet | 64 cuts since | 4,095 cuts since | declined after 4,095 |"
+    );
+    println!(
+        "|-------|--------:|----:|------:|--------------:|-----------------:|---------------------:|"
+    );
+    let shapes: [(&str, Kernel, &str); 3] = [
+        ("ledger read path", ledger(), "urn:ledger:list"),
+        ("spreadsheet", sheet(), "urn:sheet:total"),
+        ("books graph", books(), "urn:cms:library"),
+    ];
+    // The cut log holds 4,096 cuts (`CUT_LOG` in cache.rs): one more and a snapshot taken
+    // before them reads as cut, with no walk at all.
+    let most = 4_095;
+    for (name, kernel, top) in shapes {
+        let request = Request::new(Verb::Source, iri(top));
+        let answer = block_on(kernel.issue(request, &Capability::root())).expect("it resolves");
+        let hit: Duration = (0..SAMPLES).map(|_| source(&kernel, top)).sum();
+        println!(
+            "| {name} | {} | {} | {} | {} | {} | {} |",
+            answer.threads().len(),
+            per(hit, SAMPLES),
+            show(check(&answer, 0, false)),
+            show(check(&answer, 64, false)),
+            show(check(&answer, most, false)),
+            show(check(&answer, most, true)),
+        );
+    }
+    println!();
+}
+
 fn main() {
     let worker = std::thread::Builder::new()
         .stack_size(5_000 * STACK_PER_LEVEL)
         .spawn(|| {
             by_depth();
             hosts();
+            race_check();
         })
         .expect("a benchmark thread");
     worker.join().expect("the benchmark ran");

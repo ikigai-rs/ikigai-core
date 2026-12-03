@@ -23,6 +23,20 @@
 
 ### Documentation
 
+- **Validate at the top and retry when a cut landed mid-computation, designed** (ledger #4696).
+  `docs/design/validate-and-retry.md` settles where the retry sits (the kernel's public entry
+  points only), which verbs (Source, Exists, Meta; a Source declared `resend_unsafe`, or one
+  whose computation wrote, is not retried), the bound (`with_cut_retries`, off by default,
+  2 recommended) and how a caller sees an answer marked as computed across a change. It
+  states the guarantee and its premises. A reader that runs entirely inside a write sees half
+  of it and passes today's check, because a write's cut lands after its endpoint returns, so
+  the design brackets changes. Measured: the check costs about 70 ns when nothing was cut and
+  about 11.5 ns per cut since the snapshot, up to about 47 µs for the whole cut log. A new
+  table in `thread_cone_baseline` has these numbers, and a new example, `retry_storm`, shows
+  that retries settle sparse cuts and only multiply the work when cuts are dense.
+  `tests/validate_and_retry.rs` pins today's behavior. Design, a test and benchmarks only; no
+  behavior change.
+
 - **Time-bucketed answers** (ledger #4698). Document the exception allowing an
   answer to compute its current period from `operational_now()` outside a pinned
   corridor when it expires at the end of that period. A doctest verifies caching
