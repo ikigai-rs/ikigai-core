@@ -1359,7 +1359,7 @@ struct CacheState {
     sweep_at: usize,
     /// The cone (ledger #4681): this cache's stamps and thread index. Maintained on every
     /// cut only while `cone_on`.
-    cone: Cone,
+    cone: Arc<Cone>,
     /// Whether the cone decides validity (`Kernel::with_cone_validity`). Off by default.
     cone_on: bool,
     /// Whether, with the cone on, every decision is also made by today's path and compared
@@ -1392,7 +1392,7 @@ impl ReprCache {
                 bytes: 0,
                 evictions: 0,
                 sweep_at: 0,
-                cone: Cone::default(),
+                cone: Arc::new(Cone::default()),
                 cone_on: forced_shadow(),
                 cone_shadow: forced_shadow(),
                 disagreements: Mutex::new(Vec::new()),
@@ -1656,7 +1656,7 @@ impl ReprCache {
                 };
                 state.tick += 1;
                 let tick = state.tick;
-                let seq = state.seq;
+                let seq = state.valid_point();
                 let entry = state.entries.get_mut(key).expect("entry present");
                 entry.hits += 1;
                 entry.last_used_tick = tick;
@@ -1796,7 +1796,10 @@ impl ReprCache {
 
         // Valid as of now: the race check above showed nothing it depends on was cut
         // since the snapshot, and this lock holds every later cut off.
-        let valid_at = state.seq;
+        // With the cone on, valid at the completed frontier, not the highest number issued:
+        // a walk still open will stamp the sets it reaches with a number above this, and an
+        // entry stored while it ran must read as cut when it lands (ledger #4718).
+        let valid_at = state.valid_point();
         state.tick += 1;
         // The candidate's facts are exactly what `CacheEntry::facts` would report for
         // the entry below, read off the borrowed answer: nothing is copied until the
@@ -1891,7 +1894,7 @@ impl ReprCache {
         {
             return Err(Declined::CutInFlight);
         }
-        let valid_at = state.seq;
+        let valid_at = state.valid_point();
         if state.failures.len() >= CACHED_FAILURES && !state.failures.contains_key(&key) {
             if let Some(soonest) = state
                 .failures
@@ -1988,12 +1991,44 @@ impl ReprCache {
     pub fn cut(&self, thread: Thread) {
         let mut state = self.state.lock().expect("cache lock");
         let (seq, _, _) = state.record_cut(thread.clone());
-        if state.cone_on {
-            state.cone.cut_to(seq, [&thread]);
-            state.shadow_cut(&thread, seq);
+        let walk = self.cone_cut(&mut state, &thread, seq);
+        drop(state);
+        self.finish_walk(walk, &thread);
+    }
+
+    /// With the cone on, number the cut (under the lock that logged it) and, unless the
+    /// shadow is comparing right after it, leave the walk for after the lock is released
+    /// (ledger #4718). Without the cone, publish the cut as before.
+    fn cone_cut(
+        &self,
+        state: &mut CacheState,
+        thread: &Thread,
+        seq: u64,
+    ) -> Option<(Arc<Cone>, u64)> {
+        if !state.cone_on {
+            // Published last: a snapshot that sees this value has seen the record above.
+            self.cut_seq.store(seq, Ordering::Release);
+            return None;
         }
-        // Published last: a snapshot that sees this value has seen the record above.
-        self.cut_seq.store(seq, Ordering::Release);
+        if state.cone_shadow {
+            // The shadow compares stamps with the flat path right after the cut, so its
+            // walk stays inside the lock: the frontier is the cut counter here.
+            state.cone.cut_to(seq, [thread]);
+            state.shadow_cut(thread, seq);
+            self.cut_seq.fetch_max(seq, Ordering::Release);
+            return None;
+        }
+        state.cone.open_cut(Some(seq));
+        Some((state.cone.clone(), seq))
+    }
+
+    /// Walk a numbered cut outside the cache lock, close it, and publish the frontier.
+    fn finish_walk(&self, walk: Option<(Arc<Cone>, u64)>, thread: &Thread) {
+        if let Some((cone, seq)) = walk {
+            cone.walk(seq, [thread]);
+            let frontier = cone.close_cut(seq);
+            self.cut_seq.fetch_max(frontier, Ordering::Release);
+        }
     }
 
     /// [`cut`](Self::cut), and while the lock is still held, hand `observe` the cut's
@@ -2011,14 +2046,14 @@ impl ReprCache {
     ) -> R {
         let mut state = self.state.lock().expect("cache lock");
         let (seq, handle, previous) = state.record_cut(thread.clone());
-        if state.cone_on {
-            state.cone.cut_to(seq, [&thread]);
-            state.shadow_cut(&thread, seq);
-        }
-        self.cut_seq.store(seq, Ordering::Release);
+        let walk = self.cone_cut(&mut state, &thread, seq);
         // Judged against the thread's PREVIOUS cut: `record_cut` just replaced it.
         let dependents = state.dependents_before(handle.as_ref(), previous);
-        observe(seq, &dependents)
+        let seen = observe(seq, &dependents);
+        drop(dependents);
+        drop(state);
+        self.finish_walk(walk, &thread);
+        seen
     }
 
     /// The number of entries currently held.
@@ -2272,6 +2307,16 @@ pub(crate) struct Dependent<'a> {
 impl CacheState {
     /// Record a cut of `thread` as the next sequence and log it; returns the sequence,
     /// the thread's handle, and the sequence of its previous cut (`0` if none is tracked).
+    /// The sequence an entry stored or re-checked now is valid at: the cut counter, or with
+    /// the cone on, the completed frontier (ledger #4718).
+    fn valid_point(&self) -> u64 {
+        if self.cone_on {
+            self.cone.snapshot().min(self.seq)
+        } else {
+            self.seq
+        }
+    }
+
     fn record_cut(&mut self, thread: Thread) -> (u64, Option<Handle>, u64) {
         // The thread's live handle, if any set holds it. None means no set contains the
         // thread, so nothing needs its id: a set that takes the name later is stored after
@@ -2608,6 +2653,62 @@ mod tests {
         }
         let state = cache.state.lock().unwrap();
         assert_eq!(state.entries[&key(1)].hits, 2, "mismatches are not hits");
+    }
+
+    /// Ledger #4718, the deliberate "born unstamped" case: a cut is numbered and its walk
+    /// is still open when a computation builds a parent over a child the walk has not
+    /// reached. The parent's stamp at birth is stale; the computation's store is declined
+    /// anyway (its snapshot is the completed frontier, below the open cut), and once the
+    /// walk finishes the parent is stamped. A plain hit on the child during the walk is
+    /// served, as a hit before the change.
+    #[test]
+    fn a_set_built_during_an_open_walk_is_declined_and_then_stamped() {
+        let cache = ReprCache::default();
+        cache.set_cone_validity(true, false);
+        let child_set = cache.cone_set(vec![Thread::new("urn:test:child")], Vec::new());
+        let child = threaded(8, "urn:test:child").with_cone(child_set.clone());
+        assert!(cache.store(
+            key(1),
+            "urn:test:child".into(),
+            child,
+            cache.snapshot(),
+            None
+        ));
+
+        let taken = cache.snapshot();
+        // The cut is numbered under the lock and its walk left open, as `cut` does.
+        let open = {
+            let mut state = cache.state.lock().unwrap();
+            let (seq, _, _) = state.record_cut(Thread::new("urn:test:child"));
+            let walk = cache.cone_cut(&mut state, &Thread::new("urn:test:child"), seq);
+            assert!(walk.is_some(), "the walk is left for after the lock");
+            walk
+        };
+        assert_eq!(cache.snapshot().0, taken.0, "the frontier has not moved");
+        assert!(
+            cache.get(&key(1), None).is_some(),
+            "a hit during the walk is a hit before the change"
+        );
+
+        let parent_set = cache.cone_set(Vec::new(), vec![child_set]);
+        assert_eq!(
+            cache.state.lock().unwrap().cone.stamp(&parent_set),
+            0,
+            "born stale"
+        );
+        let parent = threaded(8, "urn:test:child").with_cone(parent_set.clone());
+        assert!(
+            !cache.store(key(2), "urn:test:parent".into(), parent, taken, None),
+            "the computation that built it is declined"
+        );
+
+        cache.finish_walk(open, &Thread::new("urn:test:child"));
+        assert!(cache.state.lock().unwrap().cone.stamp(&parent_set) > taken.0);
+        assert!(cache.snapshot().0 > taken.0, "the frontier passed the cut");
+        assert!(
+            cache.get(&key(1), None).is_none(),
+            "the child is cut once the walk ends"
+        );
     }
 
     #[test]
