@@ -31,7 +31,7 @@ use std::task::{Context, Poll};
 use futures::executor::block_on;
 use ikigai_core::{
     ArgRef, AsyncFnEndpoint, Capability, Confine, DeclarationError, Description, DynamicRefusal,
-    DynamicSpace, EndpointSpace, Error, Exact, Fallback, FnEndpoint, Iri, Kernel, Level,
+    DynamicSpace, EndpointSpace, Error, Exact, Fallback, FnEndpoint, Iri, Kernel, Level, Limit,
     MetaRenderer, Mount, Registry, ReprType, Representation, Request, Resolution, Scope, Space,
     SpaceCheck, Threaded, Topology, Verb, CAP_LISTEN,
 };
@@ -1031,4 +1031,113 @@ fn a_cached_fallback_over_an_unresolved_name_is_dropped_by_the_swap_that_binds_i
         b"x-bound",
         "the composite's cached default survived the swap that bound the name"
     );
+}
+
+fn limit_swap_test(mode: u8) {
+    let x = door("x-bound", Arc::new(AtomicU32::new(0)));
+    let runs = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&runs);
+    let mut registry = Registry::new();
+    registry.register(x.clone()).unwrap();
+    let dynamic = Arc::new(DynamicSpace::new("test", iri(DECL), registry));
+    let composite = AsyncFnEndpoint::new("composite", move |inv| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let bytes = match inv.source(&iri("urn:test:x")).await {
+                Ok(r) => r.bytes,
+                Err(Error::Unresolved(_)) => b"default".to_vec(),
+                Err(e) => return Err(e),
+            };
+            Ok(Representation::new(ReprType::new("text/plain"), bytes).cacheable())
+        })
+    });
+    let root: Arc<dyn Space> = Arc::new(Fallback::new(vec![
+        Arc::new(declaration_space(None).bind(Exact::new("urn:test:y"), composite)),
+        dynamic.clone(),
+        Arc::new(EndpointSpace::new().bind_arc(Exact::new("urn:test:x"), x.clone())),
+    ]));
+    let unused = door("unused", Arc::new(AtomicU32::new(0)));
+    let w = World {
+        kernel: Arc::new(Kernel::new(root)),
+        dynamic,
+        a: unused.clone(),
+        b: unused,
+        runs_a: Arc::new(AtomicU32::new(0)),
+    };
+    w.edit(&Limit::new("urn:test:x").topology().to_turtle())
+        .unwrap();
+    assert_eq!(w.get("urn:test:y").unwrap(), b"default");
+    assert_eq!(w.get("urn:test:y").unwrap(), b"default");
+    assert!(w.cached("urn:test:y"));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let next = match mode {
+        0 => declare(&[("urn:test:x", &x)]),
+        1 => declare(&[]),
+        _ => Limit::new("urn:test:other").topology().to_turtle(),
+    };
+    w.edit(&next).unwrap();
+    assert_eq!(w.get("urn:test:y").unwrap(), b"x-bound");
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_cached_fallback_over_a_limit_is_dropped_when_a_door_is_bound() {
+    limit_swap_test(0);
+}
+
+#[test]
+fn a_cached_fallback_over_a_limit_is_dropped_when_the_limit_is_removed() {
+    limit_swap_test(1);
+}
+
+#[test]
+fn a_cached_fallback_over_a_limit_is_dropped_when_its_family_changes() {
+    limit_swap_test(2);
+}
+
+#[test]
+fn an_expiring_failure_over_a_limit_is_dropped_by_the_swap() {
+    use ikigai_core::{FixedClock, Time};
+    let x = door("x-bound", Arc::new(AtomicU32::new(0)));
+    let runs = Arc::new(AtomicU32::new(0));
+    let counted = runs.clone();
+    let composite = AsyncFnEndpoint::new("failing-composite", move |inv| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            match inv.source(&iri("urn:test:x")).await {
+                Ok(answer) => Ok(answer),
+                Err(Error::Unresolved(_)) => {
+                    inv.failure_expires_at(Time::from_millis(60_000));
+                    Err(Error::Unavailable("missing dependency".into()))
+                }
+                Err(e) => Err(e),
+            }
+        })
+    });
+    let mut registry = Registry::new();
+    registry.register(x.clone()).unwrap();
+    let dynamic = Arc::new(DynamicSpace::new("test", iri(DECL), registry));
+    let root = Arc::new(Fallback::new(vec![
+        Arc::new(declaration_space(None).bind(Exact::new("urn:test:y"), composite)),
+        dynamic.clone(),
+    ]));
+    let unused = door("unused", Arc::new(AtomicU32::new(0)));
+    let w = World {
+        kernel: Arc::new(Kernel::new(root).with_clock(Arc::new(FixedClock::at(1_000)))),
+        dynamic,
+        a: unused.clone(),
+        b: unused,
+        runs_a: Arc::new(AtomicU32::new(0)),
+    };
+    w.edit(&Limit::new("urn:test:x").topology().to_turtle())
+        .unwrap();
+    assert!(unresolved(w.get("urn:test:x")));
+    for _ in 0..2 {
+        assert!(matches!(w.get("urn:test:y"), Err(Error::Unavailable(_))));
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "failure was cached");
+    w.edit(&declare(&[("urn:test:x", &x)])).unwrap();
+    assert_eq!(w.get("urn:test:x").unwrap(), b"x-bound");
+    assert_eq!(w.get("urn:test:y").unwrap(), b"x-bound");
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
 }

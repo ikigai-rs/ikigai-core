@@ -5308,7 +5308,7 @@ impl Kernel {
         // grant (ledger #3769). Tracked only when the host declared grants, so the hot
         // path is the walk it always was.
         let mut confined_hit = false;
-        let (resolution, missed) = if crate::stream::is_stream(request.target.as_str()) {
+        let (resolution, mut missed) = if crate::stream::is_stream(request.target.as_str()) {
             (
                 Ok(self.streams.resolve(&request, &Scope::empty())),
                 Vec::new(),
@@ -5332,9 +5332,16 @@ impl Kernel {
             _ => None,
         };
         let mut resolved = match resolution {
-            Ok(Resolution::Hit(resolved)) if missed.is_empty() => resolved,
+            Ok(Resolution::Hit(resolved))
+                if missed.is_empty() || resolved.endpoint.is_limiter() =>
+            {
+                resolved
+            }
             Ok(Resolution::Hit(resolved)) => {
-                let endpoint = crate::dynamic::hang_from(Arc::clone(&resolved.endpoint), missed);
+                let endpoint = crate::dynamic::hang_from(
+                    Arc::clone(&resolved.endpoint),
+                    std::mem::take(&mut missed),
+                );
                 resolved.with_endpoint(endpoint)
             }
             // A sealed name answered where its owner is not — through something the
@@ -5483,6 +5490,11 @@ impl Kernel {
             self.trace_limited(
                 &trace, &request, capability, span, parent, alias, answered, levels, &scope,
             );
+            // A limiter is not invoked, so the consulted spaces' threads must
+            // accompany the failure just as they do for a total miss.
+            if let Some(failed) = failed.as_deref_mut() {
+                failed.threads.extend(missed);
+            }
             return Err(Error::Unresolved(request.target.clone()));
         }
 
