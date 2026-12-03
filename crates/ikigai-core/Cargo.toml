@@ -59,6 +59,10 @@ oxrdf = { workspace = true, optional = true }
 # ⚠ The tests behind this feature run only in a job that enables it: CI's
 # `features: "*"` (--all-features) is that job.
 declare = ["dep:oxttl", "dep:oxrdf", "dep:getrandom"]
+# Test support (ledger #4681): with the variable `IKIGAI_CONE_SHADOW` set, every cache in
+# the process decides validity by the cone AND by today's path, and a disagreement fails the
+# test that met it. Inert without the variable, so `--all-features` runs are unchanged.
+cone-shadow-env = []
 # NOT API. The test-only door onto a chain (`ikigai_core::testkit`, ledger #3866): an
 # endpoint uses its scope only by issuing requests into it, so the readers a test needs to
 # see what resolution did live here instead of on `Invocation` or `Scope`. This crate's

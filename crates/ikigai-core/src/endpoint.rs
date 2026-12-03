@@ -550,6 +550,13 @@ struct Recorded {
     /// (ledger #4581): the first sub-request's set is taken by reference, and each later
     /// one is a persistent union.
     dep_threads: Mutex<ThreadSet>,
+    /// Cone validity (ledger #4681), recorded only when the kernel turned it on
+    /// ([`Invocation::recording_cones`]): the sets of the sub-answers that carry one, and
+    /// the threads this invocation adds that no sub-answer's set names (a miss's name, what
+    /// a failure carried, `depends_on`, a sub-answer without a set, flattened).
+    cone_recording: AtomicBool,
+    dep_cones: Mutex<Vec<Arc<crate::cone::ConeSet>>>,
+    dep_own: Mutex<Vec<Thread>>,
     /// The stale answer the kernel offers for revalidation (ledger #2534): set only when
     /// this request's cache entry expired by time and carries an origin validator. Here
     /// rather than on the invocation, which every nesting level holds a copy of, so the
@@ -749,6 +756,18 @@ impl Recorded {
                 // invalidates this (composite) result too.
                 let mut threads = self.dep_threads.lock().expect("dep threads lock");
                 *threads = threads.union(representation.thread_set());
+                drop(threads);
+                if self.cone_recording.load(Ordering::Relaxed) {
+                    match representation.cone() {
+                        Some(set) => self.dep_cones.lock().expect("cones lock").push(set.clone()),
+                        None if !representation.thread_set().is_empty() => self
+                            .dep_own
+                            .lock()
+                            .expect("cone own lock")
+                            .extend(representation.threads().iter().cloned()),
+                        None => {}
+                    }
+                }
             }
             Err(Error::Unresolved(canonical)) => {
                 let name = Thread::from(canonical.as_str());
@@ -778,7 +797,16 @@ impl Recorded {
                 drop(deps);
                 let mut threads = self.dep_threads.lock().expect("dep threads lock");
                 *threads = threads.with_names(&carried.threads);
+                drop(threads);
+                self.note_own(carried.threads.iter().cloned());
             }
+        }
+    }
+
+    /// Thread names this invocation adds itself, for the cone (only while it records).
+    fn note_own(&self, names: impl IntoIterator<Item = Thread>) {
+        if self.cone_recording.load(Ordering::Relaxed) {
+            self.dep_own.lock().expect("cone own lock").extend(names);
         }
     }
 
@@ -807,6 +835,8 @@ impl Recorded {
         *threads = threads
             .with_name(name.as_str())
             .with_names(&carried.threads);
+        drop(threads);
+        self.note_own(std::iter::once(name).chain(carried.threads.iter().cloned()));
     }
 }
 
@@ -2472,6 +2502,23 @@ impl<'a> Invocation<'a> {
         let thread = thread.into();
         let mut threads = self.recorded.dep_threads.lock().expect("dep threads lock");
         *threads = threads.with_name(thread.as_str());
+        drop(threads);
+        self.recorded.note_own(std::iter::once(thread));
+    }
+
+    /// Record the cone's parts from here on (ledger #4681): kernel use, when its cone
+    /// validity is on.
+    pub(crate) fn recording_cones(&self, on: bool) {
+        self.recorded.cone_recording.store(on, Ordering::Relaxed);
+    }
+
+    /// What this invocation recorded for the cone: its sub-answers' sets, and the threads
+    /// it adds itself. Cloned, as [`dependency_threads`](Self::dependency_threads) is.
+    pub(crate) fn cone_parts(&self) -> (Vec<Arc<crate::cone::ConeSet>>, Vec<Thread>) {
+        (
+            self.recorded.dep_cones.lock().expect("cones lock").clone(),
+            self.recorded.dep_own.lock().expect("cone own lock").clone(),
+        )
     }
 
     /// `SOURCE` another resource — dereference a by-reference argument — recording

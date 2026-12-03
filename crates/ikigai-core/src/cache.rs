@@ -67,6 +67,7 @@ use std::sync::{Arc, Mutex, Weak};
 use serde::{Deserialize, Serialize};
 
 use crate::body::Body;
+use crate::cone::{Cone, ConeSet};
 use crate::error::Error;
 use crate::repr::{Expiry, Provenance, Representation, Stale, Thread, Time};
 use crate::request::RequestId;
@@ -347,6 +348,8 @@ struct Slot {
     /// credits (`crate::constraint`); [`NO_ROW`](crate::constraint::NO_ROW) when it was
     /// stored through the public [`store`](ReprCache::store).
     row: u32,
+    /// Its cone set (ledger #4681), when cone validity was on at the store.
+    cone: Option<Arc<ConeSet>>,
 }
 
 /// One failure the cache holds until a stated time (ledger #2657).
@@ -357,6 +360,8 @@ struct FailedSlot {
     error: Error,
     until: Time,
     threads: BTreeSet<Thread>,
+    /// Its cone set (ledger #4681): a leaf over `threads`, when cone validity was on.
+    cone: Option<Arc<ConeSet>>,
     /// `threads`, shared and interned: what its validity is judged on.
     set: ThreadSet,
     /// The cut sequence it is known valid at, as for an entry ([`Slot`]).
@@ -1292,6 +1297,13 @@ fn argmin<T: Ord>(
         .map(|(index, _)| index)
 }
 
+/// Whether this build forces the cone on, with its shadow, for every cache: the feature
+/// `cone-shadow-env` and the variable `IKIGAI_CONE_SHADOW`, so a whole test suite can run
+/// under the comparison (`cargo test --features cone-shadow-env`). Never on in a release.
+pub(crate) fn forced_shadow() -> bool {
+    cfg!(feature = "cone-shadow-env") && std::env::var_os("IKIGAI_CONE_SHADOW").is_some()
+}
+
 /// A point in the kernel's cut history, taken **before** a request invokes anything.
 /// [`ReprCache::store`] compares it against the cuts that have happened since; see
 /// the module docs for why the comparison has to run in that direction.
@@ -1345,6 +1357,15 @@ struct CacheState {
     /// The size `last_cut` must exceed before the next sweep: twice what the last
     /// sweep kept (`0` before any sweep). See `sweep_last_cuts`.
     sweep_at: usize,
+    /// The cone (ledger #4681): this cache's stamps and thread index. Maintained on every
+    /// cut only while `cone_on`.
+    cone: Cone,
+    /// Whether the cone decides validity (`Kernel::with_cone_validity`). Off by default.
+    cone_on: bool,
+    /// Whether, with the cone on, every decision is also made by today's path and compared
+    /// (`Kernel::with_cone_shadow`); a disagreement is recorded, never acted on.
+    cone_shadow: bool,
+    disagreements: Mutex<Vec<String>>,
     /// How many sweeps scanned the entries, so a test can count them.
     #[cfg(test)]
     sweeps: u64,
@@ -1371,6 +1392,10 @@ impl ReprCache {
                 bytes: 0,
                 evictions: 0,
                 sweep_at: 0,
+                cone: Cone::default(),
+                cone_on: forced_shadow(),
+                cone_shadow: forced_shadow(),
+                disagreements: Mutex::new(Vec::new()),
                 #[cfg(test)]
                 sweeps: 0,
             }),
@@ -1378,6 +1403,53 @@ impl ReprCache {
             cut_seq: AtomicU64::new(0),
             failed_once: AtomicBool::new(false),
         }
+    }
+
+    /// Choose how validity is decided (ledger #4681): with `on`, by the cone's stamps;
+    /// with `shadow` as well, today's path also decides and every disagreement is recorded.
+    /// Set before the cache is used: the cone indexes only what is admitted after.
+    pub(crate) fn set_cone_validity(&self, on: bool, shadow: bool) {
+        let mut state = self.state.lock().expect("cache lock");
+        state.cone_on = on;
+        state.cone_shadow = on && shadow;
+    }
+
+    /// Whether the shadow is on.
+    pub(crate) fn cone_shadowing(&self) -> bool {
+        self.state.lock().expect("cache lock").cone_shadow
+    }
+
+    /// Whether `set` was admitted by this cache.
+    pub(crate) fn owns_cone(&self, set: &ConeSet) -> bool {
+        self.state.lock().expect("cache lock").cone.owns(set)
+    }
+
+    /// Every disagreement the shadow found between the cone and today's path.
+    pub(crate) fn cone_disagreements(&self) -> Vec<String> {
+        let state = self.state.lock().expect("cache lock");
+        let found = state.disagreements.lock().expect("shadow lock").clone();
+        found
+    }
+
+    /// A cone set adding `own` over `children`, admitted to this cache (ledger #4681).
+    ///
+    /// Built under the cache lock, which every cut also holds, so a cut either lands before
+    /// (and the set is born stamped by it: its own threads' last cuts, its children's
+    /// stamps) or after (and its walk finds the registration). A child another cache
+    /// admitted is flattened into a leaf here, since its stamps are not ours.
+    pub(crate) fn cone_set(&self, own: Vec<Thread>, children: Vec<Arc<ConeSet>>) -> Arc<ConeSet> {
+        let state = self.state.lock().expect("cache lock");
+        let children = children
+            .into_iter()
+            .map(|child| {
+                if state.cone.owns(&child) {
+                    child
+                } else {
+                    state.admit_cone(child.closure().into_iter().collect(), Vec::new())
+                }
+            })
+            .collect();
+        state.admit_cone(own, children)
     }
 
     /// The cut history as of now. Take this **before** invoking, and hand it back to
@@ -1690,7 +1762,30 @@ impl ReprCache {
         // back is already stale and must not be filed as valid after that cut.
         // Declining is free — the next read recomputes.
         let threads = representation.thread_set();
-        if state.cut_since(threads, taken) {
+        let by_log = state.cut_since(threads, taken);
+        // …and, with the cone on, the same check on stamps (condition 4): a cut since the
+        // set was built stamped it, and one before it was born into its stamp. Today's
+        // check stays too: it reads the cut log by name, which also covers a cut that
+        // landed before a thread was indexed. Either declines; under the shadow, a
+        // difference between them is recorded.
+        let cone = if state.cone_on {
+            representation.cone().cloned()
+        } else {
+            None
+        };
+        if let Some(set) = &cone {
+            let by_cone = !state.cone.valid(set, taken.0);
+            if state.cone_shadow && by_cone != by_log {
+                state.record_disagreement(format!(
+                    "{target}: store against {}: cone declines={by_cone}, today's race check declines={by_log}",
+                    taken.0
+                ));
+            }
+            if by_cone {
+                return Err(Declined::CutInFlight);
+            }
+        }
+        if by_log {
             return Err(Declined::CutInFlight);
         }
 
@@ -1746,6 +1841,7 @@ impl ReprCache {
             at: depth.at,
             clean: depth.clean,
             row,
+            cone,
         };
         let bytes = entry.bytes();
         // An answer supersedes a failure cached under the same key (ledger #2657).
@@ -1782,6 +1878,14 @@ impl ReprCache {
         if state.cut_since(&set, taken) {
             return Err(Declined::CutInFlight);
         }
+        let cone = (state.cone_on && !threads.is_empty())
+            .then(|| state.admit_cone(threads.iter().cloned().collect(), Vec::new()));
+        if cone
+            .as_ref()
+            .is_some_and(|set| !state.cone.valid(set, taken.0))
+        {
+            return Err(Declined::CutInFlight);
+        }
         let valid_at = state.seq;
         if state.failures.len() >= CACHED_FAILURES && !state.failures.contains_key(&key) {
             if let Some(soonest) = state
@@ -1802,6 +1906,7 @@ impl ReprCache {
                 error: error.clone(),
                 until,
                 threads: threads.clone(),
+                cone,
                 set,
                 valid_at,
                 consumed: depth.consumed,
@@ -1877,7 +1982,10 @@ impl ReprCache {
     /// cannot file a result that predates it.
     pub fn cut(&self, thread: Thread) {
         let mut state = self.state.lock().expect("cache lock");
-        let (seq, _, _) = state.record_cut(thread);
+        let (seq, _, _) = state.record_cut(thread.clone());
+        if state.cone_on {
+            state.cone.cut_to(seq, [&thread]);
+        }
         // Published last: a snapshot that sees this value has seen the record above.
         self.cut_seq.store(seq, Ordering::Release);
     }
@@ -1896,7 +2004,10 @@ impl ReprCache {
         observe: impl FnOnce(u64, &[Dependent<'_>]) -> R,
     ) -> R {
         let mut state = self.state.lock().expect("cache lock");
-        let (seq, handle, previous) = state.record_cut(thread);
+        let (seq, handle, previous) = state.record_cut(thread.clone());
+        if state.cone_on {
+            state.cone.cut_to(seq, [&thread]);
+        }
         self.cut_seq.store(seq, Ordering::Release);
         // Judged against the thread's PREVIOUS cut: `record_cut` just replaced it.
         let dependents = state.dependents_before(handle.as_ref(), previous);
@@ -2248,7 +2359,12 @@ impl CacheState {
     /// [`is_valid`](Self::is_valid), saying which half failed — a cut edge is
     /// reported ahead of a passed deadline, since the cut is the one an edit caused.
     fn state_of(&self, entry: &Slot, now: Option<Time>) -> EntryState {
-        if self.cut_after(entry.representation.thread_set(), entry.valid_at) {
+        if self.cut_since_stored(
+            entry.representation.thread_set(),
+            entry.cone.as_ref(),
+            entry.valid_at,
+            &entry.target,
+        ) {
             return EntryState::Cut;
         }
         match entry.representation.expiry {
@@ -2260,7 +2376,7 @@ impl CacheState {
     /// [`state_of`](Self::state_of) for a cached failure: cut first, then its
     /// deadline, which a clock-free kernel always reads as passed.
     fn failure_state(&self, slot: &FailedSlot, now: Option<Time>) -> EntryState {
-        if self.cut_after(&slot.set, slot.valid_at) {
+        if self.cut_since_stored(&slot.set, slot.cone.as_ref(), slot.valid_at, &slot.target) {
             return EntryState::Cut;
         }
         if now.is_some_and(|now| now < slot.until) {
@@ -2268,6 +2384,55 @@ impl CacheState {
         } else {
             EntryState::Expired
         }
+    }
+
+    /// Note a place the cone and today's path decided differently. Under the forced shadow
+    /// (a test run of a whole suite) it fails the test that met it, never passes quietly.
+    fn record_disagreement(&self, found: String) {
+        self.disagreements
+            .lock()
+            .expect("shadow lock")
+            .push(found.clone());
+        assert!(!forced_shadow(), "cone disagreement: {found}");
+    }
+
+    /// A cone set adding `own` over `children`, registered and admitted: the caller holds
+    /// the cache lock, which every cut holds.
+    fn admit_cone(&self, own: Vec<Thread>, children: Vec<Arc<ConeSet>>) -> Arc<ConeSet> {
+        let floor = own
+            .iter()
+            .filter_map(|thread| self.last_cut.get(thread))
+            .map(|last| last.seq)
+            .max()
+            .unwrap_or(0);
+        let set = ConeSet::new(own, children);
+        self.cone.admit_stamped(&set, floor);
+        set
+    }
+
+    /// Whether anything an entry stored at `valid_at` hangs from was cut since. With the cone
+    /// on and a set for it, one stamp lookup; otherwise today's path. With the shadow on,
+    /// both run and a disagreement is recorded (the decision stays the cone's).
+    fn cut_since_stored(
+        &self,
+        threads: &ThreadSet,
+        cone: Option<&Arc<ConeSet>>,
+        valid_at: u64,
+        target: &str,
+    ) -> bool {
+        let Some(set) = cone.filter(|_| self.cone_on) else {
+            return self.cut_after(threads, valid_at);
+        };
+        let by_cone = !self.cone.valid(set, valid_at);
+        if self.cone_shadow {
+            let by_log = self.cut_after(threads, valid_at);
+            if by_cone != by_log {
+                self.record_disagreement(format!(
+                    "{target}: stored at {valid_at}: cone says cut={by_cone}, today's path says cut={by_log}"
+                ));
+            }
+        }
+        by_cone
     }
 
     /// Whether any of `threads` was cut after `taken` — or whether the log can no

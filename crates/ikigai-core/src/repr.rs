@@ -339,6 +339,10 @@ pub struct Representation<B = Vec<u8>> {
 #[derive(Clone, Debug, Default)]
 struct Facts {
     threads: ThreadSet,
+    /// The cone's set for these threads (ledger #4681), built only when the kernel's cone
+    /// validity is on. `None` says nothing when the threads are non-empty: the set was
+    /// never built, or a later `depends_on` made it stale.
+    cone: Option<Arc<crate::cone::ConeSet>>,
     public: OnceLock<BTreeSet<Thread>>,
     origin: Origin,
     uncached_reason: Option<UncachedReason>,
@@ -416,6 +420,7 @@ impl Representation<Vec<u8>> {
         answer.expiry = Expiry::At(until);
         answer.facts = Some(Arc::new(Facts {
             threads: ThreadSet::new(),
+            cone: None,
             public: OnceLock::new(),
             origin: Origin {
                 validator: None,
@@ -634,6 +639,8 @@ impl<B> Representation<B> {
         let thread = thread.into();
         let facts = Arc::make_mut(self.facts.get_or_insert_with(Default::default));
         facts.threads = facts.threads.with_name(thread.as_str());
+        // The cone's set no longer names every thread: drop it, and the kernel flattens.
+        facts.cone = None;
         facts.public = OnceLock::new();
         self
     }
@@ -684,6 +691,17 @@ impl<B> Representation<B> {
         self.facts.as_deref().map_or(&EMPTY, |facts| &facts.threads)
     }
 
+    /// The cone's set for this answer's threads, when the kernel built one (ledger #4681).
+    pub(crate) fn cone(&self) -> Option<&Arc<crate::cone::ConeSet>> {
+        self.facts.as_deref().and_then(|facts| facts.cone.as_ref())
+    }
+
+    /// Install the cone's set (kernel use), beside the threads it names.
+    pub(crate) fn with_cone(mut self, cone: Arc<crate::cone::ConeSet>) -> Self {
+        Arc::make_mut(self.facts.get_or_insert_with(Default::default)).cone = Some(cone);
+        self
+    }
+
     /// Replace the thread set (kernel use: install the effective set after
     /// unioning in dependency threads). An empty set is stored as nothing.
     pub(crate) fn with_threads(mut self, threads: ThreadSet) -> Self {
@@ -700,6 +718,7 @@ impl<B> Representation<B> {
             (!threads.is_empty() || !origin.is_empty() || uncached_reason.is_some()).then(|| {
                 Arc::new(Facts {
                     threads,
+                    cone: None,
                     public: OnceLock::new(),
                     origin,
                     uncached_reason,
