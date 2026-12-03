@@ -1141,3 +1141,53 @@ fn an_expiring_failure_over_a_limit_is_dropped_by_the_swap() {
     assert_eq!(w.get("urn:test:y").unwrap(), b"x-bound");
     assert_eq!(runs.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn a_composites_two_sub_requests_straddle_a_bind() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let started_tx = Mutex::new(Some(started_tx));
+    let resume_rx = Arc::new(Mutex::new(resume_rx));
+    let composite = Arc::new(AsyncFnEndpoint::new("composite", move |inv| {
+        let started = started_tx.lock().unwrap().take();
+        if let Some(started) = started {
+            let resume_rx = resume_rx.clone();
+            Box::pin(async move {
+                let a = inv.source(&iri("urn:test:a")).await?.bytes;
+                started.send(()).unwrap();
+                resume_rx.lock().unwrap().recv().unwrap();
+                let b = inv.source(&iri("urn:test:b")).await?.bytes;
+                Ok(Representation::new(ReprType::new("text/plain"), [a, b].concat()).cacheable())
+            }) as _
+        } else {
+            Box::pin(async move {
+                let a = inv.source(&iri("urn:test:a")).await?.bytes;
+                let b = inv.source(&iri("urn:test:b")).await?.bytes;
+                Ok(Representation::new(ReprType::new("text/plain"), [a, b].concat()).cacheable())
+            }) as _
+        }
+    }));
+    let registered = composite.clone();
+    let w = world(None, move |r| r.register(registered).unwrap());
+    let declaration = |endpoint: &Arc<FnEndpoint>| {
+        EndpointSpace::new()
+            .bind_arc(Exact::new("urn:test:a"), endpoint.clone())
+            .bind_arc(Exact::new("urn:test:b"), endpoint.clone())
+            .bind_arc(Exact::new("urn:test:e"), composite.clone())
+            .topology()
+            .to_turtle()
+    };
+    w.edit(&declaration(&w.a)).unwrap();
+    let kernel = w.kernel.clone();
+    let running = std::thread::spawn(move || {
+        block_on(kernel.issue(source("urn:test:e"), &Capability::root()))
+            .unwrap()
+            .bytes
+    });
+    started_rx.recv().unwrap();
+    w.edit(&declaration(&w.b)).unwrap();
+    resume_tx.send(()).unwrap();
+    assert_eq!(running.join().unwrap(), b"ab");
+    assert!(!w.cached("urn:test:e"));
+    assert_eq!(w.get("urn:test:e").unwrap(), b"bb");
+}

@@ -891,9 +891,10 @@ impl DynamicSpace {
             state.status.refusal = None;
         }
         // The coarse cut: nothing the old doors served survives. Then the faces derived
-        // from the bindings (catalog, manifold, Meta, the floor memo) recompute. A request
-        // already running keeps the old inner space through its own `Arc`, and the cache
-        // declines to store an answer computed across this cut.
+        // from the bindings (catalog, manifold, Meta, the floor memo) recompute. An endpoint
+        // already resolved finishes on the old doors; later sub-requests resolve in the
+        // new arrangement. The answer is returned, but the cache declines
+        // to store it if it was computed across this cut.
         kernel.cut(self.thread.clone());
         kernel.bindings_changed();
         Ok(())
