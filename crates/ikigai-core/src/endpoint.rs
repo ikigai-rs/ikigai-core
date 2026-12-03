@@ -2728,7 +2728,54 @@ impl<'a> Invocation<'a> {
     /// corridor's pinned instant nor [`with_clock`](Self::with_clock) reaches it: those are
     /// the **world** time [`now`](Self::now) reads, the instant the world is read as of.
     /// Reading operational time does not affect cacheability. It is for admission,
-    /// budgets and expiry, not for computing the answer's contents.
+    /// budgets and expiry, with one exception for answer contents: a **time-bucketed**
+    /// answer depends only on the current period, such as today's date or the current
+    /// minute. Outside a pinned corridor it may compute that period from operational
+    /// time if it declares [`cacheable_until`](crate::Representation::cacheable_until)
+    /// at the period's end. The kernel judges expiry on the same clock, so it will
+    /// not serve the answer after that end. Inside a pinned corridor, compute the
+    /// period from [`pinned_now`](Self::pinned_now) and declare it fully cacheable.
+    /// Content not bounded by a period, such as a running elapsed time or countdown,
+    /// must use [`now`](Self::now) and remain uncached.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    /// use futures::executor::block_on;
+    /// use ikigai_core::{Capability, Clock, EndpointSpace, Exact, FnEndpoint, Iri,
+    ///     Kernel, ReprType, Representation, Request, Time, Verb};
+    ///
+    /// #[derive(Clone)]
+    /// struct TestClock(Arc<AtomicU64>);
+    /// impl Clock for TestClock {
+    ///     fn now(&self) -> Time { Time::from_millis(self.0.load(Ordering::SeqCst)) }
+    /// }
+    /// let clock = TestClock(Arc::new(AtomicU64::new(60_001)));
+    /// let calls = Arc::new(AtomicUsize::new(0));
+    /// let counted = Arc::clone(&calls);
+    /// let minute = FnEndpoint::new("minute", move |inv| {
+    ///     counted.fetch_add(1, Ordering::SeqCst);
+    ///     let now = inv.operational_now().expect("the kernel has a clock");
+    ///     let minute = now.as_millis() / 60_000;
+    ///     let end = Time::from_millis((minute + 1) * 60_000);
+    ///     Ok(Representation::new(ReprType::new("text/plain"), minute.to_string())
+    ///         .cacheable_until(end))
+    /// });
+    /// let kernel = Kernel::new(Arc::new(
+    ///     EndpointSpace::new().bind(Exact::new("urn:minute"), minute),
+    /// )).with_clock(Arc::new(clock.clone()));
+    /// let read = || block_on(kernel.issue(
+    ///     Request::new(Verb::Source, Iri::parse("urn:minute").unwrap()),
+    ///     &Capability::root(),
+    /// )).unwrap().bytes;
+    /// assert_eq!(read(), b"1");
+    /// clock.0.store(119_999, Ordering::SeqCst);
+    /// assert_eq!(read(), b"1");
+    /// assert_eq!(calls.load(Ordering::SeqCst), 1);
+    /// clock.0.store(120_000, Ordering::SeqCst);
+    /// assert_eq!(read(), b"2");
+    /// assert_eq!(calls.load(Ordering::SeqCst), 2);
+    /// ```
     pub fn operational_now(&self) -> Option<Time> {
         match self.issuer {
             Some(issuer) => issuer.now(),
