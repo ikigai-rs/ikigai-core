@@ -96,10 +96,23 @@ fn once_every_entry_is_evicted_only_the_residents_sets_are_alive() {
         bound as u64,
         "no set outlives every entry that rests on it"
     );
+    // Churn: 3,000 fillers through a bound of four leave about 3,000 dead registrations
+    // unless the amortized prune drops them. `registrations` counts the dead too, so the
+    // bound is on the live ones, plus the prune floor (1,024), plus slack for the
+    // additions that trigger a prune.
+    for n in 0..3_000 {
+        read(&kernel, &format!("urn:fill:{}", 1_000 + n));
+    }
     let census = kernel.cone_census();
+    let alive = census.registrations - census.dead_registrations;
     assert!(
-        census.dead_registrations <= 1_024 + census.registrations,
+        census.dead_registrations <= alive + 1_024 + 16,
         "{census:?}"
+    );
+    assert_eq!(
+        Kernel::cone_sets_alive() - before,
+        bound as u64,
+        "the churn's sets died with their entries"
     );
     assert!(kernel.cone_disagreements().is_empty());
     drop(kernel);

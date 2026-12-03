@@ -909,9 +909,25 @@ fn answered(
     }
 }
 
-/// Drives one seed; returns how many cuts reached a stored parent of an evicted child
-/// (`cut_and_check`).
-fn drive(seed: u64, budget: Budget) -> usize {
+/// What one seed's drive met.
+#[derive(Clone, Copy, Default)]
+struct Driven {
+    /// How many cuts reached a stored parent of an evicted child (`cut_and_check`).
+    orphans: usize,
+    /// How many armed cuts fired inside an evaluation, in this seed's world alone.
+    raced: usize,
+}
+
+impl std::ops::AddAssign for Driven {
+    fn add_assign(&mut self, other: Driven) {
+        self.orphans += other.orphans;
+        self.raced += other.raced;
+    }
+}
+
+/// Drives one seed; returns what it met. Each count is this drive's own, never another
+/// test's: the tests in this binary run in parallel.
+fn drive(seed: u64, budget: Budget) -> Driven {
     let mut orphans = 0;
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let world = Arc::new(Mutex::new(World::generate(&mut rng)));
@@ -1032,24 +1048,20 @@ fn drive(seed: u64, budget: Budget) -> usize {
         "seed {seed} {budget:?}: the cone and today's path disagreed: {found:#?}"
     );
     let raced = world.lock().unwrap().raced;
-    RACED.fetch_add(raced, std::sync::atomic::Ordering::Relaxed);
-    orphans
+    Driven { orphans, raced }
 }
-
-/// How many armed cuts fired inside an evaluation, across every seed run so far.
-static RACED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[test]
 fn every_answer_and_every_cut_matches_the_oracle() {
-    let orphans: usize = (0..SEEDS).map(|seed| drive(seed, UNBOUNDED)).sum();
-    assert!(
-        RACED.load(std::sync::atomic::Ordering::Relaxed) > 0,
-        "no armed cut fired"
-    );
+    let mut met = Driven::default();
+    for seed in 0..SEEDS {
+        met += drive(seed, UNBOUNDED);
+    }
+    assert!(met.raced > 0, "no armed cut fired");
     // The cuts above include children evicted before their thread was cut while a parent
     // stayed stored, and every such parent was dropped (`cut_and_check`).
     assert!(
-        orphans > 0,
+        met.orphans > 0,
         "no cut reached a stored parent of an evicted child"
     );
 }
@@ -1063,8 +1075,9 @@ fn every_answer_and_every_cut_matches_the_oracle() {
 #[test]
 fn under_a_small_budget_every_answer_and_every_cut_matches_the_oracle() {
     for clean_reuse in [true, false] {
+        let mut met = Driven::default();
         for seed in 0..SEEDS {
-            drive(
+            met += drive(
                 seed,
                 Budget {
                     max_depth: 3,
@@ -1073,6 +1086,10 @@ fn under_a_small_budget_every_answer_and_every_cut_matches_the_oracle() {
                 },
             );
         }
+        assert!(
+            met.raced > 0,
+            "clean reuse {clean_reuse}: no armed cut fired"
+        );
     }
 }
 
@@ -1083,11 +1100,11 @@ fn under_a_small_budget_every_answer_and_every_cut_matches_the_oracle() {
 /// each set explicitly. Every disagreement fails the seed that met it.
 #[test]
 fn with_the_cone_every_answer_and_every_cut_matches_the_oracle() {
-    let before = RACED.load(std::sync::atomic::Ordering::Relaxed);
     let mut orphans = 0;
     for (max_depth, clean_reuse) in [(64, false), (64, true), (3, true), (3, false)] {
+        let mut met = Driven::default();
         for seed in 0..SEEDS {
-            orphans += drive(
+            met += drive(
                 seed,
                 Budget {
                     max_depth,
@@ -1096,13 +1113,14 @@ fn with_the_cone_every_answer_and_every_cut_matches_the_oracle() {
                 },
             );
         }
+        assert!(
+            met.raced > 0,
+            "depth {max_depth}, clean reuse {clean_reuse}: no armed cut fired"
+        );
+        orphans += met.orphans;
     }
     assert!(
         orphans > 0,
         "no cut reached a stored parent of an evicted child"
-    );
-    assert!(
-        RACED.load(std::sync::atomic::Ordering::Relaxed) > before,
-        "no armed cut fired"
     );
 }

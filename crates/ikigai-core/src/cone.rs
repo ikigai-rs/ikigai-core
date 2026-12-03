@@ -174,8 +174,11 @@ struct ConeState {
     /// Registrations and stamps added since the last [`prune`](ConeState::prune).
     added: usize,
     /// How many may be added before the next prune: what the last one kept, at least
-    /// [`PRUNE_FLOOR`]. So dead registrations and stamps never outnumber live ones by more
-    /// than that, and a prune costs O(1) amortized per addition.
+    /// [`PRUNE_FLOOR`]. So dead registrations and stamps never exceed the live count AT THE
+    /// LAST PRUNE plus that floor (plus the one addition that triggers the next), and a
+    /// prune costs O(1) amortized per addition. A prune runs only on an addition: after a
+    /// mass eviction with no admissions or cuts, the dead weak registrations and stamps
+    /// (and the `ArcInner` blocks their `Weak`s keep) stay until the next one.
     prune_at: usize,
 }
 
@@ -186,7 +189,9 @@ impl ConeState {
     /// Drop every dead registration, empty row and dead set's stamp once enough were added
     /// since the last prune (ledger #4681: a thread's row is otherwise pruned only when
     /// that thread is cut or admitted again, so rows of threads never cut again would
-    /// keep their dead registrations forever).
+    /// keep their dead registrations forever). The bound this keeps is the live count at
+    /// the last prune plus [`PRUNE_FLOOR`], not today's live count: nothing prunes between
+    /// additions, so a mass eviction with no admission after it leaves its dead behind.
     fn prune_if_due(&mut self) {
         if self.added <= self.prune_at.max(PRUNE_FLOOR) {
             return;
@@ -521,8 +526,12 @@ mod tests {
             drop(sets);
             let census = cone.census();
             worst = worst.max(census.dead_registrations);
+            // `registrations` counts the dead too: the bound is on the live ones (the
+            // chain's 100), plus the floor, plus one round's additions past it. Without
+            // pruning, 100 more die every round and this fails by round 12.
+            let alive = census.registrations - census.dead_registrations;
             assert!(
-                census.dead_registrations <= PRUNE_FLOOR + 100 + census.registrations,
+                census.dead_registrations <= alive + PRUNE_FLOOR + 100,
                 "round {round}: {census:?}"
             );
         }
