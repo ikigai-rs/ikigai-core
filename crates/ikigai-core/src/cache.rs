@@ -1328,6 +1328,105 @@ pub struct ReprCache {
     /// resolution path looks a failure up only on a cache that has ever held one, so a
     /// kernel whose endpoints state no failure expiry pays one atomic load for it.
     failed_once: AtomicBool,
+    /// Single-flight (ledger #4733, a prototype behind `Kernel::with_single_flight`, off by
+    /// default): off, the table below is never touched and a miss costs one atomic load more.
+    single_flight: AtomicBool,
+    /// Evaluations in flight, by cache key and depth. See [`Flight`].
+    flights: FlightTable,
+}
+
+/// Evaluations in flight, by cache key and depth.
+type FlightTable = Arc<Mutex<HashMap<(CacheKey, u32), Arc<Flight>>>>;
+
+/// What [`ReprCache::enter_flight`] says to a miss.
+pub(crate) enum Entry {
+    /// No identical miss is in flight: evaluate, and hold the guard until the answer is
+    /// stored (or the evaluation ends any other way).
+    Lead(FlightGuard),
+    /// An identical miss is evaluating: wait for it, then look the cache up again.
+    Follow(Arc<Flight>),
+    /// Single-flight is off.
+    Off,
+}
+
+/// One evaluation in flight, awaited by the identical misses that arrived during it.
+///
+/// A waiter is not handed the leader's answer: it is released when the leader ends, and
+/// looks the cache up again. So what is shared is exactly what the cache keeps: an answer
+/// the store accepted, a failure with a stated expiry. An answer that was not stored
+/// (volatile, one-shot, declined by a cut that landed during the flight), an error not
+/// cached, a leader that was dropped or panicked: the lookup misses and the waiter
+/// evaluates for itself, concurrently with the other waiters, never in turn.
+#[derive(Default)]
+pub(crate) struct Flight {
+    state: Mutex<FlightState>,
+}
+
+#[derive(Default)]
+struct FlightState {
+    ended: bool,
+    wakers: Vec<std::task::Waker>,
+}
+
+impl Flight {
+    /// A future that completes when the leader has ended.
+    pub(crate) fn ended(self: &Arc<Self>) -> Ended {
+        Ended(Arc::clone(self))
+    }
+
+    fn end(&self) {
+        let wakers = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.ended = true;
+            std::mem::take(&mut state.wakers)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+}
+
+/// See [`Flight::ended`].
+pub(crate) struct Ended(Arc<Flight>);
+
+impl std::future::Future for Ended {
+    type Output = ();
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.ended {
+            return std::task::Poll::Ready(());
+        }
+        if !state.wakers.iter().any(|w| w.will_wake(cx.waker())) {
+            state.wakers.push(cx.waker().clone());
+        }
+        std::task::Poll::Pending
+    }
+}
+
+/// The leader's hold on its flight. Dropping it, on any path (an answer, an error, a
+/// canceled future, a panic unwinding), removes the flight and releases every waiter.
+pub(crate) struct FlightGuard {
+    flights: FlightTable,
+    key: (CacheKey, u32),
+    flight: Arc<Flight>,
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        {
+            let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+            if flights
+                .get(&self.key)
+                .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
+            {
+                flights.remove(&self.key);
+            }
+        }
+        self.flight.end();
+    }
 }
 
 struct CacheState {
@@ -1402,7 +1501,37 @@ impl ReprCache {
             policy,
             cut_seq: AtomicU64::new(0),
             failed_once: AtomicBool::new(false),
+            single_flight: AtomicBool::new(false),
+            flights: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Turn single-flight on or off (a prototype, ledger #4733). Set before use.
+    pub(crate) fn set_single_flight(&self, on: bool) {
+        self.single_flight.store(on, Ordering::Relaxed);
+    }
+
+    /// A miss for `key` at `depth`: lead its evaluation, or follow the one in flight.
+    ///
+    /// ★ Keyed by depth too, so a waiter only ever waits for a leader at its own depth,
+    /// and a leader waits only on what it issues, one level deeper: waits are strictly
+    /// increasing in depth, so a request that (through a cycle) issues itself can never
+    /// wait on its own flight. It is refused by the depth budget as before.
+    pub(crate) fn enter_flight(&self, key: &CacheKey, depth: u32) -> Entry {
+        if !self.single_flight.load(Ordering::Relaxed) {
+            return Entry::Off;
+        }
+        let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flight) = flights.get(&(*key, depth)) {
+            return Entry::Follow(Arc::clone(flight));
+        }
+        let flight = Arc::new(Flight::default());
+        flights.insert((*key, depth), Arc::clone(&flight));
+        Entry::Lead(FlightGuard {
+            flights: Arc::clone(&self.flights),
+            key: (*key, depth),
+            flight,
+        })
     }
 
     /// Choose how validity is decided (ledger #4681): with `on`, by the cone's stamps;

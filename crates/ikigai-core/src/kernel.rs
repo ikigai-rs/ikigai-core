@@ -3372,6 +3372,16 @@ impl Kernel {
     /// moves the HIT check onto stamps, not the build.
     ///
     /// Set it before the kernel is used.
+    /// Coalesce identical concurrent cache misses (ledger #4733, a prototype, off by default):
+    /// the first miss for a key evaluates, the identical ones that arrive meanwhile wait for
+    /// it and are served what it stored; anything it did not store, they evaluate for
+    /// themselves. Set it before the kernel is used.
+    #[doc(hidden)]
+    pub fn with_single_flight(self, on: bool) -> Self {
+        self.cache.set_single_flight(on);
+        self
+    }
+
     pub fn with_cone_validity(mut self, on: bool) -> Self {
         self.cone_validity = on;
         let shadow = self.cache.cone_shadowing();
@@ -5675,6 +5685,8 @@ impl Kernel {
         // which turns an answer of "still valid until T" into the stored body. A cut entry
         // is never offered. One pointer in this frame, which every nesting level pays for.
         let mut offer: Option<Arc<Offer>> = None;
+        // Held to the end of this function on every path: releases the waiters.
+        let mut _flight: Option<crate::cache::FlightGuard> = None;
         // ★ A CACHED FAILURE IS SERVED LIKE AN ENTRY (ledger #2657): an error the
         // endpoint answered with a stated expiry, until that expiry or a cut of a thread
         // it hung from (`served_from_cache`).
@@ -5697,6 +5709,42 @@ impl Kernel {
             let lookup = (key, buffer, incoming.as_ref(), &mut offer, &run, depth);
             if let Some(served) = self.served_from_cache(lookup, failed.as_deref_mut(), hit) {
                 return served;
+            }
+            // ★ SINGLE-FLIGHT (ledger #4733, a prototype; off unless `with_single_flight`).
+            // An identical miss already evaluating (same key, so the same capability
+            // fingerprint, and the same depth): wait for it to end, then look up again. What
+            // it stored is a hit; anything else (not stored, a cut, a failure with no expiry,
+            // a leader dropped) is a miss and this request evaluates for itself, without
+            // joining another flight, so waiters never evaluate in turn.
+            if request.verb != Verb::Meta {
+                match self.cache.enter_flight(&key, depth) {
+                    crate::cache::Entry::Off => {}
+                    crate::cache::Entry::Lead(guard) => _flight = Some(guard),
+                    crate::cache::Entry::Follow(ahead) => {
+                        ahead.ended().await;
+                        let hit = Hit {
+                            trace: &trace,
+                            request: &request,
+                            capability,
+                            span,
+                            parent,
+                            started,
+                            scope: &scope,
+                            alias,
+                            answered,
+                            levels,
+                            defaulted: &defaulted,
+                            collected: &collected,
+                            row,
+                        };
+                        let lookup = (key, buffer, incoming.as_ref(), &mut offer, &run, depth);
+                        if let Some(served) =
+                            self.served_from_cache(lookup, failed.as_deref_mut(), hit)
+                        {
+                            return served;
+                        }
+                    }
+                }
             }
         }
 
