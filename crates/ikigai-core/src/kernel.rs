@@ -1826,6 +1826,7 @@ const PROBE_MEMO_PER_NAME: usize = 8;
 /// never again while the contract may be kept.
 #[derive(Default)]
 struct ProbeMemo {
+    generation: AtomicU64,
     names: RwLock<HashMap<String, Vec<ProbeEntry>>>,
 }
 
@@ -1865,6 +1866,7 @@ impl ProbeMemo {
         canonical: Option<&Iri>,
         keep: Keep,
         now: Option<Time>,
+        generation: u64,
     ) {
         let same = |entry: &ProbeEntry| {
             entry.keep == keep
@@ -1877,6 +1879,9 @@ impl ProbeMemo {
         };
         {
             let names = self.names.read().expect("probe memo lock");
+            if self.generation.load(Ordering::Relaxed) != generation {
+                return;
+            }
             let held = names
                 .get(target)
                 .and_then(|entries| entries.iter().find(|e| e.is(verb, scope)));
@@ -1888,6 +1893,9 @@ impl ProbeMemo {
             }
         }
         let mut names = self.names.write().expect("probe memo lock");
+        if self.generation.load(Ordering::Relaxed) != generation {
+            return;
+        }
         if keep == Keep::Never {
             if let Some(entries) = names.get_mut(target) {
                 entries.retain(|e| !e.is(verb, scope));
@@ -1945,7 +1953,9 @@ impl ProbeMemo {
     }
 
     fn clear(&self) {
-        self.names.write().expect("probe memo lock").clear();
+        let mut names = self.names.write().expect("probe memo lock");
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        names.clear();
     }
 
     #[cfg(test)]
@@ -5196,6 +5206,9 @@ impl Kernel {
         // an over-early snapshot only ever costs a decline (never caching is safe;
         // caching a stale answer is not). See `cache.rs` for the race it closes.
         let taken = self.cache.snapshot();
+        // A binding change can clear the probe memo while resolution is in flight.
+        // Capture its generation before resolving so an old contract cannot refill it.
+        let probe_generation = self.probes.generation.load(Ordering::Relaxed);
 
         // ★ LOGICAL REWRITE, FIRST. A rewrite the kernel holds the table for is
         // applied before ANYTHING else reads the target: before the `urn:kernel:*`
@@ -5567,6 +5580,7 @@ impl Kernel {
                 probed_as.as_ref().map(|_| &request.target),
                 keep,
                 started,
+                probe_generation,
             );
         }
         let mut defaulted = prefill(&mut request, &defaults);
@@ -15024,6 +15038,60 @@ mod tests {
             space.metas(),
             1,
             "so the next probe reads the contract again"
+        );
+    }
+
+    #[test]
+    fn old_resolution_must_not_restore_probe_defaults_after_bindings_changed() {
+        use std::sync::mpsc;
+        struct Paused {
+            mount: Arc<Mountish>,
+            started: Mutex<Option<mpsc::Sender<()>>>,
+            resume: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Space for Paused {
+            fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+                let result = self.mount.resolve(request, scope);
+                if request.verb == Verb::Source {
+                    let started = self.started.lock().unwrap().take();
+                    if let Some(started) = started {
+                        started.send(()).unwrap();
+                        self.resume.lock().unwrap().recv().unwrap();
+                    }
+                }
+                result
+            }
+        }
+        let mount = Mountish::new(true, ContractCaching::UntilRebind);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let kernel = Arc::new(Kernel::new(Arc::new(crate::Threaded::new(
+            Arc::new(Paused {
+                mount: mount.clone(),
+                started: Mutex::new(Some(started_tx)),
+                resume: Mutex::new(resume_rx),
+            }),
+            "urn:test:probe-space",
+        ))));
+        let old_kernel = kernel.clone();
+        let old = std::thread::spawn(move || {
+            block_on(old_kernel.issue(mounted_read(), &Capability::root())).unwrap()
+        });
+        started_rx.recv().unwrap();
+        *mount.default.lock().unwrap() = ",";
+        kernel.cut("urn:test:probe-space");
+        kernel.bindings_changed();
+        assert_eq!(
+            block_on(kernel.issue(mounted_read(), &Capability::root()))
+                .unwrap()
+                .bytes,
+            b"[,]"
+        );
+        resume_tx.send(()).unwrap();
+        assert_eq!(old.join().unwrap().bytes, b"[ ]");
+        assert!(
+            kernel.is_cached(&mounted_read(), &Capability::root()),
+            "probe must use the new default"
         );
     }
 

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Cache probes retain the current binding's defaults** (ledger #4695). A request
+  resolved before a binding change can no longer restore its old defaults to the
+  cache-status probe after the binding change clears them. This corrects `is_cached`;
+  served answers are unchanged. No persisted data changes.
+
 ### Changed
 
 - **Live clock reads are cache dependencies** (ledger #4680). This is a behavior change.
@@ -14,6 +21,10 @@
   still be cached. No persisted data changes.
 
 ### Internal
+
+- **Swap and cache race schedules are pinned** (ledger #4695). Tests cover a composite
+  straddling a dynamic bind, concurrent misses for one key, and host-managed swaps
+  before their thread cut. These tests preserve today's behavior.
 
 - **The cone's shadow compares cuts and dependents, and the cone is measured** (ledger #4681,
   Steps 3 and 4). `Kernel::with_cone_validity` is still off by default, so nothing a host
