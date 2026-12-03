@@ -1,8 +1,8 @@
 //! The cone (ledger #4681, `docs/design/golden-thread-cost.md` §8.2.6): dependency sets
 //! that point at their children's sets, and a cut that walks its cone.
 //!
-//! **Nothing consults this yet.** No kernel builds a [`ConeSet`], and no cache decision reads
-//! a stamp: today's path (the cut log, the last-cut table, the sweep of §7.2) is the only
+//! **Consulted only behind `Kernel::with_cone_validity` (off by default).** With the switch
+//! off no kernel builds a [`ConeSet`] and no cache decision reads a stamp: today's path (the cut log, the last-cut table, the sweep of §7.2) is the only
 //! one that decides validity. This module is the structure the switch (Step 2) will select,
 //! landed first on its own so that §8.2.6's four conditions are pinned on the structure
 //! before any cache decision depends on it.
@@ -42,6 +42,19 @@ pub(crate) struct ConeSet {
     children: Vec<Arc<ConeSet>>,
     /// Every set built over this one, held weakly so a parent is freed with its last holder.
     parents: Mutex<Vec<Weak<ConeSet>>>,
+    /// The id of the [`Cone`] that admitted this set (`0` before any has): a set another
+    /// cache admitted is not indexed or stamped here, so a builder flattens it.
+    owner: AtomicU64,
+}
+
+impl std::fmt::Debug for ConeSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConeSet")
+            .field("id", &self.id)
+            .field("own", &self.own.len())
+            .field("children", &self.children.len())
+            .finish()
+    }
 }
 
 impl ConeSet {
@@ -53,6 +66,7 @@ impl ConeSet {
             own,
             children,
             parents: Mutex::new(Vec::new()),
+            owner: AtomicU64::new(0),
         });
         for child in &set.children {
             let mut parents = child.parents.lock().unwrap_or_else(|e| e.into_inner());
@@ -100,9 +114,18 @@ impl ConeSet {
 }
 
 /// One cache's view of the cone: its stamps and its thread index.
-#[derive(Default)]
 pub(crate) struct Cone {
+    id: u64,
     state: Mutex<ConeState>,
+}
+
+impl Default for Cone {
+    fn default() -> Self {
+        Cone {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            state: Mutex::default(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -120,7 +143,30 @@ impl Cone {
     /// Index `set`'s own threads in this cache. Every set an entry of this cache rests on,
     /// directly or below, must be admitted, or a cut of its threads is lost.
     pub(crate) fn admit(&self, set: &Arc<ConeSet>) {
+        self.admit_stamped(set, 0);
+    }
+
+    /// Whether this cache admitted `set` (so it is indexed and stamped here).
+    pub(crate) fn owns(&self, set: &ConeSet) -> bool {
+        set.owner.load(Ordering::Acquire) == self.id
+    }
+
+    /// [`admit`](Self::admit), with the set born already stamped at the greatest of `floor`
+    /// (the last cut of any thread it adds itself, which the index never saw) and its
+    /// children's stamps (a cut that reached a child before this set registered with it).
+    /// A set born stamped later than a request's snapshot is declined by that request's
+    /// store: the cut it missed is not lost.
+    pub(crate) fn admit_stamped(&self, set: &Arc<ConeSet>, floor: u64) {
         let mut state = self.lock();
+        let born = set
+            .children
+            .iter()
+            .filter_map(|c| state.stamps.get(&c.id).map(|(_, s)| *s))
+            .fold(floor, u64::max);
+        if born > 0 {
+            state.stamps.insert(set.id, (Arc::downgrade(set), born));
+        }
+        set.owner.store(self.id, Ordering::Release);
         for thread in &set.own {
             let holders = state.index.entry(thread.clone()).or_default();
             holders.retain(|w| w.strong_count() > 0);
@@ -136,8 +182,26 @@ impl Cone {
     /// Cut `threads`: stamp every set in their cones once with a new sequence. Returns
     /// that sequence and how many sets the walk stamped.
     pub(crate) fn cut<'a>(&self, threads: impl IntoIterator<Item = &'a Thread>) -> (u64, usize) {
+        self.cut_numbered(None, threads)
+    }
+
+    /// [`cut`](Self::cut) at a sequence the caller numbers (the cache's own, so stamps and
+    /// entries' store sequences share one count).
+    pub(crate) fn cut_to<'a>(
+        &self,
+        seq: u64,
+        threads: impl IntoIterator<Item = &'a Thread>,
+    ) -> (u64, usize) {
+        self.cut_numbered(Some(seq), threads)
+    }
+
+    fn cut_numbered<'a>(
+        &self,
+        numbered: Option<u64>,
+        threads: impl IntoIterator<Item = &'a Thread>,
+    ) -> (u64, usize) {
         let mut state = self.lock();
-        state.seq += 1;
+        state.seq = numbered.unwrap_or(state.seq + 1);
         let seq = state.seq;
         let mut stack: Vec<Arc<ConeSet>> = Vec::new();
         for thread in threads {

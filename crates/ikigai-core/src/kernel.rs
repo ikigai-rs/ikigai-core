@@ -862,6 +862,9 @@ pub struct Kernel {
     /// where its depth consumed still fits (ledger #4581); see
     /// [`with_clean_reuse`](Self::with_clean_reuse). On by default since 0.5.7.
     clean_reuse: bool,
+    /// Whether the cone decides cache validity ([`with_cone_validity`](Self::with_cone_validity)).
+    /// Off by default (ledger #4681).
+    cone_validity: bool,
     /// The longest a failure with a stated expiry is cached for (ledger #2657); see
     /// [`with_failure_ceiling`](Self::with_failure_ceiling).
     failure_ceiling: std::time::Duration,
@@ -2117,6 +2120,7 @@ impl Kernel {
             subclass_closure: BTreeMap::new(),
             max_depth: DEFAULT_MAX_DEPTH,
             clean_reuse: true,
+            cone_validity: crate::cache::forced_shadow(),
             failure_ceiling: DEFAULT_FAILURE_CEILING,
             retry: None,
             memory: crate::run::MemoryLimits::default(),
@@ -3336,8 +3340,54 @@ impl Kernel {
     /// # let _ = kernel; }
     /// ```
     pub fn with_cache_policy(mut self, policy: Arc<dyn CachePolicy>) -> Self {
+        let (on, shadow) = (self.cone_validity, self.cache.cone_shadowing());
         self.cache = ReprCache::new(policy);
+        self.cache.set_cone_validity(on, shadow);
         self
+    }
+
+    /// Decide cache validity by the **cone** (builder; ledger #4681): each answer's
+    /// dependency set holds its own threads and points at its children's sets, and a cut
+    /// walks up from the threads it names, stamping every set above them once; an entry is
+    /// valid while its set's stamp is no later than its store (`docs/design/golden-thread-cost.md`
+    /// §8.2.6). **Off by default**, and with it off nothing here runs: today's cut log, last-cut
+    /// table and sweep decide, unchanged.
+    ///
+    /// With it on, the same entries are dropped on the same cuts. Today's cut log and last-cut
+    /// table are still kept: the store's race check also reads the log by name (it covers a
+    /// cut that landed before a thread was indexed), the last cut of a thread seeds the stamp
+    /// of a set born after it, and the listeners' dependents and `urn:kernel:cache` are read
+    /// from the entries as before. The flat thread sets (`Representation::threads`) are
+    /// still built, so a union past the containment witnesses' reach still walks: this step
+    /// moves the HIT check onto stamps, not the build.
+    ///
+    /// Set it before the kernel is used.
+    pub fn with_cone_validity(mut self, on: bool) -> Self {
+        self.cone_validity = on;
+        let shadow = self.cache.cone_shadowing();
+        self.cache.set_cone_validity(on, shadow);
+        self
+    }
+
+    /// Also decide every cache validity question by today's path, and record each
+    /// disagreement with the cone's answer ([`cone_disagreements`](Self::cone_disagreements)).
+    /// For tests: it makes every hit pay for both. Needs [`with_cone_validity`](Self::with_cone_validity).
+    #[doc(hidden)]
+    pub fn with_cone_shadow(self, on: bool) -> Self {
+        let cone = self.cone_validity;
+        self.cache.set_cone_validity(cone, on);
+        self
+    }
+
+    /// Whether the cone decides validity here ([`with_cone_validity`](Self::with_cone_validity)).
+    pub fn cone_validity(&self) -> bool {
+        self.cone_validity
+    }
+
+    /// What the shadow found: each cache decision where the cone and today's path differed.
+    #[doc(hidden)]
+    pub fn cone_disagreements(&self) -> Vec<String> {
+        self.cache.cone_disagreements()
     }
 
     /// Install a logical-rewrite table (builder): stable logical names resolve to
@@ -3617,6 +3667,34 @@ impl Kernel {
         );
         self.record_resolution(request, started, Outcome::Cached, credited(stored_row));
         Some(Ok(cached))
+    }
+
+    /// The cone's set for an answer (ledger #4681): its own threads (what the endpoint
+    /// declared on `answer` when it carries no set, what the invocation recorded as its own,
+    /// and `more`: the target's name and the piped provenance's threads) over its children's
+    /// sets (the sub-answers', and `answer`'s own set when the endpoint passed one through).
+    /// `None` when the answer depends on nothing.
+    fn cone_answer<B>(
+        &self,
+        answer: &Representation<B>,
+        mut children: Vec<Arc<crate::cone::ConeSet>>,
+        mut own: Vec<Thread>,
+        more: impl IntoIterator<Item = Thread>,
+    ) -> Option<Arc<crate::cone::ConeSet>> {
+        match answer.cone() {
+            Some(set) => children.push(set.clone()),
+            None => own.extend(answer.threads().iter().cloned()),
+        }
+        own.extend(more);
+        own.sort();
+        own.dedup();
+        if own.is_empty() && children.is_empty() {
+            return None;
+        }
+        if own.is_empty() && children.len() == 1 && self.cache.owns_cone(&children[0]) {
+            return children.pop();
+        }
+        Some(self.cache.cone_set(own, children))
     }
 
     /// What a failed invocation depended on ([`Invocation::failure_dependencies`]),
@@ -5010,7 +5088,19 @@ impl Kernel {
         let representation = if let Some(incoming) = &incoming {
             let threads = representation.thread_set().with_names(&incoming.threads);
             let expiry = representation.expiry.most_restrictive(incoming.expiry);
-            representation.with_expiry(expiry).with_threads(threads)
+            let cone = self.cone_validity.then(|| {
+                self.cone_answer(
+                    &representation,
+                    Vec::new(),
+                    Vec::new(),
+                    incoming.threads.iter().cloned(),
+                )
+            });
+            let representation = representation.with_expiry(expiry).with_threads(threads);
+            match cone.flatten() {
+                Some(set) => representation.with_cone(set),
+                None => representation,
+            }
         } else {
             representation
         };
@@ -5652,6 +5742,7 @@ impl Kernel {
                 } else {
                     self.grant_at(&request.target, probed_as.as_ref(), answering.as_ref())
                 });
+            invocation.recording_cones(self.cone_validity);
             invocation.offer(offer.as_deref());
             // A body attached under a NONCE id (ledger #2239, #2402) makes this request one
             // that can never be asked for again, whether or not the endpoint reads it: its
@@ -5870,7 +5961,23 @@ impl Kernel {
                 }
                 _ => representation,
             };
-            representation.with_expiry(effective).with_threads(threads)
+            let cone = self.cone_validity.then(|| {
+                let (children, own) = invocation.cone_parts();
+                let target =
+                    (effective != Expiry::Always).then(|| Thread::from(request.target.as_str()));
+                let incoming_threads = incoming.iter().flat_map(|i| i.threads.iter().cloned());
+                self.cone_answer(
+                    &representation,
+                    children,
+                    own,
+                    target.into_iter().chain(incoming_threads),
+                )
+            });
+            let representation = representation.with_expiry(effective).with_threads(threads);
+            match cone.flatten() {
+                Some(set) => representation.with_cone(set),
+                None => representation,
+            }
         };
         if request.verb == Verb::Meta {
             // Meta does not invoke the described endpoint, so it skips the note-merging
