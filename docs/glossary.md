@@ -59,6 +59,24 @@ name explicitly, with `Kernel::cut`.
 The case it is NOT: an endpoint that writes state other readers reach under a different name (a
 table, a region) and cuts that name itself is cutting a golden thread.
 
+## Statelessness
+
+An endpoint's choice of sub-requests may depend only on its own request and the answers it has had
+so far. Any state it keeps between calls is declared as a golden thread: a named virtual resource
+its answers depend on, which the code that writes the state cuts. It is never hidden in the
+endpoint, as a counter in a field, a private cache, or a file or clock read around the kernel.
+
+The reason is reuse. A cache can serve an answer again only while everything the answer depends on
+is named. Hidden state has no name, so the only sound cache over an endpoint that keeps it
+recomputes on every read. State that is located, in the identifier (the target and its arguments),
+in the arrangement (the spaces and their bindings) or in a declared golden thread, lets an answer
+be reused until that location changes, and a cut says when it has.
+
+The rule follows the formal model. The Hypothesis H row of
+[`formalism/README.md`](formalism/README.md) says how ikigai checks the related condition that an
+endpoint reaches the world only through requests: structurally for a wasm module, by review for an
+in-process Rust endpoint.
+
 ## Which code carries each term today
 
 | term | code identifiers |
