@@ -4,7 +4,7 @@
 //!
 //! Beside it, one test per forced decision in `alias.rs` — capability ordering
 //! (both directions), what `Meta` reports, whether the two names share a cache
-//! entry and a golden thread, what the catalog lists, and how chains and cycles
+//! entry and a dependency, what the catalog lists, and how chains and cycles
 //! terminate.
 
 use std::sync::{Arc, Mutex};
@@ -36,7 +36,7 @@ fn migration() -> Arc<AliasTable> {
 }
 
 /// A mutable cell exposed as a resource: `Source` is cacheable and hangs off the
-/// golden thread named after the resource, `Sink` replaces the value. The kernel
+/// thread named after the resource (a dependency the kernel records), `Sink` replaces the value. The kernel
 /// cuts that thread on a successful mutating verb, so a stale `Source` recomputes.
 fn cell(name: &'static str, value: Arc<Mutex<String>>) -> FnEndpoint {
     FnEndpoint::new(name, move |inv| {
@@ -226,7 +226,7 @@ fn meta_reports_the_backing_endpoints_self_description() {
     assert_eq!(described.bytes, b"to-upper");
 }
 
-// ------------------------------- decision 3: one cache entry, one golden thread
+// --------------------------------- decision 3: one cache entry, one dependency
 
 #[test]
 fn a_sink_through_one_name_invalidates_a_source_through_the_other() {
@@ -486,7 +486,7 @@ fn the_kernel_namespace_cannot_be_aliased_away() {
 // canonicalizes at the top of the resolution path from a table the kernel HOLDS;
 // an `Alias` composed by hand under another overlay — `RateLimit::new(Alias::new(…))`
 // is the real shape — rewrote correctly and the kernel never learned of it, so the
-// logical and the backing name got a cache entry and a golden thread each. Every
+// logical and the backing name got a cache entry and a dependency each. Every
 // test below runs on a kernel with **no** table of its own.
 
 /// The interception-overlay shape `ikigai-throttle` uses: resolve through, then

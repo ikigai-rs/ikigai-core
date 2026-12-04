@@ -4,7 +4,7 @@
 //! core's terms and every face can map it. It is a [`Representation`] of the reserved media
 //! type [`REDIRECT_MEDIA_TYPE`], not a field: a new field on `Representation` would break
 //! every struct literal downstream, and a reserved type crosses a wire as ordinary bytes plus
-//! a type, and is cached and golden-threaded like any other answer.
+//! a type, and is cached with its dependencies like any other answer.
 
 use serde::{Deserialize, Serialize};
 

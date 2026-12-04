@@ -1,4 +1,4 @@
-# What a golden thread costs, and how to stop paying for everything beneath it
+# What a dependency set costs, and how to stop paying for everything beneath it
 
 **Status:** design spike, 2026-11-28, ledger #4578. Nothing in core's caching changes here.
 The deliverable is this note and the benchmark `crates/ikigai-core/examples/thread_chain.rs`,
@@ -6,11 +6,15 @@ which gives the before and after of whichever option is built. The code is the s
 this note and the code disagree; `docs/formalism/README.md` §4 (R4.1 to R4.5) is the
 contract any change has to keep.
 
+**Terms:** `docs/glossary.md`. The file keeps its old name so links to it hold; what it measures
+is the dependency set an answer carries, golden threads and recorded dependencies alike, and
+"thread" below means the shared mechanism.
+
 ---
 
 ## 1. The claim, reproduced
 
-The item says a cacheable answer's golden threads grow with everything beneath it, and the
+The item says a cacheable answer's dependency set grows with everything beneath it, and the
 kernel's cost per request grows linearly with them, while depth alone costs nothing. Both
 halves hold.
 

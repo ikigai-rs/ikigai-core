@@ -31,7 +31,7 @@ replayable body, a file or a store, has no `CacheEntry` to become until it is re
 
 ## The part that is the problem: validity across processes
 
-### 1. Golden-thread generations are per-process counters
+### 1. Thread generations are per-process counters
 
 An entry pins each thread it depends on to the generation that thread held when the
 entry was stored — `("urn:data:books", 6)`. The number is a count of cuts *this

@@ -34,7 +34,7 @@
 //! It is no longer needed for *identity*. This overlay reports every rewrite it
 //! performs on [`Resolved::canonical`](crate::Resolved::canonical), and the kernel
 //! adopts the reported name before it computes the cache key or fires the
-//! golden-thread cut. So an `Alias` composed by hand under another overlay —
+//! automatic cut of the target's thread. So an `Alias` composed by hand under another overlay —
 //! `RateLimit::new(Alias::new(table, space))` — shares one cache entry and one
 //! thread across both names, which it did not before 0.1.64.
 //!
@@ -90,7 +90,7 @@
 //! backing one, everywhere, with no special case. The alias is disclosed as
 //! *provenance* (a trace note), never by editing the description.
 //!
-//! **3. The two names SHARE a cache entry and a golden thread.** They must: a
+//! **3. The two names SHARE a cache entry and a dependency.** They must: a
 //! `Sink` through one name that left the other serving a stale representation is
 //! the invalidation bug that is hardest to see, because both answers look
 //! plausible. The representation cache keys on [`Request::id`](crate::Request::id)
@@ -107,7 +107,7 @@
 //! only ever fired for a table installed through
 //! [`Kernel::with_aliases`](crate::Kernel::with_aliases). Composed by hand under
 //! another overlay, the rewrite happened and the canonicalization did not: two
-//! cache entries and two golden threads over one resource, with
+//! cache entries and two dependencies over one resource, with
 //! `(no rewrite table installed)` in a readout nobody reads as the only signal.
 //! Reporting closes that, because the report travels with the resolution however
 //! the space was assembled.
@@ -231,7 +231,7 @@ impl RuleKind {
 pub enum ResolveAt {
     /// In the alias's own child: the rewrite is a change of NAME inside one space, and
     /// is reported on [`Resolved::canonical`](crate::Resolved::canonical), so both
-    /// names share one cache entry and one golden thread. Every rule was this one before views (ledger #2061).
+    /// names share one cache entry and one dependency. Every rule was this one before views (ledger #2061).
     #[default]
     Child,
     /// From the ROOT of the caller's resolution chain, as a sub-request under the
@@ -1174,7 +1174,7 @@ pub(crate) fn previewing<R>(resolve: impl FnOnce() -> R) -> R {
 /// Composing it by hand is fine, including underneath another overlay: the
 /// rewrite is reported on [`Resolved::canonical`](crate::Resolved::canonical) and
 /// the kernel adopts it, so the logical and backing names share a cache entry and
-/// a golden thread either way (decision 3). What
+/// a dependency either way (decision 3). What
 /// [`Kernel::with_aliases`](crate::Kernel::with_aliases) adds on top is the
 /// operator's half: the live readout at `urn:kernel:aliases`, refusal of a cyclic
 /// or over-long chain *before* dispatch rather than at invoke, and per-rule

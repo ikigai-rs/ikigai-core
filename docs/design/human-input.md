@@ -20,7 +20,7 @@ configuration choice, or picking fields from a JSON stream so that `b` becomes a
 The design question is what that looks like from the resource perspective. The claim this
 document tests is: **the person's answer is a resource, not a side effect of a blocking call.**
 If it holds, a rerun reads the answer from the cache instead of asking again, editing the answer
-cuts a golden thread so the stages after it recompute, and the answer is a signed, addressable
+cuts the dependency named after it, so the stages after it recompute, and the answer is a signed, addressable
 record of who decided what, having seen which question.
 
 It holds, with two corrections to the starting model (the names, and how a waiting face hears
@@ -120,7 +120,7 @@ B work; see §2.
 ### Stage `b`: a composition
 
 `b` is a composition over the answer. With an answer present it is an ordinary cached read
-whose representation rests on the answer's thread (golden-threaded), so:
+whose representation rests on the answer's thread (a dependency the kernel records when `b` reads it), so:
 
 - a rerun with the same question is a cache hit, and nobody is asked again;
 - an edit to the answer cuts its thread, `b`'s entry goes stale, and `c` recomputes on its next

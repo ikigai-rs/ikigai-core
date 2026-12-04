@@ -129,7 +129,7 @@ The expiry is the most restrictive of its parts. It is uncacheable if any part i
 caught refusal is never cached (ledger #3917). Caching the inner answer is the inner
 request's business.
 
-### Golden threads across the transreption
+### Dependencies across the transreption
 
 The negotiated answer hangs from:
 

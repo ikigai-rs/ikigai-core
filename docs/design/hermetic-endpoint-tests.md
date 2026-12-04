@@ -122,7 +122,7 @@ constructor pair that is the actual pattern.
 
 `ikigai-a11y`'s `A11yHandle` deliberately does **not** carry an `A11y`. It holds the
 home and the app name, and re-reads the layers per resolution. The reason is golden
-threads: `urn:a11y:config` is `.cacheable()` with a thread on every candidate file,
+threads: `urn:a11y:config` is `.cacheable()` and declares a thread on every candidate file,
 and the contract of that thread is that **cutting it recomputes**. A handle that
 parsed its config at construction would defeat exactly that — the watcher cuts, the
 kernel dutifully re-resolves, and the endpoint hands back the struct the process

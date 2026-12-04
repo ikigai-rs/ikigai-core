@@ -98,7 +98,7 @@ bullets = [
 anchor = "pub enum Expiry"
 bullets = [
   "Two ends of the spectrum for now: `Always` (uncacheable — the safe default; an endpoint must opt in) and `Never` (a pure function of content-addressed inputs).",
-  "The middle — dependency-tracked / golden-thread expiry — lands with live invalidation.",
+  "The middle — dependency-tracked expiry — lands with live invalidation.",
 ]
 [[file.note]]
 anchor = "pub fn content_id(&self)"
@@ -297,7 +297,7 @@ bullets = [
 [[file.note]]
 anchor = "pub trait CachePolicy"
 bullets = [
-  "Admission and eviction are pluggable; validity is not. A policy is consulted on the way in and on the way out, never on the way back — so no policy, however written, can make the kernel serve a representation whose golden thread was cut.",
+  "Admission and eviction are pluggable; validity is not. A policy is consulted on the way in and on the way out, never on the way back — so no policy, however written, can make the kernel serve a representation with a cut thread in its dependency set.",
   "`capacity()` is a real default (4096 entries / 64 MiB), not `unbounded`: the process that most needs a ceiling is the edge, and it is the one nobody remembers to configure.",
 ]
 [[file.note]]

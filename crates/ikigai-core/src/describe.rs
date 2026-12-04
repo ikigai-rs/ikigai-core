@@ -1550,7 +1550,7 @@ pub struct Description {
     /// [`contract_max_age`](Self::contract_max_age) or
     /// [`contract_volatile`](Self::contract_volatile).
     ///
-    /// Kernel-local, like a representation's golden threads: **never serialized** (a JSON
+    /// Kernel-local, like a representation's dependency set: **never serialized** (a JSON
     /// contract is unchanged by it, and a description read from JSON carries the default),
     /// and **not part of a description's equality** (two doors with one contract are one
     /// contract in the catalog, whatever each may be cached for).

@@ -10,8 +10,8 @@ proposals are built on as proposals only, because they are not merged: push for 
 `docs/design/action-consistency.md`) and Source negotiation (PR 344).
 
 **The question.** Event-driven systems (logs and brokers, CloudEvents, change data capture, publish and
-subscribe, sagas, the outbox) and ikigai's resource model (named resources, representations, golden threads,
-caching, capabilities, spaces) describe the same world from two ends. An event is a fact about a change. A
+subscribe, sagas, the outbox) and ikigai's resource model (named resources, representations, dependency
+tracking, caching, capabilities, spaces) describe the same world from two ends. An event is a fact about a change. A
 resource is the state that changes produce. A stream is a representation that unfolds over time. This note
 says how the three unify in ikigai, where they really differ, how ikigai meets the event world in both
 directions (as a SOURCE of resources, events and streams for others, and as a SINK for theirs), and turns
@@ -30,7 +30,7 @@ claim's fence into outside effects, and to stop being polled (section 8). None o
    matters is an ENTRY: an atom with its own name that never changes, so it caches forever. A log is the set of
    those entries, read in order by a cursor. A stream is a representation whose bytes arrive over time
    (`Body::Once`), and a stream that must be read again is spilled to a body that can be (`Body::Replay`).
-2. **A golden-thread cut is not an event in the event-driven sense. It is an invalidation HINT**: "something
+2. **A cut is not an event in the event-driven sense. It is an invalidation HINT**: "something
    this answer rests on may have changed". It carries no payload, can over-report, is bounded and lossy (with
    the loss counted), and lives only as long as the process.
 3. **Consume edge-triggered, decide level-triggered.** A cut, a feed wake or a webhook says WHEN to look; the
@@ -44,7 +44,7 @@ claim's fence into outside effects, and to stop being polled (section 8). None o
 
 ## 2. The seeds, tested against the code
 
-### 2.1 "A golden-thread cut is an event without a payload": qualified
+### 2.1 "A cut is an event without a payload": qualified
 
 A cut is an event in the narrow sense that it happened at a point in a single order: every `CutEvent` has a
 `sequence`, "the cut's place in the kernel's single cut order" (`crates/ikigai-core/src/listen.rs`, the
@@ -172,7 +172,7 @@ repository"). The payload is
 
 | workflow | model it in ikigai as | what you get for free | what you give up |
 |---|---|---|---|
-| request and response | a Source (or a Sink) on a name | caching keyed by capability, golden threads, a declared contract, provenance per request | nothing: this is the native case |
+| request and response | a Source (or a Sink) on a name | caching keyed by capability, dependency tracking, a declared contract, provenance per request | nothing: this is the native case |
 | polling | `Expiry::At` from the origin's max-age, plus conditional revalidation (`Representation::revalidated` turns an upstream 304 into the stored body) | one upstream read per deadline for every caller; a 304 costs no body | freshness inside the deadline; and today a revalidated composite still recomputes (ledger [#3772](http://localhost:1062/l/default/item/3772)) |
 | push (a page that shows answers) | a cut listener under the page's own capability, behind the door's event stream; or PR 341's delivered-answer subscription | invalidation scoped to what the page read, nothing more disclosed | content: a push says "re-read", never "here is the value"; reconnect means a full refresh |
 | subscription to new facts | a feed (a channel layer, or a module's own transition set, 8.1) followed by cursor with `wait=` | durable replay, a gapless order, attribution stamped by the host | latency of one long poll; one host serializes the writes to a layer |
@@ -232,7 +232,7 @@ or a foreign system.
 | property | out (ikigai as source) | in (ikigai as sink) |
 |---|---|---|
 | capabilities | a listener or a relay acts under the capability of the reader it serves and discloses only what that capability read; a relay subscription is a narrowed grant and is rechecked at each delivery, so revocation stops delivery | the door authenticates the sender (client certificate, passkey, a webhook signature) and mints the principal; the event's own `source` field is a claim, not an identity; the intake route holds only the narrow Sink grant it needs |
-| golden threads | do not cross today (`Representation::threads` is not serialized); what crosses is names and positions | a foreign change cuts the thread of the atom its Sink writes, and everything derived recomputes |
+| dependency sets | do not cross today (`Representation::threads` is not serialized); what crosses is names and positions | a foreign change cuts the thread of the atom its Sink writes (the dependency the kernel cuts on a write), and everything derived recomputes |
 | provenance | entries carry `prov:wasAttributedTo`, `dcterms:created` and `ik:seq`, stamped by the host; on the way out they map to CloudEvents attributes (6.1); trace context maps to `traceparent` | the intake records the door's principal as the author and the event's own `time` as an AUTHORED time, never as commit order (the ledger's clock research, ikigai-rs/ikigai-ledger PR 134) |
 | backpressure | pull-based feeds pace themselves; a push channel is bounded and closes a slow consumer, which must resynchronize; streams use QUIC flow control and the run's byte budget | a door bound per route (size, rate, concurrency) and a refusal with `Retry-After`; the intake never buffers without a bound |
 

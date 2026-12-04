@@ -7,7 +7,7 @@
 //!
 //! The rest prove the note's central argument with the public API alone, changing nothing
 //! in the kernel: negotiation is a COMPOSITE over the answer and a plan, so a negotiator
-//! written as an ordinary endpoint already gets the caching and the golden threads the
+//! written as an ordinary endpoint already gets the caching and the dependency tracking the
 //! note asks of a kernel-driven one. The negotiator here is test code, not a proposal for
 //! a public type.
 use std::sync::atomic::{AtomicUsize, Ordering};

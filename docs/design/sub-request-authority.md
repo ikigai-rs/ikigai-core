@@ -62,7 +62,7 @@ Both narrow this invocation's capability through the existing
 `Capability::attenuate` — `Root → s`, `Scoped(t) → t ∩ s` — and issue under the result.
 The intersection is the entire safety argument: asking for a scope the caller does not
 hold yields nothing, so the worst outcome is a `Denied` further down. Dependency
-recording (expiry, golden threads) is unchanged, because it is the same sub-request
+recording (expiry, the dependency set) is unchanged, because it is the same sub-request
 under less authority; a test pins that, since losing it would show up only as a
 composite that never invalidates.
 
@@ -334,7 +334,7 @@ findings, in descending order of how quietly they would go wrong:
    one still looks valid. This is `cache-ejection.md` §3 within one process: the key does
    not identify the code, and a grant is part of what produced the entry. It is also
    `ikigai-core-PENDING.md` §14 finding 7 (a rebind leaves the catalog stale forever),
-   and one fix serves all three: **a golden thread the kernel cuts when a binding
+   and one fix serves all three: **a dependency the kernel cuts when a binding
    changes.** Failing that, the grant's fingerprint mixes into the key's capability half.
    Either way, do not ship delegation with the key untouched.
 2. **The privileged sub-request's own entry is keyed under the grant**, which is constant
@@ -342,7 +342,7 @@ findings, in descending order of how quietly they would go wrong:
    which is the rule — and it is the performance win: two callers with different
    capabilities share the module's internal reads. No leak follows, because the outer
    entry still separates them by the caller's fingerprint.
-3. **Golden threads cross the authority boundary, and threads are visible.** A caller's
+3. **Dependencies cross the authority boundary, and their names are visible.** A caller's
    composite inherits the threads of resources read under the grant, and
    `Representation::threads()` is public and travels the wire as validity tokens. So a
    narrow caller can learn that `urn:iki:store:graph:acme` exists as a dependency of
@@ -522,7 +522,7 @@ consumer able to prove it means the first real use is also the first test.
 1. A decision on request-derived grants: prefix-grant semantics, validated template
    expansion, or static enumeration. **Any** of the three unblocks; the cost is choosing
    deliberately rather than discovering the choice inside an implementation.
-2. A binding-change golden thread (or the grant folded into the cache key), so the cache
+2. A binding-change dependency (or the grant folded into the cache key), so the cache
    cannot serve entries computed under a grant that is gone.
 3. One consumer free to adopt it in the same cycle and prove it end to end — with the
    adversarial test, not the happy path: a granted endpoint handed a hostile argument,

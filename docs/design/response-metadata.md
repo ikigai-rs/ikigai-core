@@ -96,7 +96,7 @@ singletons need deterministic refusal. Validate length, syntax and authority at
 the trusted door even if an endpoint helper validated earlier.
 
 Stable facts are part of the **cached answer**, with the same effective expiry,
-capability and scope partition and golden threads as its body. A fact depending on
+capability and scope partition and dependency set as its body. A fact depending on
 another resource must contribute that dependency; a thread cut invalidates the
 whole answer. Facts must survive a cache hit and time revalidation, or be
 recomputed under an explicit rule. Effects initially make the entire resolution
@@ -117,7 +117,7 @@ response: it can resolve and cache independently of the body.
 
 The CLI wire serializes `Representation` inside replies with postcard
 ([`ikigai-wire` lines 1–7](https://github.com/ikigai-rs/ikigai-cli/blob/ca3a50b00943fc45990b131a10ca24f57ebaa963/crates/ikigai-wire/src/lib.rs#L1-L7),
-[lines 462–469](https://github.com/ikigai-rs/ikigai-cli/blob/ca3a50b00943fc45990b131a10ca24f57ebaa963/crates/ikigai-wire/src/lib.rs#L462-L469)). A new outcome requires version negotiation, bounded decoding, and explicit old-peer behavior: reject required effects rather than lose them; downgrade only when absence is semantically safe. Golden threads remain kernel-local, so remote validity needs its own contract. The same typed outcome and capability boundary must work in wasm without relying on native threads, sockets or shared memory; browser hosts may be unable to set forbidden response headers and must report that limitation. Streaming must deliver metadata before headers are committed, and define failures after streaming begins.
+[lines 462–469](https://github.com/ikigai-rs/ikigai-cli/blob/ca3a50b00943fc45990b131a10ca24f57ebaa963/crates/ikigai-wire/src/lib.rs#L462-L469)). A new outcome requires version negotiation, bounded decoding, and explicit old-peer behavior: reject required effects rather than lose them; downgrade only when absence is semantically safe. Dependency sets remain kernel-local, so remote validity needs its own contract. The same typed outcome and capability boundary must work in wasm without relying on native threads, sockets or shared memory; browser hosts may be unable to set forbidden response headers and must report that limitation. Streaming must deliver metadata before headers are committed, and define failures after streaming begins.
 
 Migrate incrementally: retain envelope support at the HTTP edge, translate it into the validated new outcome at a defined boundary, and test mixed versions and double wrapping. Remove it only after producers and faces migrate. No behavior change is proposed by this note.
 

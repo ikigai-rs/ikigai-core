@@ -1266,7 +1266,7 @@ pub struct Resolved {
     ///
     /// **Whoever rewrote the name reports it.** A kernel canonicalizes the
     /// request onto this name before it computes the cache key, fires the
-    /// golden-thread cut, and evaluates the declared-capability floor, so a
+    /// automatic cut of its thread, and evaluates the declared-capability floor, so a
     /// logical name and its backing name are ONE resource — one cache entry, one
     /// thread — however the rewriting overlay was composed. Before this field the
     /// only rewrite a kernel could see was one it performed itself from a table it
@@ -1290,7 +1290,7 @@ pub struct Resolved {
     /// `urn:foo`) has produced a **wire address**, meaningful in the remote; this
     /// kernel may serve an entirely unrelated local `urn:foo`, and reporting the
     /// stripped name would fuse two different resources into one cache entry and
-    /// one golden thread. That is precisely the mistake a mechanical sweep makes —
+    /// one dependency. That is precisely the mistake a mechanical sweep makes —
     /// it sees a rewrite and forwards it — so the rule is stated here, on the
     /// field, and not only where a mount happens to be written. Sharing identity
     /// across an origin would need a concept that carries the origin *alongside*
@@ -2483,7 +2483,7 @@ type RewriteRule = Box<dyn Fn(&Iri) -> Option<Iri> + Send + Sync>;
 ///
 /// A rewrite it performs is **reported** on the [`Resolved`] as its
 /// [`canonical`](Resolved::canonical) name, so a kernel keys the cache and the
-/// golden thread on the backing resource rather than giving the two names an
+/// dependency on the backing resource rather than giving the two names an
 /// entry and a thread each. See [`Alias`](crate::Alias) for the table-driven form
 /// with observability, refusals, and a catalog story.
 pub struct Rewrite {

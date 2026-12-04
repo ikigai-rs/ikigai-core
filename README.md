@@ -38,7 +38,7 @@ it for roughly two months after that crate had already moved out. Diff it agains
 Pre-1.0 and in active use. It is published on
 [crates.io](https://crates.io/crates/ikigai-core), the ecosystem's published modules depend
 on it, and the kernel's shape — resources, the five verbs, representations, transreptors,
-golden threads, capabilities — has been stable for months. (This section deliberately names
+dependency-tracked invalidation, capabilities — has been stable for months. (This section deliberately names
 no version or dependent count: the last ones written here went stale within weeks. The
 crates.io page has both.)
 
@@ -63,6 +63,10 @@ Where the edges still are, so nobody discovers them by surprise: a module cannot
 sub-request under authority it holds rather than its caller's, capability scopes match by
 prefix but not infix, and the cache is bounded by policy rather than by an accounting of
 memory. Each is written up in the repository's design notes.
+
+## Terms
+Golden threads, dependencies, dependency sets and cuts mean distinct things in these docs and
+comments: [docs/glossary.md](docs/glossary.md) defines each and names the code that carries it.
 
 ## Accessibility
 What this repository emits that people read (error messages, the kernel's text faces, the

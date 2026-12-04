@@ -135,7 +135,7 @@ pub trait Issuer: Send + Sync {
     /// [`Dependencies`] the sub-request's own resolution recorded **when it failed**.
     /// This is the seam [`Invocation`] calls.
     ///
-    /// A success needs no second channel: its expiry and golden threads travel on the
+    /// A success needs no second channel: its expiry and dependency set travel on the
     /// [`Representation`]. A failure has nowhere to put them, and before this seam
     /// they were lost at the `?` that returned the error. That mattered for exactly
     /// one shape: a composite whose `NotFound` came from something IT read. A caller
@@ -532,7 +532,7 @@ pub struct Invocation<'a> {
 /// Held behind an `Arc` so that a reborrow ([`Invocation::with_bindings`]) shares
 /// it rather than starting a fresh set. That is the whole difference between a
 /// reborrow and a copy: a sub-request issued through the reborrowed handle is a
-/// dependency of the **same** invocation, so its expiry and its golden threads
+/// dependency of the **same** invocation, so its expiry and its dependency set
 /// reach the kernel whichever handle the endpoint happened to use. A per-reborrow
 /// set would drop them on the floor when the reborrow died — silently, and on the
 /// branch that looks like success, which is the shape this type exists to avoid.
@@ -545,7 +545,7 @@ struct Recorded {
     trace_notes: Mutex<Vec<(String, String)>>,
     nothing_written: AtomicBool,
     deps: Mutex<Deps>,
-    /// Union of the golden threads of every sub-resource resolved during this
+    /// Union of the dependency sets of every sub-resource resolved during this
     /// invocation — so the kernel can propagate them onto the result. Shared, not copied
     /// (ledger #4581): the first sub-request's set is taken by reference, and each later
     /// one is a persistent union.
@@ -581,8 +581,8 @@ struct Recorded {
 }
 
 /// What a resolution depended on before it FAILED: the meet of its sub-requests'
-/// expiries and the union of their golden threads, plus every thread its endpoint
-/// declared with [`Invocation::depends_on`], plus the thread named after its own
+/// expiries and the union of their dependency sets, plus every golden thread its
+/// endpoint declared with [`Invocation::depends_on`], plus the thread named after its own
 /// canonical target — the set a success carries on its [`Representation`], for the
 /// case that has no representation to carry it.
 ///
@@ -605,7 +605,7 @@ pub struct Dependencies {
     /// The meet of the failed resolution's dependency expiries — `Never` when it
     /// read nothing, `Always` when something it read was volatile or refused.
     pub expiry: Expiry,
-    /// The golden threads it hung from before it failed.
+    /// The dependency set it hung from before it failed.
     pub threads: BTreeSet<Thread>,
     /// When the failure ITSELF is cached until a stated time (ledger #2657, negative
     /// caching): the endpoint answered it with an expiry
@@ -681,7 +681,7 @@ impl Recorded {
     /// Record the outcome of one sub-request for `requested` as a dependency of the
     /// invocation — **whether or not it succeeded**.
     ///
-    /// A success contributes its expiry and its golden threads, as ever. A failure
+    /// A success contributes its expiry and its dependency set, as ever. A failure
     /// contributes too, by error class, because an endpoint that catches the failure
     /// and returns a cacheable fallback is otherwise cached with nothing to invalidate
     /// it — hole B of [#512](http://localhost:1062/l/default/item/512):
@@ -752,7 +752,7 @@ impl Recorded {
                     deps.volatile.note(DepKind::Volatile, requested);
                 }
                 drop(deps);
-                // Inherit the sub-resource's golden threads so cutting any of them
+                // Inherit the sub-resource's dependency set so cutting any of them
                 // invalidates this (composite) result too.
                 let mut threads = self.dep_threads.lock().expect("dep threads lock");
                 *threads = threads.union(representation.thread_set());
@@ -872,7 +872,7 @@ impl<'a> Invocation<'a> {
     /// `app`, and behaves exactly as it would for the bare `urn:thing` — silently,
     /// on the branch that reads like success.
     ///
-    /// That has already cost a session a failing test that looked like a golden-thread
+    /// That has already cost a session a failing test that looked like an invalidation
     /// bug: the endpoint was reading the right layers, the test was resolving an IRI
     /// with an `{app}` segment in it, and the binding was never there to be read.
     /// If the behavior under test depends on a captured variable, state it:
@@ -972,7 +972,7 @@ impl<'a> Invocation<'a> {
     /// issuer handle used by [`fan_out`](Self::fan_out), an attached clock, the trace
     /// span and scope. And the *recording* side is **shared, not copied** — a
     /// sub-request issued through the reborrow is a dependency of this invocation, so
-    /// its expiry and golden threads reach the kernel from either handle. A copy
+    /// its expiry and dependency set reach the kernel from either handle. A copy
     /// would have lost them when the reborrow dropped, which is the same silent shape
     /// this method exists to close.
     ///
@@ -1745,7 +1745,7 @@ impl<'a> Invocation<'a> {
     }
 
     /// **The stale answer offered for revalidation** (ledger #2534), when there is one:
-    /// this request's cache entry expired by time, every golden thread it hangs from
+    /// this request's cache entry expired by time, every thread in its dependency set
     /// still stands, and it was stored with an [`OriginValidator`](crate::OriginValidator)
     /// ([`Representation::validated_by`]). The endpoint may ask its origin whether that
     /// version is still current and, if it is, answer
@@ -1970,8 +1970,8 @@ impl<'a> Invocation<'a> {
     /// Issue a sub-request through the kernel, recording it as a dependency of
     /// this invocation's result so expiry propagates. Errors if detached.
     ///
-    /// **A failed sub-request is recorded too.** `Unresolved` and `NotFound` add a
-    /// golden thread named after the missing resource, so a fallback built on its
+    /// **A failed sub-request is recorded too.** `Unresolved` and `NotFound` record a
+    /// dependency named after the missing resource, so a fallback built on its
     /// absence is cut when it appears; `Denied` and every other error make this
     /// invocation's result uncacheable — unless the failure was cached until a stated
     /// time ([`failure_expires_at`](Self::failure_expires_at), ledger #2657), which
@@ -2597,8 +2597,8 @@ impl<'a> Invocation<'a> {
     /// `compose` expanding several `$a{}` markers) never holds a thread while its
     /// children run, and a child can run on the thread the parent released. Without a
     /// spawner it falls back to sequential [`issue`](Self::issue) — the kernel's
-    /// default single-threaded behavior. Either way each result's expiry and golden
-    /// threads are recorded as dependencies of this invocation, exactly like `issue`
+    /// default single-threaded behavior. Either way each result's expiry and
+    /// dependency set are recorded as dependencies of this invocation, exactly like `issue`
     /// — the failed branches included, by the same rules — and every branch runs
     /// one nesting level deeper than this invocation.
     pub async fn fan_out(&self, requests: Vec<Request>) -> Vec<Result<Representation>> {
@@ -2684,7 +2684,7 @@ impl<'a> Invocation<'a> {
     /// Mechanics: `f` runs on a fresh thread holding a [`SyncIssuer`]; each
     /// `issuer.issue(req)` crosses a channel and is served here via
     /// [`issue`](Self::issue) — so capability attenuation and enforcement,
-    /// cache dependency/golden-thread recording, and trace parentage are all
+    /// cache dependency recording, and trace parentage are all
     /// EXACTLY as if the endpoint had issued the sub-request itself. The scope
     /// returns when `f` does (all issuer clones dropped ⇒ the drain ends).
     /// Sub-requests are served one at a time, in arrival order.
@@ -2966,7 +2966,7 @@ impl<'a> Invocation<'a> {
         std::mem::take(&mut self.recorded.deps.lock().expect("deps lock").volatile)
     }
 
-    /// The union of golden threads of every dependency resolved during this
+    /// The union of the dependency sets of every sub-request resolved during this
     /// invocation — the kernel unions these onto the result's own threads.
     pub(crate) fn dependency_threads(&self) -> ThreadSet {
         self.recorded
@@ -3047,7 +3047,7 @@ struct SyncCall {
 /// a Python callable, a JS function. Authority is NOT carried here — every
 /// call is resolved under the minting invocation's capability, so a handle
 /// cannot widen what its endpoint could reach, and everything it resolves is
-/// recorded as a dependency (cache expiry, golden threads, trace parentage)
+/// recorded as a dependency (cache expiry, dependency set, trace parentage)
 /// of that invocation's result.
 ///
 /// Blocking [`issue`](Self::issue) parks the CALLING thread (the closure's own
@@ -3625,7 +3625,7 @@ mod tests {
         assert_eq!(LEAF.load(Ordering::SeqCst), 1);
 
         // Dependency plumbing flows exactly as through a hand-rolled endpoint:
-        // the composite is cached, and cutting the LEAF's golden thread (which
+        // the composite is cached, and cutting the LEAF's thread (which
         // the composite never declared itself) invalidates the composite too.
         block_on(kernel.issue(req(), &cap)).unwrap();
         assert_eq!(LEAF.load(Ordering::SeqCst), 1, "composite + leaf cached");

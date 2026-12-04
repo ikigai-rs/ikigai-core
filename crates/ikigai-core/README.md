@@ -43,16 +43,18 @@ assert_eq!(rep.bytes, b"IKIGAI");
 - **Logical rewrite** — an `AliasTable` maps stable logical URIs onto different
   backing resources (`urn:fn:` → `urn:iki:fn:`, `urn:log:config` →
   `file:/logConfig.yaml`), installed as the `Alias` overlay via
-  `Kernel::with_aliases`. Both names are ONE resource: one cache entry, one golden
-  thread, one catalog listing (the backing name), and the capability floor is
+  `Kernel::with_aliases`. Both names are ONE resource: one cache entry, one dependency
+  (the thread named after the backing name), one catalog listing (the backing name), and the capability floor is
   enforced against the backing resource. A namespace migration becomes a transition
   window instead of a flag day. The live table — with per-rule hop and miss counters
   — reads out at `urn:kernel:aliases`.
 - **Async kernel** — `Kernel::issue` resolves, invokes, and caches. Async but
   *executor-agnostic* (no runtime dependency), so the same core runs natively, in the
   browser via WebAssembly, or embedded.
-- **Golden threads you can watch** — a write cuts the threads its dependents hang
-  from; `urn:kernel:cache` marks which cached entries a cut has made stale and
+- **Cuts you can watch** — a write cuts the dependency named after its target, and a
+  host cuts the golden threads it declared (the terms are defined in
+  [`docs/glossary.md`](https://github.com/ikigai-rs/ikigai-core/blob/main/docs/glossary.md));
+  `urn:kernel:cache` marks which cached entries a cut has made stale and
   reports lifetime representation evictions (bounds or stale removals; excludes
   replacements, rejected admissions and cached failures) in text and Turtle,
   `urn:kernel:cached` asks whether the asker's own read would hit,
@@ -128,7 +130,7 @@ every face maps them:
 
 A face recognizes a redirect with `Representation::as_redirect`. The location is an absolute IRI,
 and core never follows it: a composite that wants to follow a redirect reads it and issues the
-location itself. A redirect is cached and golden-threaded like any answer, so an edit to the
+location itself. A redirect is cached with its dependencies like any answer, so an edit to the
 registry behind it cuts it. Over the wire it crosses as bytes plus its media type,
 `application/vnd.ikigai.redirect+json`, and `Gone` crosses as `Endpoint` with the displayed message
 until the wire gains a tag for it.
