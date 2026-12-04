@@ -6533,6 +6533,16 @@ impl Kernel {
                 );
                 body.push_str(&format!("  policy   {}\n", self.cache.policy_description()));
                 body.push_str(&format!("  evictions  {}\n", self.cache.evictions()));
+                let c = self.cache.counts();
+                body.push_str(&format!(
+                    "  hits  {}\n  misses  never {}, expired {}, cut {}, evicted {}, unusable {}\n",
+                    c.hits,
+                    c.miss_never,
+                    c.miss_expired,
+                    c.miss_cut,
+                    c.miss_evicted,
+                    c.miss_unusable
+                ));
                 let width = rows
                     .iter()
                     .map(|r| r.target.chars().count())

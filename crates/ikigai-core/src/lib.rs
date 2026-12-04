@@ -167,8 +167,8 @@ pub use body::{Body, ByteStream, Replay};
 /// dependency of its own (and cannot pick a second copy of it).
 pub use bytes::Bytes;
 pub use cache::{
-    CacheBound, CacheEntry, CacheKey, CachePolicy, CacheRow, CostAware, CutSnapshot, EntryFacts,
-    EntryState, Fifo, Lru, Partitioned, ReprCache, ScanResistant,
+    CacheBound, CacheCounts, CacheEntry, CacheKey, CachePolicy, CacheRow, CostAware, CutSnapshot,
+    EntryFacts, EntryState, Fifo, Lru, Partitioned, ReprCache, ScanResistant,
 };
 pub use cache_config::{CacheConfig, CacheConfigError, PartitionConfig, CACHE_POLICIES};
 pub use capability::{

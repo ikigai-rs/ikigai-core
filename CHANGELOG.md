@@ -2,6 +2,17 @@
 
 ## 0.5.9
 
+### Added
+
+- **Cache hit and miss totals by cause** (ledger #4740). `ReprCache::counts()` returns
+  `CacheCounts`: kernel-wide hits, and misses split into never cached, expired,
+  invalidated by a cut thread, evicted by the bound, and valid-but-unusable for the
+  request. `urn:kernel:cache` prints them as two lines after `evictions`. They are plain
+  counters bumped under the lock a lookup already holds; reading them changes nothing and
+  makes nothing uncacheable. "Evicted" is remembered for the last 4096 evicted keys; an
+  older eviction reads as never cached. A cached failure served is counted in none. No
+  persisted data changes.
+
 ### Fixed
 
 - **Cache probes retain the current binding's defaults** (ledger #4695). A request

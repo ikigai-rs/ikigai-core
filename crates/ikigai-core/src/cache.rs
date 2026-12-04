@@ -60,7 +60,7 @@
 //!   in between may have been forgotten, and the store is declined rather than
 //!   guessed at.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -1354,6 +1354,13 @@ struct CacheState {
     bytes: usize,
     /// Lifetime representation removals, excluding replacements and failures.
     evictions: u64,
+    /// Lifetime lookup outcomes (ledger #4740): plain counters, bumped under the lock the
+    /// lookup already holds, so a lookup allocates nothing for them.
+    counts: CacheCounts,
+    /// Keys the policy evicted to enforce a bound and that have not been stored since, so
+    /// a later miss can say `evicted`. Bounded by `EVICTED_KEYS`; only an eviction (never a
+    /// lookup) inserts.
+    evicted_keys: HashSet<CacheKey>,
     /// The size `last_cut` must exceed before the next sweep: twice what the last
     /// sweep kept (`0` before any sweep). See `sweep_last_cuts`.
     sweep_at: usize,
@@ -1391,6 +1398,8 @@ impl ReprCache {
                 tick: 0,
                 bytes: 0,
                 evictions: 0,
+                counts: CacheCounts::default(),
+                evicted_keys: HashSet::new(),
                 sweep_at: 0,
                 cone: Arc::new(Cone::default()),
                 cone_on: forced_shadow(),
@@ -1647,13 +1656,20 @@ impl ReprCache {
     ) -> Served<T> {
         let mut state = self.state.lock().expect("cache lock");
         let Some(entry) = state.entries.get(key) else {
+            if state.evicted_keys.remove(key) {
+                state.counts.miss_evicted += 1;
+            } else {
+                state.counts.miss_never += 1;
+            }
             return Served::Miss;
         };
         match state.state_of(entry, now) {
             EntryState::Live => {
                 let Some(answer) = face(entry) else {
+                    state.counts.miss_unusable += 1;
                     return Served::Miss;
                 };
+                state.counts.hits += 1;
                 state.tick += 1;
                 let tick = state.tick;
                 let seq = state.valid_point();
@@ -1665,10 +1681,17 @@ impl ReprCache {
                 entry.valid_at = seq;
                 Served::Hit(answer)
             }
-            EntryState::Expired if entry.representation.origin_validator().is_some() => {
-                offer(entry).map_or(Served::Miss, Served::Offer)
-            }
-            _ => {
+            stale @ (EntryState::Expired | EntryState::Cut) => {
+                let offered = (stale == EntryState::Expired
+                    && entry.representation.origin_validator().is_some())
+                .then(|| offer(entry));
+                match stale {
+                    EntryState::Cut => state.counts.miss_cut += 1,
+                    _ => state.counts.miss_expired += 1,
+                }
+                if let Some(offered) = offered {
+                    return offered.map_or(Served::Miss, Served::Offer);
+                }
                 if let Some(evicted) = state.entries.remove(key) {
                     state.bytes = state.bytes.saturating_sub(evicted.bytes());
                     state.evictions = state.evictions.saturating_add(1);
@@ -1854,6 +1877,7 @@ impl ReprCache {
         let bytes = entry.bytes();
         // An answer supersedes a failure cached under the same key (ledger #2657).
         state.failures.remove(&key);
+        state.evicted_keys.remove(&key);
         if let Some(replaced) = state.entries.insert(key, entry) {
             state.bytes = state.bytes.saturating_sub(replaced.bytes());
         }
@@ -2086,6 +2110,11 @@ impl ReprCache {
         self.state.lock().expect("cache lock").evictions
     }
 
+    /// Lifetime lookup totals, kernel-wide (ledger #4740). Reading them changes nothing.
+    pub fn counts(&self) -> CacheCounts {
+        self.state.lock().expect("cache lock").counts
+    }
+
     /// The bound in force, for the operator readout.
     pub fn bound(&self) -> CacheBound {
         self.policy.capacity()
@@ -2240,11 +2269,40 @@ impl ReprCache {
                 Some(evicted) => {
                     state.bytes = state.bytes.saturating_sub(evicted.bytes());
                     state.evictions = state.evictions.saturating_add(1);
+                    if state.evicted_keys.len() >= EVICTED_KEYS {
+                        state.evicted_keys.clear();
+                    }
+                    state.evicted_keys.insert(key);
                 }
                 None => return,
             }
         }
     }
+}
+
+/// How many keys the cache remembers as evicted, to attribute a later miss.
+const EVICTED_KEYS: usize = 4096;
+
+/// Kernel-wide lookup totals by cause (ledger #4740). Each lookup of a cacheable request
+/// bumps exactly one field; they saturate nowhere reachable (`u64`). A cached failure
+/// served, and a lookup the kernel never makes (an uncacheable request), count in none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CacheCounts {
+    /// Lookups served from an entry.
+    pub hits: u64,
+    /// Misses with no entry and no memory of one being evicted.
+    pub miss_never: u64,
+    /// Misses on an entry whose deadline had passed.
+    pub miss_expired: u64,
+    /// Misses on an entry a cut thread invalidated.
+    pub miss_cut: u64,
+    /// Misses on a key the policy evicted to enforce the bound (remembered for
+    /// `EVICTED_KEYS` keys; an older eviction reads as `miss_never`).
+    pub miss_evicted: u64,
+    /// Misses where an entry was valid but not usable for this request (another upstream,
+    /// a depth it is not admitted at, or a face it cannot answer).
+    pub miss_unusable: u64,
 }
 
 /// One resident entry with its key and its golden threads by name — the graph
@@ -2625,6 +2683,48 @@ mod tests {
 
     fn threaded(bytes: usize, thread: &str) -> Representation {
         repr(bytes).depends_on(thread)
+    }
+
+    #[test]
+    fn each_lookup_counter_moves_on_its_cause() {
+        let cache = ReprCache::new(Arc::new(Lru::with_bound(CacheBound::new(1, 64))));
+        let at = |ms| Some(Time::from_millis(ms));
+        // Never cached.
+        assert!(cache.get(&key(1), at(0)).is_none());
+        assert_eq!(cache.counts().miss_never, 1);
+        // Hit.
+        assert!(cache.store(
+            key(1),
+            "a".into(),
+            threaded(4, "urn:data:t"),
+            cache.snapshot(),
+            None
+        ));
+        assert!(cache.get(&key(1), at(0)).is_some());
+        assert_eq!(cache.counts().hits, 1);
+        // Invalidated by a cut thread.
+        cache.cut(Thread::new("urn:data:t"));
+        assert!(cache.get(&key(1), at(0)).is_none());
+        assert_eq!(cache.counts().miss_cut, 1);
+        // Expired.
+        let short = repr(4).cacheable_until(Time::from_millis(10));
+        assert!(cache.store(key(1), "a".into(), short, cache.snapshot(), None));
+        assert!(cache.get(&key(1), at(10)).is_none());
+        assert_eq!(cache.counts().miss_expired, 1);
+        // Evicted by the bound (one entry): key 2 pushes key 1 out.
+        assert!(cache.store(key(1), "a".into(), repr(4), cache.snapshot(), None));
+        assert!(cache.store(key(2), "b".into(), repr(4), cache.snapshot(), None));
+        assert!(cache.get(&key(1), at(0)).is_none());
+        assert_eq!(cache.counts().miss_evicted, 1);
+        // Asked again, it was never stored since: no longer "evicted".
+        assert!(cache.get(&key(1), at(0)).is_none());
+        let counts = cache.counts();
+        assert_eq!((counts.miss_evicted, counts.miss_never), (1, 2));
+        assert_eq!(counts.hits, 1);
+        // A probe moves nothing.
+        let before = cache.counts();
+        cache.probe(&key(2), at(0));
+        assert_eq!(cache.counts(), before);
     }
 
     #[test]
