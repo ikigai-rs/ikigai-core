@@ -138,6 +138,9 @@ pub(crate) struct Uncached {
     pub(crate) one_shot: bool,
     /// The expiry allowed storing and the store did not.
     pub(crate) declined: Option<Declined>,
+    /// The attempt this was, on a kernel that validates at the top (ledger #4724): a
+    /// `cut-in-flight` decline then reads `cut-in-flight after N attempts`.
+    pub(crate) attempts: Option<u32>,
 }
 
 impl Uncached {
@@ -250,7 +253,11 @@ impl fmt::Display for Uncached {
             None => {}
             Some(Declined::NoClock) => clauses.push("no-clock".to_string()),
             Some(Declined::Expired(at)) => clauses.push(format!("expired {}", at.as_millis())),
-            Some(Declined::CutInFlight) => clauses.push("cut-in-flight".to_string()),
+            Some(Declined::CutInFlight) => clauses.push(match self.attempts {
+                Some(1) => "cut-in-flight after 1 attempt".to_string(),
+                Some(n) => format!("cut-in-flight after {n} attempts"),
+                None => "cut-in-flight".to_string(),
+            }),
             Some(Declined::Policy) => clauses.push("policy".to_string()),
         }
         if self.live_clock {

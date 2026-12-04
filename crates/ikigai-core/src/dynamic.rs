@@ -870,6 +870,10 @@ impl DynamicSpace {
         topology: &Topology,
         digest: ContentId,
     ) -> std::result::Result<(), DynamicRefusal> {
+        // Open the space's thread before anything can swap (ledger #4724): a bind that is
+        // refused, or whose check fails, drops the bracket unswapped and uncut; one that
+        // swaps cuts below, and the bracket closes after that cut has propagated.
+        let _open = kernel.open_change(self.thread.clone());
         let inner = match self.prepare(topology) {
             Ok(inner) => inner,
             Err(refusal) => return Err(self.refuse(refusal, Some(digest))),

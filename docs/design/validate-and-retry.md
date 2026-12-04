@@ -380,6 +380,32 @@ Each test flips an assertion that `tests/validate_and_retry.rs` pins today, on a
 7. **A nested composite does not retry.** Only the top's endpoint count rises.
 8. **An uncacheable straddle is marked** (§5).
 
+## As built (ledger #4724)
+
+- `Kernel::with_cut_retries(n)` is the one setting. Without it, nothing below runs: the write
+  and bind brackets are not opened, and `issue_validated` is the single `issue_answer` call it
+  replaces. Every pin in `tests/validate_and_retry.rs` and `tests/swap_cut_schedules.rs` stands.
+- **One bracket, two phases** (`cone-lock-hold.md` §5). `ReprCache::open`/`close` keep a count
+  per thread and one global atomic. The bracket (`OpenChange`) closes after `Kernel::cut`
+  returns, which is after the cut is logged and, with the cone on, after its walk has closed
+  and moved the frontier. The walk's close is an RAII guard (`finish_walk`), so a walk that
+  panics still closes. A write's bracket also cuts when dropped by a panic.
+- **The store's check stays on the flat thread set.** When the flat union is removed, the
+  recommended cone-only form is the first of §5's two: wait at the store for the frontier to
+  pass the highest open number. It is precise and costs only the miss path.
+- **The top check.** The outermost request takes its own snapshot and, unless the answer was a
+  hit, asks `ReprCache::crossed(threads, taken)`: one load of the open count and one of the cut
+  counter when quiet. This re-reads the log for a cacheable answer the store already declined,
+  instead of threading the store's result up (§1.2): simpler, and the cost appears only once
+  something was cut.
+- **Not resendable** is a run-level flag (`IssueContext::unresendable`), set by a mutating
+  sub-request or a Source whose action is not `may_resend`, and preset for a piped upstream.
+  `may_resend` is read from `describe()` on every invocation of an opted-in run, not memoized.
+- **Pin 6** (a plain hit between a change and its cut) stands: a hit is never validated, so it
+  counts as read before the change. **Pin 7** flips when the host brackets with `changing`: the
+  whole computation is returned marked and never stored. A host that only cuts keeps the window.
+- Tests: `tests/cut_retries.rs`.
+
 ## Upgrade from older versions
 
 Nothing is persisted. A host that does not call `with_cut_retries` gets exactly today's

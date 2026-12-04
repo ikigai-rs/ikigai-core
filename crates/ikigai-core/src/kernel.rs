@@ -865,6 +865,9 @@ pub struct Kernel {
     /// Whether the cone decides cache validity ([`with_cone_validity`](Self::with_cone_validity)).
     /// Off by default (ledger #4681).
     cone_validity: bool,
+    /// Validate-and-retry at the top, with open changes (ledger #4724): `None` unless a host
+    /// calls [`with_cut_retries`](Self::with_cut_retries), and then the retry bound.
+    cut_retries: Option<u32>,
     /// The longest a failure with a stated expiry is cached for (ledger #2657); see
     /// [`with_failure_ceiling`](Self::with_failure_ceiling).
     failure_ceiling: std::time::Duration,
@@ -2005,6 +2008,53 @@ enum Outcome {
     Failed,
 }
 
+/// A change held open on a thread (ledger #4724, `docs/design/validate-and-retry.md` §6): from
+/// [`Kernel::changing`], or the kernel's own bracket around a write or a bind. While it is
+/// held, no answer that carries the thread is stored, and an outermost request that carries
+/// it is retried or marked. Dropping it closes the change once its cut has propagated: the
+/// host's guard cuts first, as does any guard dropped by a panic; the kernel's own brackets
+/// are cut by the code they bracket, which runs before the drop.
+#[must_use = "the change closes when this guard is dropped"]
+pub struct OpenChange<'k> {
+    kernel: &'k Kernel,
+    threads: Vec<Thread>,
+    cut_on_drop: bool,
+}
+
+impl<'k> OpenChange<'k> {
+    fn new(kernel: &'k Kernel, thread: Thread, cut_on_drop: bool) -> Self {
+        // The name as given and its canonical name, as `Kernel::cut` cuts both.
+        let canonical = Iri::parse(thread.as_str())
+            .ok()
+            .and_then(|name| kernel.canonical(&name).ok().flatten())
+            .map(|name| Thread::from(name.as_str()))
+            .filter(|name| *name != thread);
+        let mut threads = vec![thread];
+        threads.extend(canonical);
+        for thread in &threads {
+            kernel.cache.open(thread);
+        }
+        OpenChange {
+            kernel,
+            threads,
+            cut_on_drop,
+        }
+    }
+}
+
+impl Drop for OpenChange<'_> {
+    fn drop(&mut self) {
+        if self.cut_on_drop || std::thread::panicking() {
+            // `cut` returns once the cut is logged and, with the cone on, its walk has
+            // closed: the bracket's second phase (`cone-lock-hold.md` §5).
+            self.kernel.cut(self.threads[0].clone());
+        }
+        for thread in &self.threads {
+            self.kernel.cache.close(thread);
+        }
+    }
+}
+
 /// Where one request sits in a resolution, beyond the request and its capability:
 /// everything `Kernel::issue_answer` needs to place it (ledger #792). Named fields
 /// rather than six positional arguments, four of which are `None` or zero at most
@@ -2035,6 +2085,10 @@ struct IssueCtx<'f> {
     /// hit: a buffer caller is handed a copy of the stored buffer directly, as before
     /// bodies existed, instead of a shared handle it would then copy out of (ledger #2237).
     buffer: bool,
+    /// Set by the outermost request only (`Kernel::issue_validated`, ledger #4724): written
+    /// `true` when the answer was served from the cache (a stored answer passed the check),
+    /// and the attempt this is, for the `uncached` note.
+    validated: Option<(&'f mut bool, u32)>,
 }
 
 impl IssueCtx<'_> {
@@ -2050,6 +2104,7 @@ impl IssueCtx<'_> {
             run: crate::run::IssueContext::new(),
             failed: None,
             buffer: true,
+            validated: None,
         }
     }
 }
@@ -2131,6 +2186,7 @@ impl Kernel {
             max_depth: DEFAULT_MAX_DEPTH,
             clean_reuse: true,
             cone_validity: crate::cache::forced_shadow(),
+            cut_retries: None,
             failure_ceiling: DEFAULT_FAILURE_CEILING,
             retry: None,
             memory: crate::run::MemoryLimits::default(),
@@ -4357,7 +4413,7 @@ impl Kernel {
         // via the globally-installed tracer).
         let trace = self.global_scope();
         collected(
-            self.issue_answer(
+            self.issue_validated(
                 request,
                 capability,
                 IssueCtx {
@@ -4445,7 +4501,7 @@ impl Kernel {
     ) -> Result<Representation> {
         let trace = self.global_scope();
         collected(
-            self.issue_answer(
+            self.issue_validated(
                 request,
                 capability,
                 IssueCtx {
@@ -4481,7 +4537,7 @@ impl Kernel {
         tracer: Arc<dyn Tracer>,
     ) -> Result<Representation> {
         collected(
-            self.issue_answer(
+            self.issue_validated(
                 request,
                 capability,
                 IssueCtx {
@@ -4535,7 +4591,7 @@ impl Kernel {
     ) -> Result<Representation> {
         let trace = self.global_scope();
         collected(
-            self.issue_answer(
+            self.issue_validated(
                 request,
                 capability,
                 IssueCtx {
@@ -4588,7 +4644,7 @@ impl Kernel {
         capability: &Capability,
     ) -> Result<Representation<Body>> {
         let trace = self.global_scope();
-        self.issue_answer(
+        self.issue_validated(
             request,
             capability,
             IssueCtx {
@@ -4614,7 +4670,7 @@ impl Kernel {
         context: crate::run::IssueContext,
     ) -> Result<Representation<Body>> {
         let trace = self.global_scope();
-        self.issue_answer(
+        self.issue_validated(
             request,
             capability,
             IssueCtx {
@@ -4672,7 +4728,7 @@ impl Kernel {
         issue: crate::run::BodyIssue,
     ) -> Result<Representation<Body>> {
         let (request, ctx) = self.body_issue(request, issue, false)?;
-        self.issue_answer(request, capability, ctx)
+        self.issue_validated(request, capability, ctx)
             .await
             .map(Answer::into_body)
     }
@@ -4687,7 +4743,7 @@ impl Kernel {
         issue: crate::run::BodyIssue,
     ) -> Result<Representation> {
         let (request, ctx) = self.body_issue(request, issue, true)?;
-        collected(self.issue_answer(request, capability, ctx).await).await
+        collected(self.issue_validated(request, capability, ctx).await).await
     }
 
     /// The request and resolution context a [`BodyIssue`](crate::BodyIssue) describes: its
@@ -4851,7 +4907,7 @@ impl Kernel {
         context: crate::run::IssueContext,
     ) -> Result<Representation> {
         collected(
-            self.issue_answer(
+            self.issue_validated(
                 request,
                 capability,
                 IssueCtx {
@@ -4901,7 +4957,7 @@ impl Kernel {
     ) -> Result<Representation> {
         let trace = self.global_scope();
         collected(
-            self.issue_answer(
+            self.issue_validated(
                 request,
                 capability,
                 IssueCtx {
@@ -5190,7 +5246,20 @@ impl Kernel {
             mut run,
             mut failed,
             buffer,
+            validated,
         } = ctx;
+        let (served_hit, attempt) = match validated {
+            Some((hit, attempt)) => (Some(hit), Some(attempt)),
+            None => (None, None),
+        };
+        // ★ A RERUN IS UNSAFE ONCE ANYTHING IN THE RUN WROTE (ledger #4724): a mutating
+        // sub-request, whether it succeeds or fails, makes the whole top request unsafe to
+        // retry. Only on a kernel that retries, and only when the top asked.
+        if let Some(flag) = &run.unresendable {
+            if request.verb.is_mutating() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
         // ★ AN UPSTREAM THAT CONTRIBUTES NOTHING IS NO UPSTREAM (ledger #2926). An entry is
         // served only under the upstream it was stored under, because its expiry and threads
         // include that upstream's; this one adds neither, so the two forms are one answer. A
@@ -5696,6 +5765,9 @@ impl Kernel {
             };
             let lookup = (key, buffer, incoming.as_ref(), &mut offer, &run, depth);
             if let Some(served) = self.served_from_cache(lookup, failed.as_deref_mut(), hit) {
+                if let Some(served_hit) = served_hit {
+                    *served_hit = true;
+                }
                 return served;
             }
         }
@@ -5716,6 +5788,24 @@ impl Kernel {
         // Whether no depth refusal occurred anywhere in this computation (ledger #4581).
         let mut clean = true;
         let mut nothing_written = false;
+        // ★ OPEN THE WRITE'S CHANGE BEFORE ITS ENDPOINT RUNS (ledger #4724, P2 of
+        // `docs/design/validate-and-retry.md` §6). Closed when this frame ends, after the
+        // write's cut below has completed: on every path, an error, a canceled future and
+        // a panic included (a panic also cuts, since the endpoint may have changed state).
+        let _open = (request.verb.is_mutating())
+            .then(|| self.open_change(request.target.as_str()))
+            .flatten();
+        // A Source whose own action says it is unsafe to resend makes the run unsafe to retry.
+        if let Some(flag) = &run.unresendable {
+            if request.verb == Verb::Source
+                && !resolved
+                    .endpoint
+                    .describe()
+                    .may_resend(Verb::Source, |name| request.args.contains_key(name))
+            {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
         let representation = if request.verb == Verb::Meta {
             self.meta_answering(
                 &resolved.endpoint,
@@ -6104,6 +6194,7 @@ impl Kernel {
                 }
             }
             if !why.is_empty() {
+                why.attempts = attempt;
                 tally.reasons = why.kinds();
                 if trace.is_some() {
                     trace_notes.push((UNCACHED_NOTE.to_string(), why.to_string()));
@@ -6152,7 +6243,14 @@ impl Kernel {
     }
 
     /// Cut a golden thread: invalidate every cached representation that depends on
-    /// it, directly or transitively through composition. Cheap — it bumps the
+    /// it, directly or transitively through composition.
+    ///
+    /// **A cut after a change leaves a window** (ledger #4724). Between the change and
+    /// this cut, a reader can see part of the change and still pass the store's check, and
+    /// its answer is handed back unmarked (the cut evicts it from the cache a moment later).
+    /// A host that only cuts after a change keeps that window. To close it, bracket the
+    /// change with [`changing`](Self::changing), which opens the thread before the change
+    /// and cuts it when the guard drops. Cheap — it bumps the
     /// thread's generation; dependent entries are evicted lazily on next lookup.
     /// A `Sink` or `Delete` cuts the thread named after its canonical target; an
     /// external watcher cuts it on change.
@@ -6268,6 +6366,135 @@ impl Kernel {
         });
         for waker in wakers {
             waker.wake();
+        }
+    }
+
+    /// Open a change on `thread` for the kernel's own brackets (a write, a `DynamicSpace`
+    /// bind), when the kernel validates at the top ([`with_cut_retries`](Self::with_cut_retries));
+    /// `None`, and nothing paid, otherwise.
+    pub(crate) fn open_change(&self, thread: impl Into<Thread>) -> Option<OpenChange<'_>> {
+        self.cut_retries?;
+        Some(OpenChange::new(self, thread.into(), false))
+    }
+
+    /// **Bracket a change the host makes outside the kernel** (ledger #4724,
+    /// `docs/design/validate-and-retry.md` §6). Call it BEFORE the change touches state; drop
+    /// the guard once the change is complete. Dropping the guard cuts `thread` (as
+    /// [`cut`](Self::cut) does, canonical name included), and only once that cut has
+    /// propagated does the bracket close.
+    ///
+    /// While the guard is held, no answer that carries `thread` is stored, and on a kernel
+    /// built with [`with_cut_retries`](Self::with_cut_retries) the outermost request that
+    /// carries it is retried and, past the bound, returned marked
+    /// ([`Representation::crossed_cut`]). A plain cache hit is not affected: a stored answer
+    /// counts as read before the change.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use ikigai_core::{EndpointSpace, Kernel};
+    ///
+    /// let kernel = Kernel::new(Arc::new(EndpointSpace::new())).with_cut_retries(2);
+    /// {
+    ///     let _changing = kernel.changing("urn:data:ledger");
+    ///     // … change the ledger's state here …
+    ///     assert_eq!(kernel.open_changes(), 1);
+    /// } // cut, then closed
+    /// assert_eq!(kernel.open_changes(), 0);
+    /// ```
+    pub fn changing(&self, thread: impl Into<Thread>) -> OpenChange<'_> {
+        OpenChange::new(self, thread.into(), true)
+    }
+
+    /// How many changes are open right now ([`changing`](Self::changing), and the kernel's
+    /// own writes and binds on a kernel that validates at the top).
+    pub fn open_changes(&self) -> usize {
+        self.cache.open_changes()
+    }
+
+    /// **Validate at the top, and retry when a cut landed mid-computation** (ledger #4724,
+    /// `docs/design/validate-and-retry.md`). Opt-in: a kernel that never calls this behaves
+    /// exactly as before, with no retry, no mark and no open changes.
+    ///
+    /// With it, the kernel's own changes are bracketed (a `Sink` or `Delete` opens its
+    /// target's thread before its endpoint runs, a `DynamicSpace` bind before its swap; each
+    /// closes once its cut has propagated), and the answer to each OUTERMOST `Source`,
+    /// `Exists` or `Meta` request is checked: if it carries a thread cut since its snapshot,
+    /// or a thread with a change still open, it is computed again, up to `retries` more
+    /// times. An answer that still crossed a change, or that could not be rerun (the run
+    /// issued a write, a Source in it declares `ActionSpec::resend_unsafe`, or it carries
+    /// a piped upstream), is returned marked: [`Representation::crossed_cut`], and
+    /// `urn:kernel:uncached` says `cut-in-flight after N attempts` when the store declined it.
+    /// `with_cut_retries(0)` validates and marks without retrying. A cache hit is never
+    /// marked.
+    ///
+    /// Recommended, when a host opts in: `2`.
+    pub fn with_cut_retries(mut self, retries: u32) -> Self {
+        self.cut_retries = Some(retries);
+        self
+    }
+
+    /// The outermost request's issue (ledger #4724): [`issue_answer`](Self::issue_answer)
+    /// once when the kernel does not validate, or, when it does, validated and retried.
+    async fn issue_validated(
+        &self,
+        request: Request,
+        capability: &Capability,
+        ctx: IssueCtx<'_>,
+    ) -> Result<Answer> {
+        let Some(retries) = self.cut_retries else {
+            return self.issue_answer(request, capability, ctx).await;
+        };
+        if !request.verb.is_cacheable() || ctx.parent.is_some() || ctx.depth > 0 {
+            return self.issue_answer(request, capability, ctx).await;
+        }
+        let piped = ctx.incoming.is_some();
+        let IssueCtx {
+            parent,
+            incoming,
+            trace,
+            scope,
+            depth,
+            run,
+            failed: _,
+            buffer,
+            validated: _,
+        } = ctx;
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let unresendable = Arc::new(std::sync::atomic::AtomicBool::new(piped));
+            let mut run = run.clone();
+            run.unresendable = Some(Arc::clone(&unresendable));
+            let mut hit = false;
+            let taken = self.cache.snapshot();
+            let answer = self
+                .issue_answer(
+                    request.clone(),
+                    capability,
+                    IssueCtx {
+                        parent,
+                        incoming: incoming.clone(),
+                        trace: trace.clone(),
+                        scope: scope.clone(),
+                        depth,
+                        run,
+                        failed: None,
+                        buffer,
+                        validated: Some((&mut hit, attempt)),
+                    },
+                )
+                .await;
+            let mut answer = match answer {
+                Ok(answer) => answer,
+                Err(error) => return Err(error),
+            };
+            if hit || !self.cache.crossed(answer.thread_set(), taken) {
+                return Ok(answer);
+            }
+            if attempt > retries || unresendable.load(Ordering::Relaxed) {
+                answer.mark_crossed(attempt);
+                return Ok(answer);
+            }
         }
     }
 
