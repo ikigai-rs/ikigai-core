@@ -21,8 +21,8 @@ fallbacks, mounts, aliases, limiters, confinements, levels, seals and namespaces
 | provide | `Registry`: endpoint name → `Arc<dyn Endpoint>`, plus the host's sealed prefixes | always on |
 | build | `build(&Topology, &Registry) -> Result<Arc<dyn Space>, DeclarationError>`, pure | always on |
 
-The host reads the declaration resource through its kernel (a file, a store graph), so the file is
-golden-threaded like any other resource; core only ever sees the parsed tree. `build` needs no
+The host reads the declaration resource through its kernel (a file, a store graph), so its read of the
+file is a recorded dependency like any other read; core only ever sees the parsed tree. `build` needs no
 parser, so a host that constructs a `Topology` another way (or a surface that parses its own
 syntax straight to the tree) pays nothing for RDF.
 

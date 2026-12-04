@@ -25,7 +25,7 @@ stays within the grant, so no capability check can catch it (test 1).
 
 Two halves of a remedy already exist, but nothing connects them:
 
-- **The join is built.** The page's golden thread becomes a recorded dependency of the
+- **The join is built.** The page's dependencies become recorded dependencies of the
   agent's answer. The kernel joins it there, the agent never names it, and the agent cannot
   leave it out (test 2). The kernel already knows where an answer came from, but only for the
   cache.

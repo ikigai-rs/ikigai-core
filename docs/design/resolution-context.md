@@ -293,7 +293,7 @@ graph read `false`/`false` — the query would have called a leak safe.
   of bindings), once a sealing level exists in the process: `Kernel::new` walks the topology
   then, and nothing measured it on a big tree.
 - **Thread invalidation across levels** ([#581](http://localhost:1062/l/default/item/581)):
-  a golden thread is a name, so a write through one level cuts a same-named resource another
+  a dependency is a name, so a write through one level cuts a same-named resource another
   level answers. Sound (over-invalidation) but unmeasured.
 
 ## The read measurement

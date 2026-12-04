@@ -1,6 +1,6 @@
 //! **The cache as a graph** (ledger #907): the Turtle faces of `urn:kernel:cache`
 //! and `urn:kernel:threads`, and both faces of `urn:kernel:dependents` — what a
-//! golden-thread cut would recompute.
+//! cut would recompute.
 //!
 //! The text readouts say what the cache holds to an operator at a terminal; these
 //! say it to a reader that joins it with something else — the cache visualizer
@@ -28,7 +28,7 @@ use crate::topology::escape_literal;
 
 /// Where an entry is skolemized: `{ENTRY}{16 hex digits}`, from its cache key.
 const ENTRY: &str = "urn:ikigai:cache:entry:";
-/// Where a golden thread is named: `{THREAD}{its name}`, encoded as a NAME (see
+/// Where a thread is named: `{THREAD}{its name}`, encoded as a NAME (see
 /// [`thread_iri`]).
 const THREAD: &str = "urn:ikigai:thread:";
 

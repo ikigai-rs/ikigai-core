@@ -26,7 +26,7 @@ Core already has `Source` / `Sink` / `Exists` / `Delete` / `Meta`, with the
 mutating verbs (`Sink`, `Delete`) correctly **uncacheable**. The module
 implements `Source` (read), `Sink` (write/replace), `Exists`, `Delete`. Reads are
 also uncacheable — a file is a *live fact* — which sidesteps stale-after-write
-until the golden thread (#23) adds dependency-tracked invalidation.
+until dependency tracking (#23) adds invalidation on write.
 
 Today's `ikigai-fs::FileEndpoint` is `Source`-only, jailed to a root, and — the
 gap this closes — does **not** check the capability (its own doc notes the auth
@@ -177,7 +177,8 @@ transrept-to-bytes; one cfg-gated crate, native fs + wasm localStorage.
   delegation depth. Files surface it first, but it's also what QUIC
   crypto-attenuation (#36) and time-bounded grants will want. Decision (b),
   deferred.
-- **Golden thread (#23).** `Sink` invalidates the cached `Source` of that file;
+- **Dependency tracking (#23).** `Sink` cuts the dependency named after that file,
+  which invalidates its cached `Source`;
   until then reads are uncacheable to stay correct.
 - **Transreption (#28).** The `string ⇄ bytes` transreptor; the endpoint-side
   version lifts into the type graph.

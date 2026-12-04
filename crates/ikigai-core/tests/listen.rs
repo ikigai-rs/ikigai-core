@@ -1,4 +1,4 @@
-//! **Cut listeners** (NetKernel News 7.5, 7.6): a host is told when a golden thread
+//! **Cut listeners** (NetKernel News 7.5, 7.6): a host is told when a thread
 //! is cut and what the cut invalidated, through a bounded queue it drains or awaits.
 //! What these pin: a Sink is heard as exactly the threads it cut; the "recompute
 //! before the first reader" pattern works over it with nothing but public API; a

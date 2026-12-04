@@ -1,4 +1,4 @@
-//! **Cut listeners**: a host is told when a golden thread it cares about is cut, and
+//! **Cut listeners**: a host is told when a thread it cares about is cut, and
 //! what that cut invalidated — NetKernel's golden-thread listeners and the
 //! recalculating golden thread (News 7.5, 7.6), for a kernel with no runtime.
 //!

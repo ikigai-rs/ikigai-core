@@ -58,7 +58,7 @@ caller-specific revalidation result from replacing a shared one. Sequential shar
 promise one origin request for simultaneous misses: request coalescing requires a separate
 design that admits each waiter and handles cancellation, errors and cuts safely.
 
-## Golden threads and Meta
+## Dependencies and Meta
 
 The shared entry keeps the same origin and dependency threads, expiry, and generation
 snapshots as any other entry. A cut invalidates it and its dependent composites across all

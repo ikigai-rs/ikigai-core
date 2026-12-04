@@ -1,4 +1,4 @@
-//! The golden-thread chain benchmark (ledger #4578): what one request costs at the top of
+//! The dependency-set chain benchmark (ledger #4578): what one request costs at the top of
 //! a chain of endpoints, each sourcing the one below it, when the answers are stored and
 //! when they are not. The before and after of any change to how threads are carried
 //! (`docs/design/golden-thread-cost.md`) is read off this program's table.

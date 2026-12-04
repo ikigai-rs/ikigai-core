@@ -175,7 +175,7 @@ The kernel intercepts its own namespace before the root and before the chain; `A
 refuses to alias it; an injected corridor cannot shadow it either, and a severed chain
 still reaches it (capability-gated as ever). Consequence worth naming: a confined endpoint
 can read `urn:kernel:catalog` and see a list of names it cannot resolve. Names, not
-content — the same leak `sub-request-authority.md` accepts for golden threads. Test:
+content — the same leak `sub-request-authority.md` accepts for the names in a dependency set. Test:
 `an_injected_corridor_cannot_shadow_urn_kernel_and_a_severed_chain_still_reaches_it`.
 
 ### 5. The capability floor is unchanged and runs against the endpoint that answered

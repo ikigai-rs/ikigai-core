@@ -5,7 +5,7 @@
 //! expired, so its body and anything that could validate it were gone before the next
 //! read could ask the origin "has it changed?". Now an answer can carry its origin's
 //! validator (`Representation::validated_by`); when its deadline passes and every
-//! golden thread it hangs from still stands, the kernel keeps it and invokes the
+//! thread in its dependency set still stands, the kernel keeps it and invokes the
 //! endpoint with the stale answer offered (`Invocation::stale`). An endpoint that
 //! answers `Representation::revalidated(T)` has the stored body served under the new
 //! deadline, without producing it again, and the step is traced as revalidated.

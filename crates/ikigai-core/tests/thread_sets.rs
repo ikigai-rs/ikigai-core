@@ -1,4 +1,4 @@
-//! **What a golden-thread set must keep meaning while its representation changes**
+//! **What a dependency set must keep meaning while its representation changes**
 //! (ledger #4581, `docs/design/golden-thread-cost.md` §2.1 and §5).
 //!
 //! The thread sets every cacheable answer carries are about to stop being private copies

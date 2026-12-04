@@ -369,8 +369,8 @@ Four levers:
    calls — so the developer reasons only about what's *inside the module*. The
    lightweight-function floor (§2.1) makes pure functions trivially testable; the
    simulated environment extends that to modules with dependencies.
-2. **Deterministic replay.** Content-addressing + dependency tracking (the
-   "golden thread", #23) mean the same request yields the same DAG. A resolution
+2. **Deterministic replay.** Content-addressing + dependency tracking (#23;
+   the terms are in `docs/glossary.md`) mean the same request yields the same DAG. A resolution
    can be replayed offline from the cache.
 3. **The resolution DAG is itself a resolvable resource.** The
    resolution / transreption / dependency graph is content-addressed and
@@ -466,7 +466,7 @@ cases, trust-root / cert management) are paid only on the locked-down path.
 | #18 transport-http | §6 (content-negotiation = transreption) |
 | #19 per-resource opt-in exposure | §2 |
 | #20 dashboard / control-plane | §6 (RDF → display), §8 |
-| #23 golden thread | §8 (replay, the DAG) |
+| #23 dependency tracking | §8 (replay, the DAG) |
 | #24 concurrent execution | §3 (parallel module calls) |
 | #25 stacked local+remote spaces | §1 |
 | #26 dynamic offloading / federation | §4.1 (federated build cache) |

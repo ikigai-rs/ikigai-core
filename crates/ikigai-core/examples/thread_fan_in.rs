@@ -1,4 +1,4 @@
-//! The golden-thread fan-in benchmark (`docs/design/golden-thread-cost.md` §8): what one
+//! The dependency-set fan-in benchmark (`docs/design/golden-thread-cost.md` §8): what one
 //! request costs when a composite merges two large thread sets that were built separately.
 //! `thread_chain` measures the chain, where each level adds one thread to one child's set;
 //! this program measures the merge of two.
