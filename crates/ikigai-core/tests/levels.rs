@@ -214,6 +214,8 @@ cache
   size     32 B / 64.0 MB
   policy   lru (4096 entries, 67108864 bytes)
   evictions  0
+  hits  1
+  misses  never 8, expired 0, cut 0, evicted 0, unusable 0
   urn:c:doc           live     text/plain                      3 B  1 thread    urn:ctx:c severed
   urn:mod:inner       live     text/plain                      5 B  1 thread    root
   urn:mod:inner       live     text/plain                      6 B  1 thread    urn:ctx:time:2026-09-28 root
