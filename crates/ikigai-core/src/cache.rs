@@ -1277,8 +1277,14 @@ impl CachePolicy for Partitioned {
 
     fn over_partition(&self, resident: &[EntryFacts<'_>]) -> bool {
         (0..=self.partitions.len()).any(|partition| {
-            let (_, members) = self.members(partition, resident);
-            self.overflow(partition, &members).is_some()
+            let (entries, bytes) = resident
+                .iter()
+                .filter(|facts| self.partition_of(facts.target) == partition)
+                .fold((0, 0usize), |(entries, bytes), facts| {
+                    (entries + 1, bytes.saturating_add(facts.bytes))
+                });
+            let bound = self.policy(partition).capacity();
+            entries > bound.max_entries || bytes > bound.max_bytes
         })
     }
 
@@ -1330,6 +1336,8 @@ pub struct CutSnapshot(u64);
 /// bounded cut log that makes the race check possible.
 pub struct ReprCache {
     state: Mutex<CacheState>,
+    #[cfg(test)]
+    legacy_enforcement: AtomicBool,
     policy: Arc<dyn CachePolicy>,
     /// The cut counter, mirrored out of the lock so [`snapshot`](Self::snapshot) —
     /// taken on every request — costs one atomic load.
@@ -1412,6 +1420,8 @@ impl ReprCache {
     /// An empty cache under `policy`.
     pub fn new(policy: Arc<dyn CachePolicy>) -> Self {
         ReprCache {
+            #[cfg(test)]
+            legacy_enforcement: AtomicBool::new(false),
             state: Mutex::new(CacheState {
                 open: HashMap::new(),
                 entries: HashMap::new(),
@@ -2334,6 +2344,88 @@ impl ReprCache {
     /// Evict until the policy's bound is met (and, for a partitioned policy, every
     /// partition's), or until the policy declines to name a victim.
     fn enforce_bound(&self, state: &mut CacheState) {
+        #[cfg(test)]
+        if self.legacy_enforcement.load(Ordering::Relaxed) {
+            return self.enforce_bound_legacy(state);
+        }
+        let bound = self.policy.capacity();
+        let partitioned = self.policy.partitioned();
+        let over = state.entries.len() > bound.max_entries || state.bytes > bound.max_bytes;
+        if !over && !partitioned {
+            return;
+        }
+
+        // Keep the map intact while the policy reads borrowed facts. The slices start
+        // in map iteration order and shrink in lockstep, preserving the first-in-slice
+        // tie rule and any custom dependence on order.
+        let (mut keys, mut facts): (Vec<_>, Vec<_>) = if over {
+            let mut keys = Vec::with_capacity(state.entries.len());
+            let mut facts = Vec::with_capacity(state.entries.len());
+            for (key, slot) in &state.entries {
+                keys.push(key);
+                facts.push(slot.facts(key.request));
+            }
+            (keys, facts)
+        } else {
+            // Custom partition checks may need the whole resident view even below
+            // the aggregate bound. Defer the keys until there is something to evict.
+            let facts: Vec<_> = state
+                .entries
+                .iter()
+                .map(|(key, slot)| slot.facts(key.request))
+                .collect();
+            if !self.policy.over_partition(&facts) {
+                return;
+            }
+            (state.entries.keys().collect(), facts)
+        };
+        let Some(index) = self.policy.victim(&facts) else {
+            return;
+        };
+        let Some(&&first) = keys.get(index) else {
+            return;
+        };
+        // Keep the first victim inline: single-victim stores need no selection buffer.
+        let mut more = Vec::new();
+        let mut bytes = state.bytes;
+        let mut index = index;
+        loop {
+            // Replay's resident byte charge is stable for its lifetime, like a buffer's.
+            bytes = bytes.saturating_sub(facts[index].bytes);
+            let over = facts.len() - 1 > bound.max_entries || bytes > bound.max_bytes;
+            if !over && !partitioned {
+                break;
+            }
+            keys.remove(index);
+            facts.remove(index);
+            if !over && !self.policy.over_partition(&facts) {
+                break;
+            }
+            let Some(next) = self.policy.victim(&facts) else {
+                break;
+            };
+            let Some(&&key) = keys.get(next) else {
+                break;
+            };
+            more.push(key);
+            index = next;
+        }
+
+        // Selection borrows have ended. Apply removals (including any selected
+        // before a policy stopped) in the same order as the legacy loop.
+        state.bytes = bytes;
+        for key in std::iter::once(first).chain(more) {
+            state.entries.remove(&key);
+            state.evictions = state.evictions.saturating_add(1);
+            if state.evicted_keys.len() >= EVICTED_KEYS {
+                state.evicted_keys.clear();
+            }
+            state.evicted_keys.insert(key);
+        }
+    }
+    // The pre-step-1 implementation, retained only as the differential test oracle.
+    #[cfg(test)]
+    fn enforce_bound_legacy(&self, state: &mut CacheState) {
         let bound = self.policy.capacity();
         let partitioned = self.policy.partitioned();
         loop {
@@ -2341,8 +2433,8 @@ impl ReprCache {
             if !over && !partitioned {
                 return;
             }
-            let keys: Vec<CacheKey> = state.entries.keys().copied().collect();
-            let facts: Vec<EntryFacts<'_>> = keys
+            let keys: Vec<_> = state.entries.keys().copied().collect();
+            let facts: Vec<_> = keys
                 .iter()
                 .map(|key| state.entries[key].facts(key.request))
                 .collect();
@@ -3491,7 +3583,172 @@ mod tests {
     }
 
     #[test]
-    fn spike_4747_observes_resident_scans() {
+    fn snapshot_enforcement_matches_legacy_for_operation_sequences() {
+        struct Trace {
+            inner: Arc<dyn CachePolicy>,
+            victims: Mutex<Vec<Option<RequestId>>>,
+        }
+        impl CachePolicy for Trace {
+            fn capacity(&self) -> CacheBound {
+                self.inner.capacity()
+            }
+            fn admit(&self, candidate: &EntryFacts<'_>) -> bool {
+                self.inner.admit(candidate)
+            }
+            fn contest(&self, candidate: &EntryFacts<'_>, resident: &[EntryFacts<'_>]) -> bool {
+                self.inner.contest(candidate, resident)
+            }
+            fn partitioned(&self) -> bool {
+                self.inner.partitioned()
+            }
+            fn over_partition(&self, resident: &[EntryFacts<'_>]) -> bool {
+                self.inner.over_partition(resident)
+            }
+            fn victim(&self, resident: &[EntryFacts<'_>]) -> Option<usize> {
+                let index = self.inner.victim(resident);
+                self.victims
+                    .lock()
+                    .unwrap()
+                    .push(index.and_then(|i| resident.get(i)).map(|f| f.request));
+                index
+            }
+        }
+        struct Custom(u8);
+        impl CachePolicy for Custom {
+            fn capacity(&self) -> CacheBound {
+                CacheBound::new(8, 64)
+            }
+            fn victim(&self, resident: &[EntryFacts<'_>]) -> Option<usize> {
+                match self.0 {
+                    0 => Some(resident.len() / 2),
+                    1 => None,
+                    _ => Some(resident.len()),
+                }
+            }
+        }
+        fn policy(kind: usize) -> Arc<dyn CachePolicy> {
+            let bound = CacheBound::new(8, 64);
+            match kind {
+                0 => Arc::new(Lru::with_bound(bound)),
+                1 => Arc::new(Fifo::with_bound(bound)),
+                2 => Arc::new(CostAware::with_bound(bound)),
+                3 => Arc::new(ScanResistant::with_bound(bound)),
+                4 => Arc::new(
+                    Partitioned::new(Arc::new(Fifo::with_bound(CacheBound::new(4, 32)))).partition(
+                        "urn:test:a",
+                        Arc::new(Lru::with_bound(CacheBound::new(4, 32))),
+                    ),
+                ),
+                _ => Arc::new(Custom((kind - 5) as u8)),
+            }
+        }
+        for kind in 0..8 {
+            let make = || {
+                Arc::new(Trace {
+                    inner: policy(kind),
+                    victims: Mutex::new(Vec::new()),
+                })
+            };
+            let old_policy = make();
+            let new_policy = make();
+            let old = ReprCache::new(old_policy.clone());
+            let new = ReprCache::new(new_policy.clone());
+            old.legacy_enforcement.store(true, Ordering::Relaxed);
+            // Identical hash seed and mutations preserve the same iteration order, including ties.
+            let hasher = old.state.lock().unwrap().entries.hasher().clone();
+            new.state.lock().unwrap().entries = HashMap::with_hasher(hasher);
+            let mut hits = 0;
+            for n in 0..100u8 {
+                // Touch older entries as well as recent ones before the next contest.
+                for id in [n % 31, n.saturating_sub(1) % 31, n.saturating_sub(3) % 31] {
+                    let a = old.get(&key(id), None).map(|repr| repr.bytes);
+                    let b = new.get(&key(id), None).map(|repr| repr.bytes);
+                    assert_eq!(a, b, "lookup kind {kind} step {n} id {id}");
+                    hits += usize::from(a.is_some());
+                }
+                if n == 50 {
+                    // Equal scores force the policy's first-in-slice tie rule.
+                    for cache in [&old, &new] {
+                        for slot in cache.state.lock().unwrap().entries.values_mut() {
+                            slot.stored_tick = 0;
+                            slot.last_used_tick = 0;
+                        }
+                    }
+                }
+                let id = if n % 7 == 0 { n / 2 } else { n % 31 };
+                let target = format!("urn:test:{}:{id}", if id % 2 == 0 { "a" } else { "b" });
+                let bytes = if n % 9 == 0 { 32 } else { 8 };
+                let a = old.store(
+                    key(id),
+                    target.clone(),
+                    repr(bytes),
+                    old.snapshot(),
+                    Some(u64::from(n % 3)),
+                );
+                let b = new.store(
+                    key(id),
+                    target,
+                    repr(bytes),
+                    new.snapshot(),
+                    Some(u64::from(n % 3)),
+                );
+                assert_eq!(a, b, "admission kind {kind} step {n}");
+                let a = old.state.lock().unwrap();
+                let b = new.state.lock().unwrap();
+                assert_eq!(
+                    a.entries.keys().collect::<Vec<_>>(),
+                    b.entries.keys().collect::<Vec<_>>(),
+                    "residents kind {kind} step {n}"
+                );
+                assert_eq!((a.bytes, a.evictions), (b.bytes, b.evictions));
+                assert_eq!(a.evicted_keys, b.evicted_keys);
+                for (key, slot) in &a.entries {
+                    assert_eq!(slot.hits, b.entries[key].hits);
+                    assert_eq!(slot.last_used_tick, b.entries[key].last_used_tick);
+                }
+                assert_eq!(
+                    *old_policy.victims.lock().unwrap(),
+                    *new_policy.victims.lock().unwrap(),
+                    "victims kind {kind} step {n}"
+                );
+            }
+            assert!(hits > 0, "no successful lookups for policy kind {kind}");
+        }
+    }
+
+    #[test]
+    fn enforcement_keeps_victims_selected_before_a_policy_stops() {
+        struct StopAfterOne(bool);
+        impl CachePolicy for StopAfterOne {
+            fn capacity(&self) -> CacheBound {
+                CacheBound::new(4, 32)
+            }
+            fn victim(&self, resident: &[EntryFacts<'_>]) -> Option<usize> {
+                if resident.len() == 5 {
+                    resident.iter().position(|facts| facts.bytes == 8)
+                } else {
+                    self.0.then_some(resident.len())
+                }
+            }
+        }
+        for invalid_index in [false, true] {
+            let run = |legacy| {
+                let cache = ReprCache::new(Arc::new(StopAfterOne(invalid_index)));
+                cache.legacy_enforcement.store(legacy, Ordering::Relaxed);
+                for id in 0..4 {
+                    assert!(cache.store(key(id), id.to_string(), repr(8), cache.snapshot(), None));
+                }
+                assert!(cache.store(key(4), "4".into(), repr(24), cache.snapshot(), None));
+                (cache.len(), cache.bytes(), cache.evictions())
+            };
+            let after = run(false);
+            assert_eq!(after, run(true));
+            assert_eq!(after, (4, 48, 1));
+        }
+    }
+
+    #[test]
+    fn victim_receives_current_residents_on_each_call() {
         use std::sync::Mutex;
         struct Observe(Mutex<Vec<usize>>);
         impl CachePolicy for Observe {
