@@ -15942,10 +15942,14 @@ mod overlapping_miss_tests {
         assert_eq!(kernel.cache.counts().miss_overlapping, 1);
         let inspect = Request::new(Verb::Source, crate::Iri::parse("urn:kernel:cache").unwrap());
         let readout = block_on(kernel.issue(inspect, &cap)).unwrap();
-        assert!(std::str::from_utf8(&readout.bytes)
-            .unwrap()
-            .lines()
-            .any(|line| line == "  overlapping misses  1 (of 2 misses)"));
+        // The cache readout itself also misses on its first lookup.
+        let readout = std::str::from_utf8(&readout.bytes).unwrap();
+        assert!(
+            readout
+                .lines()
+                .any(|line| line == "  overlapping misses  1 (of 3 misses)"),
+            "{readout}"
+        );
         first_gate.send(()).unwrap();
         block_on(first).unwrap();
         let before = kernel.cache.counts();
