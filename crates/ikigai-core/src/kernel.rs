@@ -2017,25 +2017,34 @@ enum Outcome {
 #[must_use = "the change closes when this guard is dropped"]
 pub struct OpenChange<'k> {
     kernel: &'k Kernel,
+    /// The threads the change touches, as named: what the drop cuts, when it cuts.
+    cuts: Vec<Thread>,
+    /// What was opened: each of `cuts` and its canonical name, as `Kernel::cut` cuts both.
     threads: Vec<Thread>,
     cut_on_drop: bool,
 }
 
 impl<'k> OpenChange<'k> {
-    fn new(kernel: &'k Kernel, thread: Thread, cut_on_drop: bool) -> Self {
-        // The name as given and its canonical name, as `Kernel::cut` cuts both.
-        let canonical = Iri::parse(thread.as_str())
-            .ok()
-            .and_then(|name| kernel.canonical(&name).ok().flatten())
-            .map(|name| Thread::from(name.as_str()))
-            .filter(|name| *name != thread);
-        let mut threads = vec![thread];
-        threads.extend(canonical);
+    /// Open every one of `cuts` (each with its canonical name) in one bracket: a change
+    /// that touches several threads, as a `DynamicSpace` bind touches its own and
+    /// [`BINDINGS_THREAD`], holds them all open until the last of their cuts has propagated.
+    fn new(kernel: &'k Kernel, cuts: Vec<Thread>, cut_on_drop: bool) -> Self {
+        let mut threads = Vec::with_capacity(cuts.len());
+        for thread in &cuts {
+            let canonical = Iri::parse(thread.as_str())
+                .ok()
+                .and_then(|name| kernel.canonical(&name).ok().flatten())
+                .map(|name| Thread::from(name.as_str()))
+                .filter(|name| name != thread);
+            threads.push(thread.clone());
+            threads.extend(canonical);
+        }
         for thread in &threads {
             kernel.cache.open(thread);
         }
         OpenChange {
             kernel,
+            cuts,
             threads,
             cut_on_drop,
         }
@@ -2047,7 +2056,9 @@ impl Drop for OpenChange<'_> {
         if self.cut_on_drop || std::thread::panicking() {
             // `cut` returns once the cut is logged and, with the cone on, its walk has
             // closed: the bracket's second phase (`cone-lock-hold.md` §5).
-            self.kernel.cut(self.threads[0].clone());
+            for thread in &self.cuts {
+                self.kernel.cut(thread.clone());
+            }
         }
         for thread in &self.threads {
             self.kernel.cache.close(thread);
@@ -6373,8 +6384,14 @@ impl Kernel {
     /// bind), when the kernel validates at the top ([`with_cut_retries`](Self::with_cut_retries));
     /// `None`, and nothing paid, otherwise.
     pub(crate) fn open_change(&self, thread: impl Into<Thread>) -> Option<OpenChange<'_>> {
+        self.open_changes_on(vec![thread.into()])
+    }
+
+    /// Open a change on every one of `threads` in one bracket, as [`open_change`](Self::open_change)
+    /// does for one: `None`, and nothing paid, unless the kernel validates at the top.
+    pub(crate) fn open_changes_on(&self, threads: Vec<Thread>) -> Option<OpenChange<'_>> {
         self.cut_retries?;
-        Some(OpenChange::new(self, thread.into(), false))
+        Some(OpenChange::new(self, threads, false))
     }
 
     /// **Bracket a change the host makes outside the kernel** (ledger #4724,
@@ -6402,7 +6419,7 @@ impl Kernel {
     /// assert_eq!(kernel.open_changes(), 0);
     /// ```
     pub fn changing(&self, thread: impl Into<Thread>) -> OpenChange<'_> {
-        OpenChange::new(self, thread.into(), true)
+        OpenChange::new(self, vec![thread.into()], true)
     }
 
     /// How many changes are open right now ([`changing`](Self::changing), and the kernel's
@@ -6416,10 +6433,11 @@ impl Kernel {
     /// exactly as before, with no retry, no mark and no open changes.
     ///
     /// With it, the kernel's own changes are bracketed (a `Sink` or `Delete` opens its
-    /// target's thread before its endpoint runs, a `DynamicSpace` bind before its swap; each
-    /// closes once its cut has propagated), and the answer to each OUTERMOST `Source`,
-    /// `Exists` or `Meta` request is checked: if it carries a thread cut since its snapshot,
-    /// or a thread with a change still open, it is computed again, up to `retries` more
+    /// target's thread before its endpoint runs, a `DynamicSpace` bind its own thread and
+    /// [`BINDINGS_THREAD`] before its swap; each closes once its cut has propagated), and the
+    /// answer to each OUTERMOST `Source`, `Exists` or `Meta` request is checked: if it carries
+    /// a thread cut since its snapshot, or a thread with a change open at the moment of the
+    /// check (opened before the computation or during it), it is computed again, up to `retries` more
     /// times. An answer that still crossed a change, or that could not be rerun (the run
     /// issued a write, a Source in it declares `ActionSpec::resend_unsafe`, or it carries
     /// a piped upstream), is returned marked: [`Representation::crossed_cut`], and

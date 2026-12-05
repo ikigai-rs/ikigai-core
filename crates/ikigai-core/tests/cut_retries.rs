@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use futures::executor::block_on;
 use ikigai_core::{
     ActionSpec, ArgRef, AsyncFnEndpoint, Capability, Description, DynamicSpace, EndpointSpace,
-    Exact, Fallback, FnEndpoint, Iri, Kernel, Registry, ReprType, Representation, Request, Space,
-    Threaded, Topology, TraceEvent, Tracer, Verb, UNCACHED_NOTE,
+    Exact, Fallback, FnEndpoint, Iri, Kernel, ListenSpec, Registry, ReprType, Representation,
+    Request, Space, Threaded, Topology, TraceEvent, Tracer, Verb, BINDINGS_THREAD, UNCACHED_NOTE,
 };
 
 fn iri(s: &str) -> Iri {
@@ -666,4 +666,237 @@ fn a_change_that_errors_or_panics_still_closes() {
     })
     .join();
     assert_eq!(k.open_changes(), 0);
+}
+
+// ---- The bindings thread is opened with the space's (ledger #4724, change 1) ----
+
+/// A waker that runs its closure on the thread that wakes it. A cut wakes a waiting
+/// listener synchronously, on the cutting thread, after the cut and with every kernel lock
+/// released (`CutListener::wait`), so a listener on a `DynamicSpace`'s thread runs this
+/// inside `bind`: after the swap and its cut, and before the bindings cut that follows.
+struct RunOnWake(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl futures::task::ArcWake for RunOnWake {
+    fn wake_by_ref(arc_self: &Arc<Self>) {
+        let run = arc_self.0.lock().unwrap().take();
+        if let Some(run) = run {
+            run();
+        }
+    }
+}
+
+#[test]
+fn a_reader_of_the_bindings_validated_between_a_swap_and_the_bindings_cut_is_refused() {
+    use std::future::Future;
+    use std::sync::mpsc;
+
+    let old = door("old");
+    let new = door("new");
+    let mut registry = Registry::new();
+    registry.register(old.clone()).unwrap();
+    registry.register(new.clone()).unwrap();
+    let dynamic = Arc::new(DynamicSpace::new("test", iri("urn:test:decl"), registry));
+    // A face derived from the arrangement, as the catalog, the manifold and a description
+    // are: it carries `urn:kernel:bindings` and not the space's own thread. It reads the
+    // arrangement twice, and the first time it waits between the two reads.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let reader = {
+        let dynamic = Arc::clone(&dynamic);
+        let once = AtomicBool::new(true);
+        let (entered_tx, go_rx) = (Mutex::new(entered_tx), Mutex::new(go_rx));
+        FnEndpoint::new("reader", move |_| {
+            let first = dynamic.status().installs;
+            if once.swap(false, Ordering::SeqCst) {
+                entered_tx.lock().unwrap().send(()).unwrap();
+                go_rx.lock().unwrap().recv().unwrap();
+            }
+            let second = dynamic.status().installs;
+            Ok(text(&format!("e[{first}, {second}]"))
+                .cacheable()
+                .depends_on(BINDINGS_THREAD))
+        })
+    };
+    let root: Arc<dyn Space> = Arc::new(Fallback::new(vec![
+        Arc::new(EndpointSpace::new().bind(Exact::new("urn:reader"), reader)),
+        dynamic.clone(),
+    ]));
+    let kernel = Arc::new(Kernel::new(root).with_cut_retries(2));
+    let cap = Capability::root();
+    block_on(dynamic.install_topology(&kernel, &both_to(&old))).unwrap();
+
+    // The reader starts before the swap, reads the first arrangement, and waits.
+    let reading = {
+        let kernel = Arc::clone(&kernel);
+        std::thread::spawn(move || {
+            block_on(kernel.issue(source("urn:reader"), &Capability::root())).unwrap()
+        })
+    };
+    entered_rx.recv().unwrap();
+
+    // When the swap's cut of the space's thread lands, let the reader finish and validate,
+    // and look at the cache, all before `bind` cuts the bindings.
+    let window: Arc<Mutex<Option<(Representation, bool)>>> = Arc::new(Mutex::new(None));
+    let listener = kernel
+        .listen(ListenSpec::new().exact(dynamic.thread().as_str()), &cap)
+        .unwrap();
+    let waker = futures::task::waker(Arc::new(RunOnWake(Mutex::new(Some(Box::new({
+        let (kernel, window) = (Arc::clone(&kernel), Arc::clone(&window));
+        move || {
+            go_tx.send(()).unwrap();
+            let answer = reading.join().unwrap();
+            let stored = kernel.is_cached(&source("urn:reader"), &Capability::root());
+            *window.lock().unwrap() = Some((answer, stored));
+        }
+    }))))));
+    let mut wait = listener.wait();
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(std::pin::Pin::new(&mut wait).poll(&mut cx).is_pending());
+
+    block_on(dynamic.install_topology(&kernel, &both_to(&new))).unwrap();
+    let (answer, stored) = window.lock().unwrap().take().expect("ran inside the bind");
+    assert!(
+        answer.crossed_cut(),
+        "never returned unmarked inside the window: {}",
+        body(&answer)
+    );
+    assert_eq!(answer.crossed_cut_attempts(), Some(3));
+    assert!(!stored, "never stored inside the window");
+    assert_eq!(kernel.open_changes(), 0);
+
+    // Once the bind has finished, the next read is quiet: unmarked, and stored.
+    let quiet = read(&kernel, "urn:reader");
+    assert_eq!(body(&quiet), "e[2, 2]");
+    assert!(!quiet.crossed_cut());
+    assert!(kernel.is_cached(&source("urn:reader"), &cap));
+}
+
+/// A clock that panics from its second reading on: `DynamicSpace::bind` reads it inside the
+/// swap, after the new doors are in place and before either cut.
+#[derive(Default)]
+struct PanickingClock(AtomicUsize);
+
+impl ikigai_core::Clock for PanickingClock {
+    fn now(&self) -> ikigai_core::Time {
+        if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+            panic!("the clock panicked inside the swap");
+        }
+        ikigai_core::Time::from_millis(0)
+    }
+}
+
+#[test]
+fn a_bind_that_panics_mid_swap_cuts_and_closes_both_threads() {
+    let old = door("old");
+    let new = door("new");
+    let mut registry = Registry::new();
+    registry.register(old.clone()).unwrap();
+    registry.register(new.clone()).unwrap();
+    let dynamic = Arc::new(
+        DynamicSpace::new("test", iri("urn:test:decl"), registry)
+            .with_clock(Arc::new(PanickingClock::default())),
+    );
+    let kernel = Arc::new(Kernel::new(dynamic.clone()).with_cut_retries(2));
+    block_on(dynamic.install_topology(&kernel, &both_to(&old))).unwrap();
+    assert_eq!(body(&read(&kernel, "urn:test:x")), "old");
+    assert!(kernel.is_cached(&source("urn:test:x"), &Capability::root()));
+
+    let (k, space) = (Arc::clone(&kernel), Arc::clone(&dynamic));
+    let second = std::thread::spawn(move || {
+        block_on(space.install_topology(&k, &both_to(&new))).ok();
+    })
+    .join();
+    assert!(second.is_err(), "the second bind panicked mid-swap");
+    assert_eq!(kernel.open_changes(), 0, "both threads closed");
+    // The swap happened before the panic, and the bracket cut as it unwound: what the old
+    // doors served is gone, the new doors answer, and the read is quiet.
+    assert!(!kernel.is_cached(&source("urn:test:x"), &Capability::root()));
+    let x = read(&kernel, "urn:test:x");
+    assert_eq!(body(&x), "new");
+    assert!(!x.crossed_cut());
+}
+
+#[test]
+fn a_refused_bind_opens_nothing_while_its_check_runs() {
+    let old = door("old");
+    let mut registry = Registry::new();
+    registry.register(old.clone()).unwrap();
+    let handle: Arc<OnceLock<Arc<Kernel>>> = Arc::new(OnceLock::new());
+    let during: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+    let check: ikigai_core::SpaceCheck = {
+        let (handle, during) = (Arc::clone(&handle), Arc::clone(&during));
+        Arc::new(move |_| {
+            let (handle, during) = (Arc::clone(&handle), Arc::clone(&during));
+            Box::pin(async move {
+                let kernel = handle.get().unwrap();
+                during.lock().unwrap().push(kernel.open_changes());
+                Err("refused by the host".to_string())
+            })
+        })
+    };
+    let dynamic =
+        Arc::new(DynamicSpace::new("test", iri("urn:test:decl"), registry).with_check(check));
+    let kernel = Arc::new(Kernel::new(dynamic.clone()).with_cut_retries(2));
+    handle.set(Arc::clone(&kernel)).ok().unwrap();
+    assert!(block_on(dynamic.install_topology(&kernel, &both_to(&old))).is_err());
+    assert_eq!(
+        *during.lock().unwrap(),
+        vec![0],
+        "nothing open during the check"
+    );
+    assert_eq!(kernel.open_changes(), 0);
+}
+
+#[test]
+fn a_change_opened_after_the_computation_started_and_still_open_at_validation_stops_it() {
+    // Validation reads the changes open WHEN IT VALIDATES, not those open when the
+    // computation took its snapshot. `e` reads `a0`; then a change opens on the space's
+    // thread and swaps both doors, and is still open (uncut) when `e` reads `b1` and the
+    // top validates.
+    let held = Arc::new(Held::default());
+    let slot: Slot = Arc::new(OnceLock::new());
+    *held.0.lock().unwrap() = atoms("a0", "b0", e_slot(&slot));
+    let k =
+        Arc::new(Kernel::new(Arc::new(Threaded::new(held.clone(), THREAD))).with_cut_retries(2));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let changer: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    {
+        let (weak_k, weak_held, slot2) =
+            (Arc::downgrade(&k), Arc::downgrade(&held), Arc::clone(&slot));
+        let release_rx = Mutex::new(Some(release_rx));
+        let changer = Arc::clone(&changer);
+        slot.set(Arc::new(move || {
+            let Some(release_rx) = release_rx.lock().unwrap().take() else {
+                return; // only the first attempt's computation sees the change open
+            };
+            let (kernel, held) = (weak_k.upgrade().unwrap(), weak_held.upgrade().unwrap());
+            let slot2 = Arc::clone(&slot2);
+            let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+            *changer.lock().unwrap() = Some(std::thread::spawn(move || {
+                let _changing = kernel.changing(THREAD);
+                *held.0.lock().unwrap() = atoms("a1", "b1", e_slot(&slot2));
+                opened_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }));
+            opened_rx.recv().unwrap();
+        }))
+        .ok()
+        .unwrap();
+    }
+    assert_eq!(body(&read(&k, "urn:test:a")), "a0");
+    let e = read(&k, "urn:test:e");
+    assert_eq!(body(&e), "e[a0, b1]");
+    assert!(
+        e.crossed_cut(),
+        "a change open at validation stops the answer"
+    );
+    assert_eq!(e.crossed_cut_attempts(), Some(3));
+    assert!(!k.is_cached(&source("urn:test:e"), &Capability::root()));
+    assert_eq!(k.open_changes(), 1);
+    release_tx.send(()).unwrap();
+    changer.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!(k.open_changes(), 0);
+    let quiet = read(&k, "urn:test:e");
+    assert_eq!(body(&quiet), "e[a1, b1]");
+    assert!(!quiet.crossed_cut());
 }

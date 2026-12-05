@@ -401,10 +401,23 @@ Each test flips an assertion that `tests/validate_and_retry.rs` pins today, on a
 - **Not resendable** is a run-level flag (`IssueContext::unresendable`), set by a mutating
   sub-request or a Source whose action is not `may_resend`, and preset for a piped upstream.
   `may_resend` is read from `describe()` on every invocation of an opted-in run, not memoized.
+- **A bind opens two threads** (`DynamicSpace::bind`): its own and `urn:kernel:bindings`, in one
+  bracket, right before the swap. The catalog, the action manifold and descriptions carry only
+  the bindings thread, so before this an answer of theirs validated between the swap and the
+  bindings cut passed. The bracket closes after the later of the two cuts has propagated, and a
+  bind that panics mid-swap cuts both as it unwinds. A candidate the host's check refuses never
+  opens, so a slow check holds back no reader. A host that calls `bindings_changed()` itself
+  brackets with `changing(BINDINGS_THREAD)` to get the same.
+- **Both checks read the changes open at the moment they run** (the store's under the cache
+  lock, the top's in `ReprCache::crossed`), never a set taken with the snapshot. A change that
+  opens after a computation started and is still open when the top validates stops the answer.
+- **The concurrency cases**, one schedule each for what each safeguard is for, are
+  `tests/concurrency_cases.rs`, with the bind form of the last case in `src/dynamic.rs`'s tests
+  (its window between the swap and the cut has no seam outside the crate).
 - **Pin 6** (a plain hit between a change and its cut) stands: a hit is never validated, so it
   counts as read before the change. **Pin 7** flips when the host brackets with `changing`: the
   whole computation is returned marked and never stored. A host that only cuts keeps the window.
-- Tests: `tests/cut_retries.rs`.
+- Tests: `tests/cut_retries.rs` and `tests/concurrency_cases.rs`.
 
 ## Upgrade from older versions
 

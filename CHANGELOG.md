@@ -6,13 +6,18 @@
 
 - **Validate at the top, and retry, opt-in** (ledger #4724, `docs/design/validate-and-retry.md`).
   `Kernel::with_cut_retries(n)` brackets the kernel's own changes (a `Sink` or `Delete` opens
-  its target's thread before its endpoint runs; a `DynamicSpace` bind opens its thread before
-  the swap; each closes once its cut has propagated) and checks the answer to each outermost
+  its target's thread before its endpoint runs; a `DynamicSpace` bind opens both its own thread
+  and `urn:kernel:bindings` right before the swap, so the catalog, the manifold and every
+  description are covered too; each closes once its cut has propagated) and checks the answer
+  to each outermost
   `Source`, `Exists` or `Meta` request. An answer computed across a change it depends on is
   computed again, up to `n` more times, and otherwise returned marked:
   `Representation::crossed_cut()`, with `urn:kernel:uncached` saying
   `cut-in-flight after N attempts`. `Kernel::changing(thread)` brackets a change a host makes
   outside the kernel. A store now declines an answer that carries a thread with a change open.
+  Both checks read the changes open when they run, not when the computation started, so a
+  change that opens mid-computation stops the answer too. `tests/concurrency_cases.rs` shows
+  what each safeguard is for, with a negative control where one can be built.
   A kernel that does not opt in behaves as before. Nothing persisted changes.
 
 ## 0.5.9
