@@ -1,11 +1,16 @@
 # Changelog
 
-## 0.5.11 (unreleased)
+## Unreleased
+
+### Changed
+
+- Cache bound enforcement builds resident facts once per call without copying resident strings,
+  preserving policy ordering and victim choices (ledger #4752). This is a patch-level change.
 
 ### Fixed
 
 - **A debug build fits the default nesting budget on a 2 MiB thread again** (ledger #4672,
-  follow-up of #4670). `Kernel::issue_answer` keeps only its awaits in its async body: its
+  follow-up of ledger #4670). `Kernel::issue_answer` keeps only its awaits in its async body: its
   synchronous head (`prepare`), the cache lookup (`cached_answer`), the invocation it builds
   (`invocation_for`), what it makes of an answer (`invoked`), its failure arm
   (`invoke_failed`) and its store and trace tail (`store_computed`) moved out of line, as
