@@ -36,6 +36,9 @@
 //!   snapshot), with 64 or 4,095 cuts of other live threads since it, and declined (a cut of one
 //!   of its own threads, then 4,095 others, so the whole log is walked before it is found).
 //!
+//! `IKIGAI_CONE=1` measures with the cone deciding validity, and `IKIGAI_CUT_RETRIES=n` with
+//! the kernels validating at the top (`Kernel::with_cut_retries(n)`, ledger #4724).
+//!
 //! Release builds only; single runs, so read the numbers within a few percent of noise.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -105,13 +108,17 @@ fn answer(declared: Option<String>) -> Representation {
 }
 
 fn kernel(space: EndpointSpace, bound: usize) -> Kernel {
-    Kernel::new(Arc::new(space))
+    let kernel = Kernel::new(Arc::new(space))
         .with_cone_validity(cone())
         .with_cache_policy(Arc::new(Lru::with_bound(CacheBound::new(
             bound,
             usize::MAX,
         ))))
-        .with_max_depth(u32::MAX / 2)
+        .with_max_depth(u32::MAX / 2);
+    match cut_retries() {
+        Some(n) => kernel.with_cut_retries(n),
+        None => kernel,
+    }
 }
 
 fn bind(space: EndpointSpace, template: &str, endpoint: AsyncFnEndpoint) -> EndpointSpace {
@@ -488,9 +495,20 @@ fn cone() -> bool {
     std::env::var_os("IKIGAI_CONE").is_some()
 }
 
+/// Whether the kernels validate at the top (ledger #4724): set `IKIGAI_CUT_RETRIES=n` to
+/// measure with `Kernel::with_cut_retries(n)`; unset, the setting is off, as on main.
+fn cut_retries() -> Option<u32> {
+    std::env::var("IKIGAI_CUT_RETRIES")
+        .ok()
+        .map(|n| n.parse().expect("IKIGAI_CUT_RETRIES is a number"))
+}
+
 fn main() {
     if cone() {
         println!("cone validity ON (IKIGAI_CONE)\n");
+    }
+    if let Some(n) = cut_retries() {
+        println!("validate at the top ON: with_cut_retries({n}) (IKIGAI_CUT_RETRIES)\n");
     }
     let worker = std::thread::Builder::new()
         .stack_size(5_000 * STACK_PER_LEVEL)
