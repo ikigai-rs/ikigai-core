@@ -1352,6 +1352,8 @@ pub struct ReprCache {
     /// resolution path looks a failure up only on a cache that has ever held one, so a
     /// kernel whose endpoints state no failure expiry pays one atomic load for it.
     failed_once: AtomicBool,
+    /// Only a miss checks this flag. The builder sets it before requests can borrow the cache.
+    overlap_counting: bool,
     /// How many changes are open on any thread (ledger #4724, `docs/design/validate-and-retry.md`
     /// §6): the fast path of the open-change check. Advanced and retired only under the state
     /// lock, beside `CacheState::open`, so a reader that sees zero has nothing to look up.
@@ -1389,6 +1391,8 @@ struct CacheState {
     /// Lifetime lookup outcomes (ledger #4740): plain counters, bumped under the lock the
     /// lookup already holds, so a lookup allocates nothing for them.
     counts: CacheCounts,
+    /// Active miss computations per key. Absent keys have no active computation.
+    in_flight: HashMap<CacheKey, usize>,
     /// Keys the policy evicted to enforce a bound and that have not been stored since, so
     /// a later miss can say `evicted`. Bounded by `EVICTED_KEYS`; only an eviction (never a
     /// lookup) inserts.
@@ -1408,6 +1412,55 @@ struct CacheState {
     /// How many sweeps scanned the entries, so a test can count them.
     #[cfg(test)]
     sweeps: u64,
+}
+
+/// State carried by the caller when a miss will compute an answer.
+#[derive(Default)]
+pub(crate) struct Miss<'a> {
+    pub(crate) offer: Option<Arc<Offer>>,
+    in_flight: Option<InFlight<'a>>,
+}
+
+impl<'a> Miss<'a> {
+    /// Register under the same lock as the lookup, before another lookup can miss.
+    #[inline(never)]
+    fn register(&mut self, cache: &'a ReprCache, state: &mut CacheState, key: &'a CacheKey) {
+        assert!(self.in_flight.is_none(), "miss state already registered");
+        let count = state.in_flight.entry(*key).or_default();
+        if *count != 0 {
+            state.counts.miss_overlapping += 1;
+        }
+        *count += 1;
+        self.in_flight = Some(InFlight { cache, key });
+    }
+}
+
+/// A miss computation, removed even when its future is canceled.
+struct InFlight<'a> {
+    cache: &'a ReprCache,
+    key: &'a CacheKey,
+}
+
+impl Drop for InFlight<'_> {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // This guard can itself be dropped during unwinding.
+        let mut state = self
+            .cache
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let std::collections::hash_map::Entry::Occupied(mut entry) =
+            state.in_flight.entry(*self.key)
+        else {
+            unreachable!("in-flight key");
+        };
+        if *entry.get() == 1 {
+            entry.remove();
+        } else {
+            *entry.get_mut() -= 1;
+        }
+    }
 }
 
 impl Default for ReprCache {
@@ -1434,6 +1487,7 @@ impl ReprCache {
                 bytes: 0,
                 evictions: 0,
                 counts: CacheCounts::default(),
+                in_flight: HashMap::new(),
                 evicted_keys: HashSet::new(),
                 sweep_at: 0,
                 cone: Arc::new(Cone::default()),
@@ -1446,6 +1500,7 @@ impl ReprCache {
             policy,
             cut_seq: AtomicU64::new(0),
             failed_once: AtomicBool::new(false),
+            overlap_counting: false,
             opens: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -1578,14 +1633,15 @@ impl ReprCache {
     /// `buffer`, an entry holding a buffer is copied out as a `Representation<Vec<u8>>`,
     /// exactly what a hit cost before bodies existed; otherwise, and for an entry holding
     /// a [`Replay`](crate::Replay), a second handle on the stored body.
-    pub(crate) fn get_answer(
-        &self,
-        key: &CacheKey,
+    pub(crate) fn get_answer<'a>(
+        &'a self,
+        key: &'a CacheKey,
         now: Option<Time>,
         buffer: bool,
         incoming: Option<&Provenance>,
+        miss: &mut Miss<'a>,
     ) -> Option<Answer> {
-        match self.lookup(key, now, buffer, incoming, false, Admit::ANYWHERE) {
+        match self.lookup(key, now, buffer, incoming, (false, miss), Admit::ANYWHERE) {
             Lookup::Hit((answer, ..)) => Some(answer),
             Lookup::Offer(_) | Lookup::Miss => None,
         }
@@ -1603,32 +1659,32 @@ impl ReprCache {
     /// depth ([`Slot`]'s δ) is neither served nor offered nor evicted, so the request
     /// evaluates afresh (ledger #3792). A hit answers with the entry's δ, the
     /// constraint-totals row that computed it, and whether it is clean (ledger #4581).
-    pub(crate) fn get_or_offer(
-        &self,
-        key: &CacheKey,
+    pub(crate) fn get_or_offer<'a>(
+        &'a self,
+        key: &'a CacheKey,
         now: Option<Time>,
         buffer: bool,
         incoming: Option<&Provenance>,
-        offer: &mut Option<Arc<Offer>>,
+        miss: &mut Miss<'a>,
         admit: Admit,
     ) -> Option<(Answer, u32, u32, bool)> {
-        match self.lookup(key, now, buffer, incoming, true, admit) {
+        match self.lookup(key, now, buffer, incoming, (true, miss), admit) {
             Lookup::Hit(answer) => Some(answer),
             Lookup::Offer(stale) => {
-                *offer = Some(stale);
+                miss.offer = Some(stale);
                 None
             }
             Lookup::Miss => None,
         }
     }
 
-    fn lookup(
-        &self,
-        key: &CacheKey,
+    fn lookup<'a>(
+        &'a self,
+        key: &'a CacheKey,
         now: Option<Time>,
         buffer: bool,
         incoming: Option<&Provenance>,
-        offer: bool,
+        (offer, miss): (bool, &mut Miss<'a>),
         admit: Admit,
     ) -> Lookup {
         let served = self.serve_or_offer(
@@ -1680,6 +1736,11 @@ impl ReprCache {
                     clean: entry.clean,
                 }))
             },
+            |state| {
+                if self.overlap_counting {
+                    miss.register(self, state, key);
+                }
+            },
         );
         match served {
             Served::Hit(answer) => Lookup::Hit(answer),
@@ -1723,7 +1784,18 @@ impl ReprCache {
         now: Option<Time>,
         face: impl FnOnce(&Slot) -> Option<T>,
     ) -> Option<T> {
-        match self.serve_or_offer(key, now, face, |_| None) {
+        match self.serve_or_offer(
+            key,
+            now,
+            face,
+            |_| None,
+            |state| {
+                // A standalone get can observe overlap but does not promise a computation.
+                if self.overlap_counting && state.in_flight.contains_key(key) {
+                    state.counts.miss_overlapping += 1;
+                }
+            },
+        ) {
             Served::Hit(answer) => Some(answer),
             Served::Offer(_) | Served::Miss => None,
         }
@@ -1736,6 +1808,7 @@ impl ReprCache {
         now: Option<Time>,
         face: impl FnOnce(&Slot) -> Option<T>,
         offer: impl FnOnce(&Slot) -> Option<Arc<Offer>>,
+        on_miss: impl FnOnce(&mut CacheState),
     ) -> Served<T> {
         let mut state = self.state.lock().expect("cache lock");
         let Some(entry) = state.entries.get(key) else {
@@ -1744,12 +1817,14 @@ impl ReprCache {
             } else {
                 state.counts.miss_never += 1;
             }
+            on_miss(&mut state);
             return Served::Miss;
         };
         match state.state_of(entry, now) {
             EntryState::Live => {
                 let Some(answer) = face(entry) else {
                     state.counts.miss_unusable += 1;
+                    on_miss(&mut state);
                     return Served::Miss;
                 };
                 state.counts.hits += 1;
@@ -1772,6 +1847,7 @@ impl ReprCache {
                     EntryState::Cut => state.counts.miss_cut += 1,
                     _ => state.counts.miss_expired += 1,
                 }
+                on_miss(&mut state);
                 if let Some(offered) = offered {
                     return offered.map_or(Served::Miss, Served::Offer);
                 }
@@ -2210,6 +2286,14 @@ impl ReprCache {
         self.state.lock().expect("cache lock").evictions
     }
 
+    pub(crate) fn set_overlap_counting(&mut self, enabled: bool) {
+        self.overlap_counting = enabled;
+    }
+
+    pub(crate) fn overlap_counting(&self) -> bool {
+        self.overlap_counting
+    }
+
     /// Lifetime lookup totals, kernel-wide (ledger #4740). Reading them changes nothing.
     pub fn counts(&self) -> CacheCounts {
         self.state.lock().expect("cache lock").counts
@@ -2466,7 +2550,8 @@ impl ReprCache {
 const EVICTED_KEYS: usize = 4096;
 
 /// Kernel-wide lookup totals by cause (ledger #4740). Each lookup of a cacheable request
-/// bumps exactly one field; they saturate nowhere reachable (`u64`). A cached failure
+/// bumps exactly one cause field; overlapping misses are also counted separately.
+/// Counters saturate nowhere reachable (`u64`). A cached failure
 /// served, and a lookup the kernel never makes (an uncacheable request), count in none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -2485,6 +2570,9 @@ pub struct CacheCounts {
     /// Misses where an entry was valid but not usable for this request (another upstream,
     /// a depth it is not admitted at, or a face it cannot answer).
     pub miss_unusable: u64,
+    /// Misses observed while another computation of the same key was in flight.
+    /// Zero unless the kernel opts in with [`Kernel::with_overlap_counting`](crate::Kernel::with_overlap_counting).
+    pub miss_overlapping: u64,
 }
 
 /// One resident entry with its key and its golden threads by name — the graph
@@ -2861,6 +2949,71 @@ mod tests {
     use crate::request::Request;
     use crate::verb::Verb;
 
+    #[test]
+    fn second_lookup_sees_first_miss_before_dispatch() {
+        let mut cache = ReprCache::default();
+        cache.set_overlap_counting(true);
+        let key = key(1);
+        // Schedule both lookups before either caller starts computing the answer.
+        let (mut first, mut second, mut third) = Default::default();
+        assert!(cache
+            .get_answer(&key, None, true, None, &mut first)
+            .is_none());
+        assert!(cache
+            .get_answer(&key, None, true, None, &mut second)
+            .is_none());
+        assert_eq!(cache.counts().miss_overlapping, 1);
+        // One completion must not release the key while the other miss is still active.
+        drop(first);
+        assert!(cache
+            .get_answer(&key, None, true, None, &mut third)
+            .is_none());
+        assert_eq!(cache.counts().miss_overlapping, 2);
+        drop((second, third));
+        assert!(cache.state.lock().unwrap().in_flight.is_empty());
+    }
+
+    #[test]
+    fn disabled_overlap_counting_does_not_create_a_guard() {
+        let cache = ReprCache::default();
+        let key = key(1);
+        let mut miss = Miss::default();
+        assert!(cache
+            .get_answer(&key, None, true, None, &mut miss)
+            .is_none());
+        assert!(miss.in_flight.is_none());
+        assert!(cache.state.lock().unwrap().in_flight.is_empty());
+    }
+
+    #[test]
+    fn in_flight_guard_releases_key_during_cache_lock_unwind() {
+        let mut cache = ReprCache::default();
+        cache.set_overlap_counting(true);
+        let key = key(1);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut miss = Miss::default();
+            assert!(cache
+                .get_answer(&key, None, true, None, &mut miss)
+                .is_none());
+            let state = cache.state.lock().unwrap();
+            assert_eq!(state.in_flight.get(&key), Some(&1));
+            // The mutex poisons before the miss guard runs, in reverse declaration order.
+            std::panic::panic_any("poison cache lock");
+        }));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"poison cache lock")
+        );
+        assert!(cache
+            .state
+            .lock()
+            .err()
+            .unwrap()
+            .into_inner()
+            .in_flight
+            .is_empty());
+    }
+
     fn key(n: u8) -> CacheKey {
         let request = Request::new(
             Verb::Source,
@@ -2937,11 +3090,15 @@ mod tests {
             )
             .unwrap();
         for buffer in [false, true] {
-            assert!(cache.get_answer(&key(1), None, buffer, Some(&up)).is_some());
             assert!(cache
-                .get_answer(&key(1), None, buffer, Some(&other))
+                .get_answer(&key(1), None, buffer, Some(&up), &mut Miss::default())
+                .is_some());
+            assert!(cache
+                .get_answer(&key(1), None, buffer, Some(&other), &mut Miss::default())
                 .is_none());
-            assert!(cache.get_answer(&key(1), None, buffer, None).is_none());
+            assert!(cache
+                .get_answer(&key(1), None, buffer, None, &mut Miss::default())
+                .is_none());
         }
         let state = cache.state.lock().unwrap();
         assert_eq!(state.entries[&key(1)].hits, 2, "mismatches are not hits");
@@ -3140,7 +3297,7 @@ mod tests {
         };
         let hit = |k: u8, admit: Admit| {
             cache
-                .get_or_offer(&key(k), None, true, None, &mut None, admit)
+                .get_or_offer(&key(k), None, true, None, &mut Miss::default(), admit)
                 .map(|(_, consumed, _, clean)| (consumed, clean))
         };
         store(
@@ -3853,22 +4010,25 @@ mod tests {
         };
         let later = Some(Time::from_millis(100));
         assert!(cache.store(key(1), "a".into(), validated(), cache.snapshot(), None));
-        let mut offer = None;
+        let key = key(1);
+        let mut miss = Miss::default();
         assert!(cache
-            .get_or_offer(&key(1), later, true, None, &mut offer, Admit::ANYWHERE)
+            .get_or_offer(&key, later, true, None, &mut miss, Admit::ANYWHERE)
             .is_none());
-        assert!(offer.is_some());
+        assert!(miss.offer.is_some());
         assert_eq!(cache.evictions(), 0, "offering retains the entry");
-        cache.discard(&key(1), &offer);
-        cache.discard(&key(1), &offer);
+        cache.discard(&key, &miss.offer);
+        cache.discard(&key, &miss.offer);
         assert_eq!(cache.evictions(), 1);
-        assert!(cache.store(key(1), "a".into(), validated(), cache.snapshot(), None));
+        drop(miss);
+        let mut miss = Miss::default();
+        assert!(cache.store(key, "a".into(), validated(), cache.snapshot(), None));
         assert!(cache
-            .get_or_offer(&key(1), later, true, None, &mut offer, Admit::ANYWHERE)
+            .get_or_offer(&key, later, true, None, &mut miss, Admit::ANYWHERE)
             .is_none());
-        assert!(cache.store(key(1), "a".into(), repr(8), cache.snapshot(), None));
-        cache.discard(&key(1), &offer);
-        assert!(cache.probe(&key(1), later), "a newer entry survives");
+        assert!(cache.store(key, "a".into(), repr(8), cache.snapshot(), None));
+        cache.discard(&key, &miss.offer);
+        assert!(cache.probe(&key, later), "a newer entry survives");
         assert_eq!(cache.evictions(), 1, "replacement is not an eviction");
     }
 

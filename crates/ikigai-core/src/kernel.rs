@@ -52,7 +52,7 @@ use async_trait::async_trait;
 use crate::alias::{Alias, AliasHop, AliasTable, Canonical};
 use crate::arg::ArgRef;
 use crate::body::Body;
-use crate::cache::{Answer, CacheKey, CachePolicy, Offer, ReprCache};
+use crate::cache::{Answer, CacheKey, CachePolicy, Miss, Offer, ReprCache};
 use crate::capability::Capability;
 use crate::describe::{ContractCaching, Description};
 use crate::endpoint::{Dependencies, Endpoint, Invocation, Issuer, Spawner};
@@ -3483,8 +3483,21 @@ impl Kernel {
     /// ```
     pub fn with_cache_policy(mut self, policy: Arc<dyn CachePolicy>) -> Self {
         let (on, shadow) = (self.cone_validity, self.cache.cone_shadowing());
+        let overlap_counting = self.cache.overlap_counting();
         self.cache = ReprCache::new(policy);
         self.cache.set_cone_validity(on, shadow);
+        self.cache.set_overlap_counting(overlap_counting);
+        self
+    }
+
+    /// Count cache misses whose key is already being computed (off by default).
+    ///
+    /// When enabled, misses register under the lookup lock and take the lock again
+    /// to unregister on completion or cancellation. Hits do no overlap tracking.
+    /// See the count and the total misses at `urn:kernel:cache`. This does not
+    /// coalesce computations or make requests wait for one another.
+    pub fn with_overlap_counting(mut self, enabled: bool) -> Self {
+        self.cache.set_overlap_counting(enabled);
         self
     }
 
@@ -3719,13 +3732,13 @@ impl Kernel {
     /// until the same time.
     #[inline(never)]
     #[allow(clippy::type_complexity)] // the lookup's facts, grouped in tuples; a named type would serve one call
-    fn served_from_cache(
-        &self,
-        (key, buffer, incoming, offer, run, depth): (
-            CacheKey,
+    fn served_from_cache<'a>(
+        &'a self,
+        (key, buffer, incoming, miss, run, depth): (
+            &'a CacheKey,
             bool,
             Option<&Provenance>,
-            &mut Option<Arc<Offer>>,
+            &mut Miss<'a>,
             &crate::run::IssueContext,
             u32,
         ),
@@ -3765,7 +3778,7 @@ impl Kernel {
             })
         };
         if self.cache.has_failures() {
-            if let Some(cached) = self.cache.get_failure(&key, started, incoming, admit) {
+            if let Some(cached) = self.cache.get_failure(key, started, incoming, admit) {
                 if trace.is_some() {
                     let mut notes = vec![
                         (FAILED_NOTE.to_string(), cached.error.kind().to_string()),
@@ -3794,7 +3807,7 @@ impl Kernel {
         }
         let (cached, consumed, stored_row, clean) = self
             .cache
-            .get_or_offer(&key, started, buffer, incoming, offer, admit)?;
+            .get_or_offer(key, started, buffer, incoming, miss, admit)?;
         // A hit at depth `d` for an entry that consumed δ reaches `d + δ`: what the
         // issuing invocation's own δ counts (ledger #3792). And it is clean exactly when
         // the stored computation was (ledger #4581).
@@ -5219,10 +5232,11 @@ impl Kernel {
                 );
             }
         };
+        let mut miss = Miss::default();
         if cacheable_verb {
-            if let Some(cached) = self
-                .cache
-                .get_answer(&key, started, buffer, incoming.as_ref())
+            if let Some(cached) =
+                self.cache
+                    .get_answer(&key, started, buffer, incoming.as_ref(), &mut miss)
             {
                 record(true, Vec::new());
                 return Ok(cached);
@@ -5386,21 +5400,22 @@ impl Kernel {
         // time only and carries an origin validator comes back as an offer: the endpoint
         // is invoked as usual with it in hand (`Invocation::stale`), through `Revalidate`,
         // which turns an answer of "still valid until T" into the stored body. A cut entry
-        // is never offered. One pointer in this frame, which every nesting level pays for.
-        let mut offer: Option<Arc<Offer>> = None;
+        // is never offered. Keep the active miss guard in this frame through computation,
+        // without holding the lookup lock across an await.
+        let mut miss = Miss::default();
         // ★ A CACHED FAILURE IS SERVED LIKE AN ENTRY (ledger #2657): an error the
         // endpoint answered with a stated expiry, until that expiry or a cut of a thread
         // it hung from (`served_from_cache`).
         if cacheable_verb {
             if let Some(served) = self.cached_answer(
-                key,
+                &key,
                 &request,
                 capability,
                 (&trace, &scope, &run),
                 (span, parent, started, row, depth, buffer),
                 (alias, answered, levels, &defaulted, &collected),
                 incoming.as_ref(),
-                &mut offer,
+                &mut miss,
                 failed.as_deref_mut(),
                 served_hit,
             ) {
@@ -5470,7 +5485,7 @@ impl Kernel {
                 run,
                 (span, &trace, &scope, levels, depth),
                 (confined_hit, probed_as.as_ref(), answering.as_ref()),
-                offer.as_deref(),
+                miss.offer.as_deref(),
                 &mut pool,
             );
             // ★ A REFERENCE IS SETTLED BY THE CONTRACT (ledger #2511), the rule an attached
@@ -5478,7 +5493,7 @@ impl Kernel {
             // reference the contract says how to settle; the identity above is the
             // reference, so the referent's thread is what invalidates the answer.
             let endpoint =
-                settle_references(&resolved.endpoint, &request, references, offer.as_ref());
+                settle_references(&resolved.endpoint, &request, references, miss.offer.as_ref());
             let representation = match endpoint.invoke_body(&invocation).await {
                 Ok(representation) => {
                     reach = invocation.reach();
@@ -5511,7 +5526,7 @@ impl Kernel {
                         failed,
                         &trace,
                         &scope,
-                        &offer,
+                        &miss.offer,
                         (alias, answered, levels, &defaulted, &collected),
                     ));
                 }
@@ -5561,7 +5576,7 @@ impl Kernel {
             reach,
             clean,
             nothing_written,
-            offer,
+            offer: miss.offer.take(),
             key,
             id,
             taken,
@@ -6111,9 +6126,9 @@ impl Kernel {
     /// (a debug build never does).
     #[allow(clippy::too_many_arguments)] // the facts `issue_answer` holds, lent as they are
     #[allow(clippy::type_complexity)] // the same facts, grouped in tuples; a named type would serve one call
-    fn cached_answer(
-        &self,
-        key: CacheKey,
+    fn cached_answer<'a>(
+        &'a self,
+        key: &'a CacheKey,
         request: &Request,
         capability: &Capability,
         (trace, scope, run): (&Option<TraceScope>, &Scope, &crate::run::IssueContext),
@@ -6133,7 +6148,7 @@ impl Kernel {
             &[String],
         ),
         incoming: Option<&Provenance>,
-        offer: &mut Option<Arc<Offer>>,
+        miss: &mut Miss<'a>,
         failed: Option<&mut Dependencies>,
         served_hit: Option<&mut bool>,
     ) -> Option<Result<Answer>> {
@@ -6153,7 +6168,7 @@ impl Kernel {
             row,
         };
         let served =
-            self.served_from_cache((key, buffer, incoming, offer, run, depth), failed, hit)?;
+            self.served_from_cache((key, buffer, incoming, miss, run, depth), failed, hit)?;
         if let Some(served_hit) = served_hit {
             *served_hit = true;
         }
@@ -6550,7 +6565,7 @@ impl Kernel {
         } = computed;
         let consumed = (reach - depth).max(offer.as_ref().map_or(0, |offer| offer.consumed));
         // …and is clean only if the offered computation was too (ledger #4581).
-        let clean = clean && offer.as_ref().is_none_or(|offer| offer.clean);
+        let clean = clean && miss.offer.as_ref().is_none_or(|offer| offer.clean);
         // What this computation adds to its totals row (ledger #4096): set below once
         // the store has said whether it kept the answer, and why not.
         let mut tally = crate::constraint::Tally::row(row);
@@ -6583,7 +6598,7 @@ impl Kernel {
             // The entry an offer was made from goes, whatever came back: a new answer
             // replaces it, and a refreshed one is stored afresh below, through the same
             // lost-cut check as any store (ledger #2534).
-            self.cache.discard(&key, &offer);
+            self.cache.discard(&key, &miss.offer);
             if why.is_empty() {
                 // The store may still decline: `taken` predates the invocation, so a
                 // cut that landed while it ran means this representation is already
@@ -7196,6 +7211,21 @@ impl Kernel {
                     c.miss_evicted,
                     c.miss_unusable
                 ));
+                if self.cache.overlap_counting() {
+                    let misses = c.miss_never
+                        + c.miss_expired
+                        + c.miss_cut
+                        + c.miss_evicted
+                        + c.miss_unusable;
+                    body.push_str(&format!(
+                        "  overlapping misses  {} (of {misses} misses)\n",
+                        c.miss_overlapping
+                    ));
+                } else {
+                    body.push_str(
+                        "  overlapping misses  not counted (enable with Kernel::with_overlap_counting(true))\n",
+                    );
+                }
                 let width = rows
                     .iter()
                     .map(|r| r.target.chars().count())
@@ -15840,5 +15870,165 @@ mod tests {
         }
         .meta_failure()
         .is_none());
+    }
+}
+
+#[cfg(test)]
+mod overlapping_miss_tests {
+    use super::*;
+    use futures::{channel::oneshot, executor::block_on, task::noop_waker};
+    use std::{
+        future::Future,
+        sync::Mutex,
+        task::{Context, Poll},
+    };
+
+    fn setup() -> (Kernel, Arc<Mutex<Vec<oneshot::Receiver<()>>>>) {
+        let gates = Arc::new(Mutex::new(Vec::<oneshot::Receiver<()>>::new()));
+        let endpoint_gates = gates.clone();
+        let endpoint = crate::AsyncFnEndpoint::new("gate", move |_| {
+            let receiver = endpoint_gates.lock().unwrap().remove(0);
+            Box::pin(async move {
+                receiver
+                    .await
+                    .map_err(|_| Error::Endpoint("gate failed".into()))?;
+                Ok(
+                    Representation::new(crate::ReprType::new("text/plain"), b"ok".to_vec())
+                        .cacheable(),
+                )
+            })
+        });
+        let space = crate::EndpointSpace::new().bind(
+            crate::UriTemplate::parse("urn:gate:{id}").unwrap(),
+            endpoint,
+        );
+        (Kernel::new(Arc::new(space)), gates)
+    }
+
+    fn request(id: &str) -> Request {
+        Request::new(
+            Verb::Source,
+            crate::Iri::parse(format!("urn:gate:{id}")).unwrap(),
+        )
+    }
+
+    fn gate(gates: &Mutex<Vec<oneshot::Receiver<()>>>) -> oneshot::Sender<()> {
+        let (sender, receiver) = oneshot::channel();
+        gates.lock().unwrap().push(receiver);
+        sender
+    }
+
+    fn pending<F: Future>(future: std::pin::Pin<&mut F>) {
+        let waker = noop_waker();
+        assert!(matches!(
+            future.poll(&mut Context::from_waker(&waker)),
+            Poll::Pending
+        ));
+    }
+
+    #[test]
+    fn same_key_overlaps_and_hit_does_not() {
+        let (kernel, gates) = setup();
+        let kernel = kernel
+            .with_overlap_counting(true)
+            .with_cache_policy(Arc::new(crate::Lru::default()));
+        let first_gate = gate(&gates);
+        let second_gate = gate(&gates);
+        let cap = Capability::root();
+        let mut first = Box::pin(kernel.issue(request("a"), &cap));
+        let mut second = Box::pin(kernel.issue(request("a"), &cap));
+        pending(first.as_mut());
+        pending(second.as_mut());
+        assert_eq!(kernel.cache.counts().miss_overlapping, 1);
+        let inspect = Request::new(Verb::Source, crate::Iri::parse("urn:kernel:cache").unwrap());
+        let readout = block_on(kernel.issue(inspect, &cap)).unwrap();
+        assert!(std::str::from_utf8(&readout.bytes)
+            .unwrap()
+            .lines()
+            .any(|line| line == "  overlapping misses  1 (of 2 misses)"));
+        first_gate.send(()).unwrap();
+        block_on(first).unwrap();
+        let before = kernel.cache.counts();
+        block_on(kernel.issue(request("a"), &cap)).unwrap();
+        assert_eq!(
+            kernel.cache.counts(),
+            crate::CacheCounts {
+                hits: before.hits + 1,
+                ..before
+            }
+        );
+        second_gate.send(()).unwrap();
+        block_on(second).unwrap();
+    }
+
+    #[test]
+    fn default_kernel_does_not_count_overlapping_misses() {
+        let (kernel, gates) = setup();
+        let _first_gate = gate(&gates);
+        let _second_gate = gate(&gates);
+        let cap = Capability::root();
+        let mut first = Box::pin(kernel.issue(request("a"), &cap));
+        let mut second = Box::pin(kernel.issue(request("a"), &cap));
+        pending(first.as_mut());
+        pending(second.as_mut());
+        let counts = kernel.cache.counts();
+        assert_eq!(counts.miss_never, 2);
+        assert_eq!(counts.miss_overlapping, 0);
+        let inspect = Request::new(Verb::Source, crate::Iri::parse("urn:kernel:cache").unwrap());
+        let readout = block_on(kernel.issue(inspect, &cap)).unwrap();
+        assert!(std::str::from_utf8(&readout.bytes).unwrap().lines().any(|line| {
+            line == "  overlapping misses  not counted (enable with Kernel::with_overlap_counting(true))"
+        }));
+    }
+
+    #[test]
+    fn different_keys_do_not_overlap() {
+        let (kernel, gates) = setup();
+        let kernel = kernel.with_overlap_counting(true);
+        let first_gate = gate(&gates);
+        let second_gate = gate(&gates);
+        let cap = Capability::root();
+        let mut first = Box::pin(kernel.issue(request("a"), &cap));
+        let mut second = Box::pin(kernel.issue(request("b"), &cap));
+        pending(first.as_mut());
+        pending(second.as_mut());
+        assert_eq!(kernel.cache.counts().miss_overlapping, 0);
+        first_gate.send(()).unwrap();
+        second_gate.send(()).unwrap();
+        block_on(first).unwrap();
+        block_on(second).unwrap();
+    }
+
+    #[test]
+    fn failure_releases_key() {
+        let (kernel, gates) = setup();
+        let kernel = kernel.with_overlap_counting(true);
+        let first_gate = gate(&gates);
+        let second_gate = gate(&gates);
+        let cap = Capability::root();
+        drop(first_gate);
+        assert!(block_on(kernel.issue(request("a"), &cap)).is_err());
+        let mut second = Box::pin(kernel.issue(request("a"), &cap));
+        pending(second.as_mut());
+        assert_eq!(kernel.cache.counts().miss_overlapping, 0);
+        second_gate.send(()).unwrap();
+        block_on(second).unwrap();
+    }
+
+    #[test]
+    fn cancellation_releases_key() {
+        let (kernel, gates) = setup();
+        let kernel = kernel.with_overlap_counting(true);
+        let _first_gate = gate(&gates);
+        let second_gate = gate(&gates);
+        let cap = Capability::root();
+        let mut first = Box::pin(kernel.issue(request("a"), &cap));
+        pending(first.as_mut());
+        drop(first);
+        let mut second = Box::pin(kernel.issue(request("a"), &cap));
+        pending(second.as_mut());
+        assert_eq!(kernel.cache.counts().miss_overlapping, 0);
+        second_gate.send(()).unwrap();
+        block_on(second).unwrap();
     }
 }

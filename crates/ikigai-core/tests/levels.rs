@@ -81,7 +81,7 @@ fn probe(
 /// answer, the chain each endpoint saw and its fingerprint, every traced event, the
 /// cache readout, and the fingerprints of the scopes a host builds. Pinned below
 /// against the transcript main produced before levels existed (7774fc2, 0.1.80).
-fn no_level_transcript() -> String {
+fn no_level_transcript(overlap_counting: bool) -> String {
     let log = Arc::new(Mutex::new(Vec::new()));
     let module: Arc<dyn Space> = Arc::new(
         EndpointSpace::new()
@@ -117,7 +117,8 @@ fn no_level_transcript() -> String {
     let kernel = Kernel::new(Arc::new(
         Fallback::new(vec![Arc::new(Mount::new("urn:mod:", module)), plain])
             .named(iri("urn:example:space:root")),
-    ));
+    ))
+    .with_overlap_counting(overlap_counting);
     let cap = Capability::root();
     let pinned = || {
         Scope::empty().with_named(
@@ -175,10 +176,17 @@ fn no_level_transcript() -> String {
 
 #[test]
 fn a_kernel_without_a_level_is_byte_identical_in_answers_cache_keys_and_traces() {
-    let transcript = no_level_transcript();
+    let transcript = no_level_transcript(false);
     assert_eq!(transcript, NO_LEVEL_GOLDEN, "\n--- got ---\n{transcript}");
     // And stable run to run: nothing in it depends on a process-unique identity.
-    assert_eq!(no_level_transcript(), transcript);
+    assert_eq!(no_level_transcript(false), transcript);
+
+    // Opting in changes only the overlap line, including its miss denominator.
+    let counted = NO_LEVEL_GOLDEN.replace(
+        "  overlapping misses  not counted (enable with Kernel::with_overlap_counting(true))\n",
+        "  overlapping misses  0 (of 8 misses)\n",
+    );
+    assert_eq!(no_level_transcript(true), counted);
 }
 
 /// Captured on main at 7774fc2 (0.1.80) — before `Level` existed — by running the
@@ -216,6 +224,7 @@ cache
   evictions  0
   hits  1
   misses  never 8, expired 0, cut 0, evicted 0, unusable 0
+  overlapping misses  not counted (enable with Kernel::with_overlap_counting(true))
   urn:c:doc           live     text/plain                      3 B  1 thread    urn:ctx:c severed
   urn:mod:inner       live     text/plain                      5 B  1 thread    root
   urn:mod:inner       live     text/plain                      6 B  1 thread    urn:ctx:time:2026-09-28 root
