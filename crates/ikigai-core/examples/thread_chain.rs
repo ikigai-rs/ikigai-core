@@ -6,6 +6,7 @@
 //! ```text
 //! cargo run --release -p ikigai-core --example thread_chain
 //! THREAD_CHAIN_DEPTHS=1000,8000,32000 cargo run --release -p ikigai-core --example thread_chain
+//! THREAD_CHAIN_OVERLAP_COUNTING=1 cargo run --release -p ikigai-core --example thread_chain
 //! THREAD_CHAIN_CLEAN_REUSE=1 cargo run --release -p ikigai-core --example thread_chain
 //! ```
 //!
@@ -55,6 +56,10 @@ fn clean_reuse() -> bool {
     std::env::var("THREAD_CHAIN_CLEAN_REUSE").is_ok_and(|v| v == "1")
 }
 
+fn overlap_counting() -> bool {
+    std::env::var("THREAD_CHAIN_OVERLAP_COUNTING").is_ok_and(|v| v == "1")
+}
+
 fn chain(stored: bool) -> Kernel {
     let level = AsyncFnEndpoint::new("level", move |inv| {
         let n: u64 = inv
@@ -76,6 +81,11 @@ fn chain(stored: bool) -> Kernel {
     let kernel = Kernel::new(Arc::new(space))
         .with_cone_validity(cone())
         .with_cache_policy(Arc::new(Lru::with_bound(CacheBound::new(64, usize::MAX))));
+    let kernel = if overlap_counting() {
+        kernel.with_overlap_counting(true)
+    } else {
+        kernel
+    };
     if clean_reuse() {
         // A clean hit is served at any depth (ledger #4581), so one level over the hit on
         // the level below is all a request needs.
@@ -162,6 +172,9 @@ fn cone() -> bool {
 }
 
 fn main() {
+    if overlap_counting() {
+        println!("overlap counting on (THREAD_CHAIN_OVERLAP_COUNTING)\n");
+    }
     if cone() {
         println!("cone validity ON (IKIGAI_CONE)\n");
     }

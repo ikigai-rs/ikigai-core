@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! cargo run --release -p ikigai-core --example hot_path
+//! HOT_PATH_OVERLAP_COUNTING=1 cargo run --release -p ikigai-core --example hot_path
 //! ```
 //!
 //! Three kinds of point, each the median of [`REPS`] timed runs in this process:
@@ -44,12 +45,17 @@ fn iri(s: String) -> Iri {
 }
 
 fn kernel(space: EndpointSpace) -> Kernel {
-    Kernel::new(Arc::new(space))
+    let kernel = Kernel::new(Arc::new(space))
         .with_cache_policy(Arc::new(Lru::with_bound(CacheBound::new(
             1 << 20,
             usize::MAX,
         ))))
-        .with_max_depth(u32::MAX / 2)
+        .with_max_depth(u32::MAX / 2);
+    if std::env::var("HOT_PATH_OVERLAP_COUNTING").is_ok_and(|value| value == "1") {
+        kernel.with_overlap_counting(true)
+    } else {
+        kernel
+    }
 }
 
 fn source(kernel: &Kernel, target: String) -> Representation {

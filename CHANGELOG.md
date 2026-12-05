@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- **Overlapping cache misses, off by default** (ledger #4751).
+  `Kernel::with_overlap_counting(true)` enables `CacheCounts::miss_overlapping` and its
+  `urn:kernel:cache` readout. When enabled, a miss updates an active-key map under the
+  lookup lock, then takes the lock again to release the key on completion, failure, or
+  cancellation. When off, the cache does not initialize the map or register misses.
+  Hits never touch this tracking, and computations are not coalesced. This is a
+  patch-level addition.
+
 ### Changed
 
 - Cache bound enforcement builds resident facts once per call without copying resident strings,
