@@ -668,6 +668,10 @@ pub struct IssueContext {
     /// for an incremental step, resolved only by an invocation whose request carries
     /// `ArgRef::Content` of that id. In-process: it never crosses a wire.
     attached: Option<Arc<Attached>>,
+    /// Set by anything in the run that makes a rerun unsafe (ledger #4724): a mutating
+    /// sub-request, or a Source whose action declares `resend_unsafe`. Present only on a
+    /// top-level request of a kernel built with `Kernel::with_cut_retries`.
+    pub(crate) unresendable: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// A body attached to a run by content id ([`IssueContext::attached`]).
@@ -807,6 +811,7 @@ impl IssueContext {
             not_after: self.not_after,
             memory: Some(memory),
             attached: self.attached,
+            unresendable: self.unresendable,
         }
     }
 

@@ -425,7 +425,6 @@ impl ThreadSet {
 
     /// Whether the set holds the thread named `name`. Sound because a set holds a handle
     /// for each member: a name it contains is alive, and interns to the member's id.
-    #[cfg(test)]
     pub(crate) fn contains(&self, name: &str) -> bool {
         !self.is_empty() && lookup(name).is_some_and(|handle| self.contains_id(handle.id))
     }

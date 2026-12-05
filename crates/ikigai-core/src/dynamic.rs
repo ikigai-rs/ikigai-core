@@ -74,7 +74,7 @@ use crate::endpoint::{BoxFuture, Endpoint, Invocation};
 use crate::error::{Error, Result};
 use crate::grammar::Bindings;
 use crate::iri::{escape_iri_fragment, Iri, IriError};
-use crate::kernel::{Clock, Kernel};
+use crate::kernel::{Clock, Kernel, BINDINGS_THREAD};
 use crate::repr::{ReprType, Representation, Thread, Time};
 use crate::request::Request;
 use crate::space::{
@@ -677,6 +677,9 @@ pub struct DynamicSpace {
     clock: Option<Arc<dyn Clock>>,
     state: Arc<RwLock<State>>,
     status_endpoint: Arc<dyn Endpoint>,
+    /// What the next bind runs between its swap and its cut, in this crate's own tests.
+    #[cfg(test)]
+    after_swap: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl DynamicSpace {
@@ -719,6 +722,8 @@ impl DynamicSpace {
             check: None,
             clock: None,
             state,
+            #[cfg(test)]
+            after_swap: std::sync::Mutex::new(None),
         }
     }
 
@@ -879,6 +884,15 @@ impl DynamicSpace {
                 return Err(self.refuse(DynamicRefusal::Check { reason }, Some(digest)));
             }
         }
+        // ★ OPEN BOTH THREADS THE SWAP CHANGES, BEFORE IT (ledger #4724): the space's own,
+        // and the bindings thread, which the catalog, the manifold and every description
+        // hang from. Both cuts below land inside this one bracket, and it closes when this
+        // frame ends, after the later of them has propagated: on every path, a panic
+        // included (the bracket then cuts both itself). A refused candidate never opens:
+        // nothing changed, so a slow host check does not hold back readers of either.
+        let _open = kernel.open_changes_on(vec![self.thread.clone(), Thread::new(BINDINGS_THREAD)]);
+        #[cfg(test)]
+        let after_swap = self.after_swap.lock().map(|mut hook| hook.take());
         {
             let mut state = self
                 .state
@@ -895,6 +909,12 @@ impl DynamicSpace {
         // already resolved finishes on the old doors; later sub-requests resolve in the
         // new arrangement. The answer is returned, but the cache declines
         // to store it if it was computed across this cut.
+        // A test's schedule between the swap and its cut (`tests` below): the window the
+        // bracket exists for, which nothing outside the crate can reach.
+        #[cfg(test)]
+        if let Ok(Some(hook)) = after_swap {
+            hook();
+        }
         kernel.cut(self.thread.clone());
         kernel.bindings_changed();
         Ok(())
@@ -1098,4 +1118,123 @@ fn status_turtle(status: &DynamicStatus) -> String {
     }
     out += " .\n";
     out
+}
+
+#[cfg(test)]
+mod tests {
+    //! The one schedule nothing outside the crate can reach: a whole computation between a
+    //! bind's swap and its cut (`tests/concurrency_cases.rs`, case 4 for a space swap).
+    use super::*;
+    use crate::{AsyncFnEndpoint, Capability, Exact, Fallback, FnEndpoint, Verb};
+    use futures::executor::block_on;
+
+    fn iri(s: &str) -> Iri {
+        Iri::parse(s).unwrap()
+    }
+
+    fn source(target: &str) -> Request {
+        Request::new(Verb::Source, iri(target))
+    }
+
+    fn text(body: &str) -> Representation {
+        Representation::new(ReprType::new("text/plain"), body.as_bytes().to_vec())
+    }
+
+    fn door(name: &'static str) -> Arc<FnEndpoint> {
+        Arc::new(FnEndpoint::new(name, move |_| Ok(text(name).cacheable())))
+    }
+
+    fn arrangement(a: &Arc<FnEndpoint>, b: &Arc<FnEndpoint>) -> Topology {
+        EndpointSpace::new()
+            .bind_arc(Exact::new("urn:test:a"), Arc::clone(a) as _)
+            .bind_arc(Exact::new("urn:test:b"), Arc::clone(b) as _)
+            .topology()
+    }
+
+    /// `e` reads `a`, then `b`, from a `DynamicSpace` whose one bind swaps `a0, b0` for
+    /// `a1, b1`; inside that bind, between the swap and its cut, `e` is read at the top on
+    /// another thread. Its answer, and whether the cache held it, at that moment.
+    fn e_between_the_swap_and_its_cut(retries: Option<u32>) -> (Representation, bool) {
+        let doors = ["a0", "b0", "a1", "b1"].map(door);
+        let mut registry = Registry::new();
+        for d in &doors {
+            registry
+                .register(Arc::clone(d) as Arc<dyn Endpoint>)
+                .unwrap();
+        }
+        let dynamic = Arc::new(DynamicSpace::new("test", iri("urn:test:decl"), registry));
+        let e = AsyncFnEndpoint::new("e", |inv| {
+            Box::pin(async move {
+                let a = inv.source(&iri("urn:test:a")).await?;
+                let b = inv.source(&iri("urn:test:b")).await?;
+                Ok(text(&format!(
+                    "e[{}, {}]",
+                    String::from_utf8_lossy(&a.bytes),
+                    String::from_utf8_lossy(&b.bytes)
+                ))
+                .cacheable())
+            })
+        });
+        let root: Arc<dyn Space> = Arc::new(Fallback::new(vec![
+            Arc::new(EndpointSpace::new().bind(Exact::new("urn:test:e"), e)),
+            dynamic.clone(),
+        ]));
+        let kernel = Kernel::new(root);
+        let kernel = Arc::new(match retries {
+            Some(n) => kernel.with_cut_retries(n),
+            None => kernel,
+        });
+        let cap = Capability::root();
+        block_on(dynamic.install_topology(&kernel, &arrangement(&doors[0], &doors[1]))).unwrap();
+        // `a0` is read and stored before the change, as in `swap_cut_schedules.rs`.
+        assert_eq!(
+            block_on(kernel.issue(source("urn:test:a"), &cap))
+                .unwrap()
+                .bytes,
+            b"a0"
+        );
+
+        let window: Arc<std::sync::Mutex<Option<(Representation, bool)>>> = Arc::default();
+        *dynamic.after_swap.lock().unwrap() = Some(Box::new({
+            let (kernel, window) = (Arc::clone(&kernel), Arc::clone(&window));
+            move || {
+                // On its own thread: `bind` is itself running under `block_on`.
+                let seen = std::thread::spawn(move || {
+                    let cap = Capability::root();
+                    let answer = block_on(kernel.issue(source("urn:test:e"), &cap)).unwrap();
+                    (answer, kernel.is_cached(&source("urn:test:e"), &cap))
+                })
+                .join()
+                .unwrap();
+                *window.lock().unwrap() = Some(seen);
+            }
+        }));
+        block_on(dynamic.install_topology(&kernel, &arrangement(&doors[2], &doors[3]))).unwrap();
+        assert_eq!(kernel.open_changes(), 0);
+        let quiet = block_on(kernel.issue(source("urn:test:e"), &cap)).unwrap();
+        assert_eq!(quiet.bytes, b"e[a1, b1]");
+        assert!(!quiet.crossed_cut());
+        let seen = window.lock().unwrap().take();
+        seen.expect("the hook ran inside the bind")
+    }
+
+    #[test]
+    fn case_4_a_computation_between_a_binds_swap_and_its_cut_is_refused_under_the_marker() {
+        let (answer, stored) = e_between_the_swap_and_its_cut(Some(2));
+        assert_eq!(answer.bytes, b"e[a0, b1]", "the hit on `a0`, then `b1`");
+        assert!(answer.crossed_cut(), "never returned unmarked");
+        assert_eq!(answer.crossed_cut_attempts(), Some(3));
+        assert!(!stored, "never stored");
+    }
+
+    #[test]
+    fn case_4_negative_control_without_the_marker_the_mixed_answer_passes_and_is_stored() {
+        let (answer, stored) = e_between_the_swap_and_its_cut(None);
+        assert_eq!(answer.bytes, b"e[a0, b1]");
+        assert!(!answer.crossed_cut(), "nothing marks it");
+        assert!(
+            stored,
+            "it passed the store's check, until the late cut evicts it"
+        );
+    }
 }

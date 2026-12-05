@@ -380,6 +380,45 @@ Each test flips an assertion that `tests/validate_and_retry.rs` pins today, on a
 7. **A nested composite does not retry.** Only the top's endpoint count rises.
 8. **An uncacheable straddle is marked** (§5).
 
+## As built (ledger #4724)
+
+- `Kernel::with_cut_retries(n)` is the one setting. Without it, nothing below runs: the write
+  and bind brackets are not opened, and `issue_validated` is the single `issue_answer` call it
+  replaces. Every pin in `tests/validate_and_retry.rs` and `tests/swap_cut_schedules.rs` stands.
+- **One bracket, two phases** (`cone-lock-hold.md` §5). `ReprCache::open`/`close` keep a count
+  per thread and one global atomic. The bracket (`OpenChange`) closes after `Kernel::cut`
+  returns, which is after the cut is logged and, with the cone on, after its walk has closed
+  and moved the frontier. The walk's close is an RAII guard (`finish_walk`), so a walk that
+  panics still closes. A write's bracket also cuts when dropped by a panic.
+- **The store's check stays on the flat thread set.** When the flat union is removed, the
+  recommended cone-only form is the first of §5's two: wait at the store for the frontier to
+  pass the highest open number. It is precise and costs only the miss path.
+- **The top check.** The outermost request takes its own snapshot and, unless the answer was a
+  hit, asks `ReprCache::crossed(threads, taken)`: one load of the open count and one of the cut
+  counter when quiet. This re-reads the log for a cacheable answer the store already declined,
+  instead of threading the store's result up (§1.2): simpler, and the cost appears only once
+  something was cut.
+- **Not resendable** is a run-level flag (`IssueContext::unresendable`), set by a mutating
+  sub-request or a Source whose action is not `may_resend`, and preset for a piped upstream.
+  `may_resend` is read from `describe()` on every invocation of an opted-in run, not memoized.
+- **A bind opens two threads** (`DynamicSpace::bind`): its own and `urn:kernel:bindings`, in one
+  bracket, right before the swap. The catalog, the action manifold and descriptions carry only
+  the bindings thread, so before this an answer of theirs validated between the swap and the
+  bindings cut passed. The bracket closes after the later of the two cuts has propagated, and a
+  bind that panics mid-swap cuts both as it unwinds. A candidate the host's check refuses never
+  opens, so a slow check holds back no reader. A host that calls `bindings_changed()` itself
+  brackets with `changing(BINDINGS_THREAD)` to get the same.
+- **Both checks read the changes open at the moment they run** (the store's under the cache
+  lock, the top's in `ReprCache::crossed`), never a set taken with the snapshot. A change that
+  opens after a computation started and is still open when the top validates stops the answer.
+- **The concurrency cases**, one schedule each for what each safeguard is for, are
+  `tests/concurrency_cases.rs`, with the bind form of the last case in `src/dynamic.rs`'s tests
+  (its window between the swap and the cut has no seam outside the crate).
+- **Pin 6** (a plain hit between a change and its cut) stands: a hit is never validated, so it
+  counts as read before the change. **Pin 7** flips when the host brackets with `changing`: the
+  whole computation is returned marked and never stored. A host that only cuts keeps the window.
+- Tests: `tests/cut_retries.rs` and `tests/concurrency_cases.rs`.
+
 ## Upgrade from older versions
 
 Nothing is persisted. A host that does not call `with_cut_retries` gets exactly today's

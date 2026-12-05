@@ -413,6 +413,22 @@ pub(crate) enum Answer {
 }
 
 impl Answer {
+    /// The answer's golden threads, whatever its face.
+    pub(crate) fn thread_set(&self) -> &ThreadSet {
+        match self {
+            Answer::Body(r) | Answer::Streamed(r, _) => r.thread_set(),
+            Answer::Buffer(r) => r.thread_set(),
+        }
+    }
+
+    /// Mark the answer as crossed after `attempts` attempts (ledger #4724).
+    pub(crate) fn mark_crossed(&mut self, attempts: u32) {
+        match self {
+            Answer::Body(r) | Answer::Streamed(r, _) => r.mark_crossed(attempts),
+            Answer::Buffer(r) => r.mark_crossed(attempts),
+        }
+    }
+
     /// The body face: a copied buffer becomes [`Body::Bytes`] without another copy.
     pub(crate) fn into_body(self) -> Representation<Body> {
         match self {
@@ -1328,9 +1344,17 @@ pub struct ReprCache {
     /// resolution path looks a failure up only on a cache that has ever held one, so a
     /// kernel whose endpoints state no failure expiry pays one atomic load for it.
     failed_once: AtomicBool,
+    /// How many changes are open on any thread (ledger #4724, `docs/design/validate-and-retry.md`
+    /// §6): the fast path of the open-change check. Advanced and retired only under the state
+    /// lock, beside `CacheState::open`, so a reader that sees zero has nothing to look up.
+    opens: std::sync::atomic::AtomicUsize,
 }
 
 struct CacheState {
+    /// Changes open per thread (ledger #4724): a change opened before it touched state and
+    /// not yet closed by the completed propagation of its cut. A store declines an answer
+    /// that carries one of these threads.
+    open: HashMap<Thread, usize>,
     entries: HashMap<CacheKey, Slot>,
     /// Failures answered with a stated expiry (ledger #2657), beside the entries and
     /// judged by the same rules: no thread it hangs from cut since it was stored, the
@@ -1389,6 +1413,7 @@ impl ReprCache {
     pub fn new(policy: Arc<dyn CachePolicy>) -> Self {
         ReprCache {
             state: Mutex::new(CacheState {
+                open: HashMap::new(),
                 entries: HashMap::new(),
                 failures: HashMap::new(),
                 last_cut: HashMap::new(),
@@ -1411,7 +1436,55 @@ impl ReprCache {
             policy,
             cut_seq: AtomicU64::new(0),
             failed_once: AtomicBool::new(false),
+            opens: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Open a change on `thread` (ledger #4724): until the matching [`close`](Self::close),
+    /// no answer that carries the thread is stored, and the top-level check
+    /// ([`crossed`](Self::crossed)) reports such an answer as crossed.
+    pub(crate) fn open(&self, thread: &Thread) {
+        let mut state = self.state.lock().expect("cache lock");
+        *state.open.entry(thread.clone()).or_insert(0) += 1;
+        self.opens.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Close one change opened on `thread`. Called after the change's cut has completed its
+    /// propagation (with the cone on, after its walk closed), so the bracket covers the walk.
+    pub(crate) fn close(&self, thread: &Thread) {
+        let mut state = self.state.lock().expect("cache lock");
+        if let Some(count) = state.open.get_mut(thread) {
+            *count -= 1;
+            if *count == 0 {
+                state.open.remove(thread);
+            }
+            self.opens.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// How many changes are open on any thread (for tests and the readout).
+    pub fn open_changes(&self) -> usize {
+        self.opens.load(Ordering::SeqCst)
+    }
+
+    /// Whether an answer carrying `threads`, computed from `taken`, crossed a change: a cut
+    /// since `taken` on one of its threads, or a change still open on one (ledger #4724). The
+    /// race check without the store. Quiet, two atomic loads and no lock.
+    pub(crate) fn crossed(&self, threads: &ThreadSet, taken: CutSnapshot) -> bool {
+        if threads.is_empty() {
+            return false;
+        }
+        let open = self.opens.load(Ordering::SeqCst) > 0;
+        if !open && self.cut_seq.load(Ordering::Acquire) == taken.0 {
+            return false;
+        }
+        let state = self.state.lock().expect("cache lock");
+        (open && state.open_on(threads)) || state.cut_since(threads, taken)
+    }
+
+    /// Whether a change is open on one of `threads`, behind the global count's fast path.
+    fn open_on(&self, state: &CacheState, threads: &ThreadSet) -> bool {
+        self.opens.load(Ordering::SeqCst) > 0 && state.open_on(threads)
     }
 
     /// Choose how validity is decided (ledger #4681): with `on`, by the cone's stamps;
@@ -1813,7 +1886,7 @@ impl ReprCache {
                 return Err(Declined::CutInFlight);
             }
         }
-        if by_log {
+        if by_log || self.open_on(&state, threads) {
             return Err(Declined::CutInFlight);
         }
 
@@ -1907,7 +1980,7 @@ impl ReprCache {
     ) -> Result<(), Declined> {
         let set = ThreadSet::from_names(threads);
         let mut state = self.state.lock().expect("cache lock");
-        if state.cut_since(&set, taken) {
+        if state.cut_since(&set, taken) || self.open_on(&state, &set) {
             return Err(Declined::CutInFlight);
         }
         let cone = (state.cone_on && !threads.is_empty())
@@ -2047,11 +2120,28 @@ impl ReprCache {
     }
 
     /// Walk a numbered cut outside the cache lock, close it, and publish the frontier.
+    ///
+    /// The close is an RAII guard (`cone-lock-hold.md` §7): a walk that panics still closes
+    /// its cut and publishes the frontier, so a stuck frontier cannot make the cache useless.
     fn finish_walk(&self, walk: Option<(Arc<Cone>, u64)>, thread: &Thread) {
+        struct Closing<'a> {
+            cone: &'a Cone,
+            seq: u64,
+            published: &'a AtomicU64,
+        }
+        impl Drop for Closing<'_> {
+            fn drop(&mut self) {
+                let frontier = self.cone.close_cut(self.seq);
+                self.published.fetch_max(frontier, Ordering::Release);
+            }
+        }
         if let Some((cone, seq)) = walk {
+            let _closing = Closing {
+                cone: &cone,
+                seq,
+                published: &self.cut_seq,
+            };
             cone.walk(seq, [thread]);
-            let frontier = cone.close_cut(seq);
-            self.cut_seq.fetch_max(frontier, Ordering::Release);
         }
     }
 
@@ -2606,6 +2696,16 @@ impl CacheState {
             }
         }
         by_cone
+    }
+
+    /// Whether a change is open on one of `threads` (ledger #4724). Walks the open map, which
+    /// holds only changes in progress, so it is short.
+    fn open_on(&self, threads: &ThreadSet) -> bool {
+        !threads.is_empty()
+            && self
+                .open
+                .keys()
+                .any(|thread| threads.contains(thread.as_str()))
     }
 
     /// Whether any of `threads` was cut after `taken` — or whether the log can no

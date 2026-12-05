@@ -346,6 +346,9 @@ struct Facts {
     public: OnceLock<BTreeSet<Thread>>,
     origin: Origin,
     uncached_reason: Option<UncachedReason>,
+    /// The attempts made when the kernel returned this answer marked as computed across a
+    /// change it depends on (ledger #4724, `Kernel::with_cut_retries`); `None` when unmarked.
+    crossed_cut: Option<u32>,
 }
 
 /// What a representation carries about its origin (ledger #2534): the origin's
@@ -427,6 +430,7 @@ impl Representation<Vec<u8>> {
                 revalidated: true,
             },
             uncached_reason: None,
+            crossed_cut: None,
         }));
         answer
     }
@@ -561,6 +565,28 @@ impl From<Representation> for Representation<Body> {
 }
 
 impl<B> Representation<B> {
+    /// Whether the kernel returned this answer **marked**: computed across a change to
+    /// something it depends on, so it may equal no sequential evaluation (ledger #4724,
+    /// `docs/design/validate-and-retry.md` §3). Set only on a kernel built with
+    /// [`with_cut_retries`](crate::Kernel::with_cut_retries), and only on the answer to the
+    /// outermost request, after its retries ran out or when it could not be retried. A
+    /// stored answer is never marked, so a hit never carries it. Kernel-local: not
+    /// serialized, and not part of the representation's identity.
+    pub fn crossed_cut(&self) -> bool {
+        self.crossed_cut_attempts().is_some()
+    }
+
+    /// How many attempts the kernel made before it returned this answer marked
+    /// ([`crossed_cut`](Self::crossed_cut)); `None` when it is unmarked.
+    pub fn crossed_cut_attempts(&self) -> Option<u32> {
+        self.facts.as_deref().and_then(|facts| facts.crossed_cut)
+    }
+
+    /// Mark this answer as crossed after `attempts` attempts.
+    pub(crate) fn mark_crossed(&mut self, attempts: u32) {
+        Arc::make_mut(self.facts.get_or_insert_with(Default::default)).crossed_cut = Some(attempts);
+    }
+
     /// The same representation over another body (builder): `f` maps the body, and the
     /// type, expiry and golden threads are kept as they are.
     pub fn map_body<C>(self, f: impl FnOnce(B) -> C) -> Representation<C> {
@@ -730,6 +756,7 @@ impl<B> Representation<B> {
                     public: OnceLock::new(),
                     origin,
                     uncached_reason,
+                    crossed_cut: None,
                 })
             });
         self
