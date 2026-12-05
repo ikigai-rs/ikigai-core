@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Cache bound enforcement snapshots resident facts once per eviction pass while preserving
+  policy ordering and victim choices (ledger #4752). This is a patch-level change.
+
 ## 0.5.10
 
 ### Added
