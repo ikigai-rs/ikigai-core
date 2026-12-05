@@ -16,9 +16,14 @@ identifier carries each term today.
 `orders` table", "the key region `customer/7/*`", "all surnames beginning with R"), which answers
 attach to by DECLARATION and which a writer cuts by an EXPLICIT request. It names a set of possible
 facts, including ones that do not exist yet: an answer can depend on "every surname beginning with
-R" before any such surname is stored, and the write that stores the first one cuts it. The kernel
-neither invents nor cuts a golden thread on its own; the code that knows what the name means does
-both.
+R" before any such surname is stored, and the write that stores the first one cuts it. The code
+that knows what the name means declares it and sees that it is cut. Usually that is the
+application or the host; in one case it is the kernel itself:
+
+- `urn:kernel:bindings` is a golden thread the kernel declares for its own arrangement: a virtual
+  resource standing for "the bindings". Every face derived from them (the catalog, the action
+  manifold, validation reports, `Meta` answers) declares it, and it is cut by an explicit request,
+  `Kernel::bindings_changed`, when the binding set changes. Resolution never records it.
 
 **Dependency.** What the *kernel* records because resolution examined it, with no declaration from
 the endpoint:
@@ -28,9 +33,7 @@ the endpoint:
 - the names a miss examined (a sub-request answered `NotFound` or `Unresolved` records the missing
   name, so the answer built on that absence is cut when the name appears);
 - a space's own thread, when resolution passed through a space that has one (a threaded or session
-  space, a dynamic space), cut when the host swaps what the space serves;
-- `urn:kernel:bindings`, which every face derived from the bindings (the catalog, the action
-  manifold, validation reports, `Meta` answers) carries, cut when the binding set changes.
+  space, a dynamic space), cut when the host swaps what the space serves.
 
 A sub-request's dependencies and golden threads are inherited by the answer that issued it, so an
 answer depends on everything beneath it.
@@ -59,6 +62,17 @@ name explicitly, with `Kernel::cut`.
 The case it is NOT: an endpoint that writes state other readers reach under a different name (a
 table, a region) and cuts that name itself is cutting a golden thread.
 
+## Declared or recorded, not who cuts
+
+What separates the two kinds is how a name enters a dependency set, never who cuts it or how:
+
+- **A space's own thread is a dependency.** Resolution records it; the host's explicit cut when it
+  swaps what the space serves only discharges the change.
+- **`urn:kernel:bindings` is a golden thread**, though the kernel declares it (above).
+- **A module that declares the name of its own write door is declaring a golden thread**, even when
+  nothing cuts it by request: the kernel's automatic cut on a write through that door does it. It
+  is a golden thread whose writer discipline the kernel discharges.
+
 ## Statelessness
 
 An endpoint's choice of sub-requests may depend only on its own request and the answers it has had
@@ -81,8 +95,8 @@ in-process Rust endpoint.
 
 | term | code identifiers |
 |---|---|
-| golden thread | declared with `Representation::depends_on` (on an answer) or `Invocation::depends_on` (on an invocation, which also rides a `NotFound` or `Unresolved` failure to the composite that catches it); cut with `Kernel::cut` or `sink urn:kernel:cut <name>` (`urn:cap:kernel:cut`); the name is a `Thread` |
-| dependency | recorded by the kernel: the canonical target's thread (`Kernel::issue` for a cacheable `Source`/`Exists`); a missing name (the sub-request recording on `Invocation`); a space's own thread (`Threaded`, `Threaded::session`, `DynamicSpace`); `BINDINGS_THREAD` (`urn:kernel:bindings`), cut by `Kernel::bindings_changed` |
+| golden thread | declared with `Representation::depends_on` (on an answer) or `Invocation::depends_on` (on an invocation, which also rides a `NotFound` or `Unresolved` failure to the composite that catches it); cut with `Kernel::cut` or `sink urn:kernel:cut <name>` (`urn:cap:kernel:cut`); the name is a `Thread`. The kernel's own: `BINDINGS_THREAD` (`urn:kernel:bindings`), cut by `Kernel::bindings_changed` |
+| dependency | recorded by the kernel: the canonical target's thread (`Kernel::issue` for a cacheable `Source`/`Exists`); a missing name (the sub-request recording on `Invocation`); a space's own thread (`Threaded`, `Threaded::session`, `DynamicSpace`) |
 | dependency set | `Representation::threads()` (the public face, a `BTreeSet<Thread>`); inside the crate, `ThreadSet`, the shared persistent set an answer carries and the cache stores; the cone (`Kernel::with_cone_validity`) is another representation of the same set |
 | cut | `Kernel::cut`, `urn:kernel:cut`, `Kernel::bindings_changed`, and the automatic cut after a `Sink` or `Delete`; heard through `Kernel::listen`, `ListenSpec`, `CutListener` and `CutEvent`; inspected through `urn:kernel:threads` (every name cut so far and its generation) and `urn:kernel:dependents` (what a cut of one name would make stale) |
 | thread | the `Thread` type and its name (`Thread::as_str`); the `ik:GoldenThread` class and `ik:hangsFrom`, `ik:threadName` and `ik:cutCount` in the vocabulary, which today describe every member of a dependency set, both kinds |
