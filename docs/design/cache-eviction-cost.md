@@ -1,21 +1,21 @@
 # Cache eviction cost — design spike
 
-**Status:** proposal, 2026-12-05. Design only; implementation requires Brian's approval
-for each step. The three steps compose and should be reviewed in order, as separate pull
-requests. The existing code is authoritative until then.
+**Status:** step 1 implemented, 2026-12-05. Steps 2 and 3 remain proposals and
+require separate approval and pull requests.
 
 ## Evidence and scope
 
-`ReprCache::enforce_bound` collects keys and constructs facts inside its eviction loop,
-then asks `victim` to inspect them. LRU, FIFO and cost-aware scan the slice; a second
-victim repeats the construction. A partitioned cache constructs the slice even when the
-aggregate bound is satisfied, and its contest and partition checks also inspect residents.
+Before step 1, `ReprCache::enforce_bound` collected keys and constructed facts
+inside its eviction loop, then asked `victim` to inspect them. LRU, FIFO and cost-aware
+scan the slice. A second victim repeated the construction. A partitioned cache needs a
+resident view even when the aggregate bound is satisfied because its contest and
+partition checks inspect residents.
 An instrumented policy at a 100-entry bound received 101 facts for each of two successive
 single-victim stores (see the reproduction in the design PR). This establishes the work
 performed, not the reported macOS time or energy. The reported 23 µs at 959 residents
 and 1.9 µs at 101 are external measurements, not reproduced here.
 
-This proposal does not change validity, admission decisions, hard bounds, eviction counts,
+Step 1 does not change validity, admission decisions, hard bounds, eviction counts,
 or the meaning of an existing trait method. A custom policy may return `None`, deliberately
 leaving the cache over bound; an invalid index also stops enforcement today. Preserve both
 behaviors. Track both entry and byte limits, including a single admission requiring many
@@ -23,18 +23,24 @@ victims. A hit means a successful serve, not a probe; cuts and expiration are la
 
 ## 1. Stop rebuilding
 
-Keep `victim(&[EntryFacts])` unchanged. For one enforcement call, snapshot keys and owned
-facts once, in the same iteration order, and remove the selected key and facts together
-with order-preserving removal before asking again. Borrowed facts cannot outlive removal
-from the map; use owned backing data or an equivalent safe representation. Do not use
-`swap_remove`: the first minimum wins ties, and a custom policy can depend on slice order.
-Rebuilding once still costs O(n) per call, and repeated ordered removals can cost O(n) per
-victim. Incremental maintenance is another implementation option only if it preserves the
-same slice ordering and all custom policy observations. Partitioned contest and enforcement
-need separate attention; this step alone does not eliminate their scans.
+Keep `victim(&[EntryFacts])` unchanged. Build a borrowed snapshot once per
+enforcement call, in map iteration order. While selecting victims, leave the map
+intact, tally remaining entries and bytes locally, and remove each selected key
+and its facts together before asking again. Do not use `swap_remove`: the first
+minimum wins ties, and a custom policy can depend on slice order. Apply selected
+removals to the map in selection order once the borrows end. Borrowing avoids
+copying resident strings and a single eviction needs no victim-list allocation.
+Building the snapshot still costs O(n) per call, and repeated ordered removals
+can cost O(n) per victim.
+
+Partitioned contests still need the pre-insert view, and a custom partition
+check can inspect the whole post-insert view even below the aggregate bound.
+Defer constructing the keys in that case until there is an overflow. The
+built-in partition bound check counts entries and bytes without building a
+separate member slice. Neither change maintains partition counters across calls.
 
 Compare the old and new paths on the same deterministic operation sequences and exact
-victim identities, including multi-victim byte overflow, ties, replacements, custom policies
+victim identities, including multi-victim byte overflow, ties, hits, replacements, custom policies
 that depend on order or return `None` or an invalid index, and partitioned bounds. Check
 admission and final residents as well as each victim. Measure construction and total
 per-victim cost separately; do not promise a reduction of the reported 23 µs before a
@@ -152,100 +158,137 @@ improvements. The original design PR supplied no after benchmark.
 ### Step 1 measurements (2026-12-05)
 
 Run `cargo run -p ikigai-core --release --example eviction_cost` at benchmark commit
-`a91ba78` and again with step 1. Pop!_OS 24.04 LTS, Linux 7.2.15 x86_64, Intel
-Core i7-11800H (16 logical CPUs), rustc 1.100.1/LLVM 23.1.5, system allocator,
-Cargo 1.100.1 release defaults and no
-RUSTFLAGS. The machine was shared and not isolated; variability and interference limit
-comparisons. Each row has 5 warmups and 20 timed stores. Equal residents are 64 bytes;
-byte pressure inserts 640 bytes and restores the working set outside timing. The cost
-of the larger candidate is 100 ms versus 1 ms for a resident, to avoid CostAware simply
-evicting the candidate. For ScanResistant, all residents are hit outside timing so the
-protected segment yields and each timed candidate is admitted; replacements and refills
-are hit too. This is a protected working set, not a cold scan. Partitioned uses the named
-child for the rest partition. Below-bound adds 64-byte entries with room in both bounds.
-Per-victim is total timed insertion time divided by actual victims; it includes contest
-and admission work and is not selection time alone. A dash means no victims. Median and
-min–max are nanoseconds per insert, followed by mean nanoseconds per victim and
-admitted/victims. The raw summaries follow, with before and after side by side.
+`a91ba78` (before) and at the borrowed-snapshot revision (after). The earlier
+[Linux run at `8fb3fd5`](https://github.com/ikigai-rs/ikigai-core/blob/8fb3fd5cb9859798b37a3689a26b4a78e19eb54e/docs/design/cache-eviction-cost.md#step-1-measurements-2026-12-05)
+used a different machine, which was unavailable for this rework. Before, the rejected
+owned-snapshot revision, and after were all rerun on the same Apple M5 Pro (18 logical
+CPUs, 64 GiB), macOS 27.2.1 (26B131, Darwin 27.2.0, arm64), using the system allocator,
+rustc 1.100.1/LLVM 23.1.5 and Cargo 1.100.1 release defaults with no RUSTFLAGS. The runs
+were sequential and the host was not isolated.
+
+Each row has 5 warmups and 20 timed stores. Equal residents are 64 bytes. Byte
+pressure inserts 640 bytes and restores the working set outside timing. The cost of
+the larger candidate is 100 ms versus 1 ms for a resident, to avoid CostAware simply
+evicting the candidate. For ScanResistant, all residents are hit outside timing so
+the protected segment yields and each timed candidate is admitted. Replacements and
+refills are hit too. This is a protected working set, not a cold scan. Partitioned
+uses the named child for the rest partition. Below-bound adds 64-byte entries with
+room in both bounds. Per-victim is total timed insertion time divided by actual
+victims, including contest and admission. A dash means no victims. Each cell gives
+median (min–max) nanoseconds per insert, mean nanoseconds per victim, and admitted/victims.
 
 | Policy | Workload | Residents | Before median (min–max); per victim; admitted/victims | After median (min–max); per victim; admitted/victims |
 |---|---|---:|---|---|
-| lru | single | 100 | 5724 (5579–9287); 5949; 20/20 | 8627 (7947–23868); 9353; 20/20 |
-| lru | multi | 100 | 42057 (33298–63851); 4203; 20/200 | 10087 (9864–22253); 1092; 20/200 |
-| fifo | single | 100 | 4536 (4375–5164); 4571; 20/20 | 8075 (7965–8632); 8120; 20/20 |
-| fifo | multi | 100 | 33247 (32914–39478); 3432; 20/200 | 10174 (9852–16099); 1085; 20/200 |
-| cost | single | 100 | 4628 (4517–5041); 4663; 20/20 | 8206 (8002–8728); 8212; 20/20 |
-| cost | multi | 100 | 35196 (34735–42147); 3634; 20/200 | 13249 (12123–20003); 1366; 20/200 |
-| scan | single | 100 | 5159 (5014–5494); 5192; 20/20 | 8889 (8570–9369); 8907; 20/20 |
-| scan | multi | 100 | 37125 (36449–46062); 3791; 20/200 | 14288 (13672–21512); 1499; 20/200 |
-| partition-lru | single | 100 | 11401 (10773–13370); 11524; 20/20 | 12316 (11375–13397); 12119; 20/20 |
-| partition-lru | multi | 100 | 53897 (51886–73691); 5588; 20/200 | 25187 (23408–40662); 2662; 20/200 |
-| partition-lru | below | 100 | 9057 (7599–16396); —; 20/0 | 5482 (4716–19185); —; 20/0 |
-| partition-fifo | single | 100 | 11671 (11354–12520); 11815; 20/20 | 12614 (11713–13724); 12513; 20/20 |
-| partition-fifo | multi | 100 | 53155 (50959–73788); 5487; 20/200 | 24902 (24245–38341); 2616; 20/200 |
-| partition-fifo | below | 100 | 8435 (7811–14511); —; 20/0 | 5375 (5067–13826); —; 20/0 |
-| partition-cost | single | 100 | 11958 (11611–20896); 12461; 20/20 | 12532 (11908–15889); 12674; 20/20 |
-| partition-cost | multi | 100 | 57181 (55753–69573); 5837; 20/200 | 28024 (25431–33011); 2804; 20/200 |
-| partition-cost | below | 100 | 9286 (7681–14427); —; 20/0 | 5157 (4527–8229); —; 20/0 |
-| partition-scan | single | 100 | 12823 (12445–16223); 13046; 20/20 | 13039 (12293–15660); 13238; 20/20 |
-| partition-scan | multi | 100 | 59622 (57410–68627); 6008; 20/200 | 29067 (27237–36553); 2958; 20/200 |
-| partition-scan | below | 100 | 8643 (7973–12227); —; 20/0 | 5296 (4918–8291); —; 20/0 |
-| lru | single | 1000 | 41178 (39636–66123); 43580; 20/20 | 71650 (70026–94264); 74062; 20/20 |
-| lru | multi | 1000 | 337522 (328457–344652); 33688; 20/200 | 88322 (83230–93436); 8798; 20/200 |
-| fifo | single | 1000 | 41504 (41234–43897); 41641; 20/20 | 72210 (70817–77073); 72789; 20/20 |
-| fifo | multi | 1000 | 339628 (337095–354571); 34184; 20/200 | 87930 (84835–95450); 8804; 20/200 |
-| cost | single | 1000 | 43629 (43365–75168); 45309; 20/20 | 73595 (72522–76436); 73773; 20/20 |
-| cost | multi | 1000 | 358855 (356792–365418); 35960; 20/200 | 105144 (102765–114305); 10561; 20/200 |
-| scan | single | 1000 | 47932 (47537–49861); 47989; 20/20 | 77319 (75922–78913); 77282; 20/20 |
-| scan | multi | 1000 | 374250 (364262–380846); 37344; 20/200 | 119991 (115862–125798); 12004; 20/200 |
-| partition-lru | single | 1000 | 101330 (100020–103702); 101537; 20/20 | 99503 (95986–104434); 99435; 20/20 |
-| partition-lru | multi | 1000 | 487501 (479785–497093); 48790; 20/200 | 194854 (186850–211372); 19767; 20/200 |
-| partition-lru | below | 1000 | 59482 (58909–64318); —; 20/0 | 34974 (33178–36453); —; 20/0 |
-| partition-fifo | single | 1000 | 102542 (101495–105046); 102639; 20/20 | 98507 (97665–100359); 98557; 20/20 |
-| partition-fifo | multi | 1000 | 481082 (475175–501207); 48406; 20/200 | 191526 (186576–199417); 19184; 20/200 |
-| partition-fifo | below | 1000 | 61961 (60458–95485); —; 20/0 | 35015 (33307–36452); —; 20/0 |
-| partition-cost | single | 1000 | 105979 (104645–107903); 105991; 20/20 | 100261 (98722–102302); 100263; 20/20 |
-| partition-cost | multi | 1000 | 507944 (502095–513026); 50785; 20/200 | 214388 (206117–229708); 21671; 20/200 |
-| partition-cost | below | 1000 | 61512 (59655–63137); —; 20/0 | 35131 (33454–36489); —; 20/0 |
-| partition-scan | single | 1000 | 112538 (109748–114110); 111900; 20/20 | 105783 (102562–108008); 105641; 20/20 |
-| partition-scan | multi | 1000 | 523132 (519957–562117); 52658; 20/200 | 229319 (219281–237805); 22917; 20/200 |
-| partition-scan | below | 1000 | 60838 (60050–62583); —; 20/0 | 35013 (33180–36572); —; 20/0 |
-| lru | single | 10000 | 473871 (469488–774969); 489915; 20/20 | 866086 (855622–1190597); 884878; 20/20 |
-| lru | multi | 10000 | 3770370 (3738295–3855999); 377528; 20/200 | 1047503 (1025090–1123062); 105107; 20/200 |
-| fifo | single | 10000 | 471368 (468520–481101); 473588; 20/20 | 869475 (854538–891758); 869787; 20/20 |
-| fifo | multi | 10000 | 3766569 (3735242–3818442); 376224; 20/200 | 1061386 (972696–1097116); 105283; 20/200 |
-| cost | single | 10000 | 490986 (482626–494582); 489306; 20/20 | 882302 (869106–896073); 881406; 20/20 |
-| cost | multi | 10000 | 3922879 (3868220–3976230); 392107; 20/200 | 1227098 (1191531–1271611); 123106; 20/200 |
-| scan | single | 10000 | 546800 (543147–556978); 547584; 20/20 | 945694 (937330–965242); 948728; 20/20 |
-| scan | multi | 10000 | 4188838 (4140645–4219685); 418050; 20/200 | 1427282 (1361360–1500884); 142732; 20/200 |
-| partition-lru | single | 10000 | 1192562 (1111847–1226111); 1173368; 20/20 | 1250871 (1230739–1277640); 1249370; 20/20 |
-| partition-lru | multi | 10000 | 5729251 (5692755–5852351); 575257; 20/200 | 2522184 (2446735–2622087); 252440; 20/200 |
-| partition-lru | below | 10000 | 749371 (728933–763868); —; 20/0 | 523001 (483757–529031); —; 20/0 |
-| partition-fifo | single | 10000 | 1226860 (1181110–1236179); 1208017; 20/20 | 1221736 (1192008–1240169); 1217921; 20/20 |
-| partition-fifo | multi | 10000 | 5583564 (5543335–5645383); 558142; 20/200 | 2441316 (2357359–2504758); 243367; 20/200 |
-| partition-fifo | below | 10000 | 742902 (736967–750492); —; 20/0 | 518769 (416370–801086); —; 20/0 |
-| partition-cost | single | 10000 | 1139208 (1118998–1149689); 1133472; 20/20 | 1249962 (1229386–1276984); 1247334; 20/20 |
-| partition-cost | multi | 10000 | 5930808 (5904352–6058925); 594000; 20/200 | 2874335 (2777402–2961237); 286646; 20/200 |
-| partition-cost | below | 10000 | 717628 (711749–732466); —; 20/0 | 506952 (408627–514240); —; 20/0 |
-| partition-scan | single | 10000 | 1304363 (1249563–1338546); 1298883; 20/20 | 1275432 (1262087–1296462); 1277688; 20/20 |
-| partition-scan | multi | 10000 | 6191446 (6146495–6247124); 619288; 20/200 | 2813390 (2730797–2904174); 281981; 20/200 |
-| partition-scan | below | 10000 | 747607 (735904–761733); —; 20/0 | 519143 (484060–527055); —; 20/0 |
+| lru | single | 100 | 4667 (4417–17583); 5329; 20/20 | 2583 (2375–13792); 3241; 20/20 |
+| lru | multi | 100 | 32541 (32125–41916); 3342; 20/200 | 6291 (5750–16375); 730; 20/200 |
+| fifo | single | 100 | 4583 (4375–8542); 4806; 20/20 | 2417 (2333–6833); 2666; 20/20 |
+| fifo | multi | 100 | 32458 (32250–38583); 3308; 20/200 | 5834 (5583–12416); 648; 20/200 |
+| cost | single | 100 | 4917 (4500–8625); 5100; 20/20 | 2625 (2500–7125); 2952; 20/20 |
+| cost | multi | 100 | 34708 (34000–40084); 3509; 20/200 | 7750 (7500–16500); 877; 20/200 |
+| scan | single | 100 | 6000 (5917–6541); 6056; 20/20 | 4167 (4083–8541); 4439; 20/20 |
+| scan | multi | 100 | 40708 (40417–46667); 4116; 20/200 | 15083 (14625–21959); 1565; 20/200 |
+| partition-lru | single | 100 | 13458 (12625–17292); 13633; 20/20 | 6667 (6417–11459); 6898; 20/20 |
+| partition-lru | multi | 100 | 56250 (54958–63166); 5658; 20/200 | 26791 (26042–33458); 2729; 20/200 |
+| partition-lru | below | 100 | 8833 (8416–13125); —; 20/0 | 4375 (4084–9291); —; 20/0 |
+| partition-fifo | single | 100 | 11667 (11458–12250); 11689; 20/20 | 6542 (6417–7083); 6597; 20/20 |
+| partition-fifo | multi | 100 | 50375 (49625–63833); 5141; 20/200 | 23667 (23250–29042); 2413; 20/200 |
+| partition-fifo | below | 100 | 7875 (7375–11666); —; 20/0 | 3917 (3708–8333); —; 20/0 |
+| partition-cost | single | 100 | 11709 (11500–12125); 11710; 20/20 | 5958 (5792–6334); 5958; 20/20 |
+| partition-cost | multi | 100 | 51542 (50833–59333); 5228; 20/200 | 24750 (23917–30333); 2506; 20/200 |
+| partition-cost | below | 100 | 7250 (6791–10833); —; 20/0 | 3958 (3625–8167); —; 20/0 |
+| partition-scan | single | 100 | 11792 (11458–15083); 11960; 20/20 | 7250 (7084–11333); 7485; 20/20 |
+| partition-scan | multi | 100 | 52709 (52000–56916); 5304; 20/200 | 30791 (30125–37042); 3126; 20/200 |
+| partition-scan | below | 100 | 6625 (6167–9875); —; 20/0 | 4000 (3667–8333); —; 20/0 |
+| lru | single | 1000 | 31791 (31583–39709); 32187; 20/20 | 20583 (20458–21041); 20597; 20/20 |
+| lru | multi | 1000 | 255958 (252209–263584); 25622; 20/200 | 35000 (31750–40208); 3479; 20/200 |
+| fifo | single | 1000 | 29792 (29583–36625); 30489; 20/20 | 18250 (18042–18792); 18302; 20/20 |
+| fifo | multi | 1000 | 236750 (227583–240875); 23381; 20/200 | 34959 (31084–39125); 3471; 20/200 |
+| cost | single | 1000 | 29542 (29334–30041); 29556; 20/20 | 19583 (19500–20125); 19649; 20/20 |
+| cost | multi | 1000 | 225875 (225042–232667); 22661; 20/200 | 48667 (44750–52375); 4841; 20/200 |
+| scan | single | 1000 | 37083 (35500–37625); 36862; 20/20 | 31209 (29417–31709); 31004; 20/20 |
+| scan | multi | 1000 | 268042 (265083–282792); 26929; 20/200 | 92666 (87875–106042); 9457; 20/200 |
+| partition-lru | single | 1000 | 69875 (69500–70416); 69924; 20/20 | 33000 (32042–34375); 32977; 20/20 |
+| partition-lru | multi | 1000 | 324250 (321458–366834); 32645; 20/200 | 106541 (102959–112833); 10738; 20/200 |
+| partition-lru | below | 1000 | 41375 (40916–42667); —; 20/0 | 19375 (19125–19708); —; 20/0 |
+| partition-fifo | single | 1000 | 68833 (68416–69334); 68804; 20/20 | 28875 (27917–29875); 28922; 20/20 |
+| partition-fifo | multi | 1000 | 313375 (308125–335541); 31437; 20/200 | 107625 (103000–114083); 10771; 20/200 |
+| partition-fifo | below | 1000 | 40375 (40000–41167); —; 20/0 | 19500 (19167–20125); —; 20/0 |
+| partition-cost | single | 1000 | 69542 (69083–69875); 69479; 20/20 | 30125 (29417–31334); 30118; 20/20 |
+| partition-cost | multi | 1000 | 360875 (320875–375333); 35501; 20/200 | 117625 (113875–121000); 11755; 20/200 |
+| partition-cost | below | 1000 | 40084 (39667–64833); —; 20/0 | 19500 (19250–19917); —; 20/0 |
+| partition-scan | single | 1000 | 77084 (75500–101667); 78093; 20/20 | 38291 (37333–39833); 38518; 20/20 |
+| partition-scan | multi | 1000 | 366000 (356041–396625); 36897; 20/200 | 154791 (149625–183958); 15648; 20/200 |
+| partition-scan | below | 1000 | 40250 (39750–41459); —; 20/0 | 19542 (19291–19833); —; 20/0 |
+| lru | single | 10000 | 261583 (259459–281250); 263160; 20/20 | 119916 (119416–125625); 120256; 20/20 |
+| lru | multi | 10000 | 2149125 (2120292–2175417); 215010; 20/200 | 285583 (242834–328708); 28269; 20/200 |
+| fifo | single | 10000 | 257666 (255708–276208); 258810; 20/20 | 120333 (119750–123083); 120371; 20/20 |
+| fifo | multi | 10000 | 2105500 (2050583–2129916); 210096; 20/200 | 273334 (242333–303875); 27726; 20/200 |
+| cost | single | 10000 | 256250 (255000–281458); 257658; 20/20 | 127417 (127000–129792); 127462; 20/20 |
+| cost | multi | 10000 | 2123875 (2096833–2150750); 212099; 20/200 | 353958 (325583–413750); 35826; 20/200 |
+| scan | single | 10000 | 346625 (342417–366667); 347766; 20/20 | 219541 (216958–224250); 219666; 20/20 |
+| scan | multi | 10000 | 2595959 (2546000–2649250); 259156; 20/200 | 811334 (747833–883708); 81682; 20/200 |
+| partition-lru | single | 10000 | 617584 (612959–650625); 620775; 20/20 | 254958 (245208–262334); 254862; 20/20 |
+| partition-lru | multi | 10000 | 2970833 (2939375–3050000); 297647; 20/200 | 932042 (900792–992542); 92963; 20/200 |
+| partition-lru | below | 10000 | 358875 (354666–392500); —; 20/0 | 159042 (158000–186833); —; 20/0 |
+| partition-fifo | single | 10000 | 617625 (612084–661167); 624670; 20/20 | 258917 (236167–288708); 256060; 20/20 |
+| partition-fifo | multi | 10000 | 2966458 (2920833–3061292); 297576; 20/200 | 919875 (891000–988958); 92550; 20/200 |
+| partition-fifo | below | 10000 | 360542 (355625–399792); —; 20/0 | 165333 (159625–189500); —; 20/0 |
+| partition-cost | single | 10000 | 632333 (620917–682167); 638322; 20/20 | 269166 (258375–277625); 267624; 20/20 |
+| partition-cost | multi | 10000 | 3032750 (2988291–3123583); 304583; 20/200 | 1001667 (972000–1079333); 100808; 20/200 |
+| partition-cost | below | 10000 | 368208 (355250–395792); —; 20/0 | 170583 (169417–181500); —; 20/0 |
+| partition-scan | single | 10000 | 710250 (703125–745958); 717562; 20/20 | 342417 (325542–377875); 340827; 20/20 |
+| partition-scan | multi | 10000 | 3483125 (3428750–3723375); 350011; 20/200 | 1451542 (1387084–1508625); 144547; 20/200 |
+| partition-scan | below | 10000 | 369708 (356875–390792); —; 20/0 | 169875 (168708–188917); —; 20/0 |
 
-At 10,000 residents, LRU multi-victim time fell from 377,528 to 105,107 ns
-per actual victim (72%); its single-victim mean rose from 489,915 to 884,878 ns
-(81%). At 100 residents the LRU single-victim mean rose from 5,949 to 9,353 ns
-(57%). Ownership and construction still cost O(n) per call, so this step substantially
-helps the multi-victim workload but regresses these single-victim workloads. Partition
-and contest work remains. The shared machine and ranges limit the strength of these
-comparisons; they are measurements, not a controlled performance guarantee.
+The rejected owned snapshot raised non-partitioned single-victim medians by 71–147%
+on this machine. For example, LRU at 100 residents went from 4,667 ns to 11,416 ns.
+With borrowed facts it is 2,583 ns. Compared with before, all 24 single-victim
+rows improved (16–59% lower median per insert and mean per victim). Multi-victim
+mean time per victim fell 41–87%. At 10,000 residents LRU fell from 215,010 to
+28,269 ns per victim (87%) under byte pressure. Below-bound partitioned median
+inserts improved 40–56%. No row regressed in median per insert or mean per victim.
+These are workload measurements, not guarantees. Policy selection and contest still
+scan the residents, and ordered removals still shift slice elements.
 
-Fact construction and selection time, allocations, bytes allocated, lock time, throughput,
-hit-heavy and working-set traces, and energy were not measured separately. No fraction of
-the external 23 µs measurement is inferred from this different machine and workload.
+#### Enforcement snapshot construction
+
+A separate instrumented release run of the same harness brackets each enforcement
+key/fact collection with `Instant::now()` and `elapsed()`. In the baseline this covers
+every key collection and every fact build off those keys, including the final
+within-bound partition check. In the rework it covers the combined key/fact build,
+or the facts-only build below the aggregate bound and the deferred key collection
+if needed. Sum these intervals per timed store, reset before the next sample, and
+divide the totals by timed stores or actual victims. The timers include vector
+allocation but exclude admission/contest construction, policy calls, ordered
+removal, accounting and vector destruction. They add timer overhead and were not
+present in the end-to-end measurements above. Cells below are the range of the
+per-policy means in nanoseconds, with per insert first and per actual victim second.
+
+| Policies | Workload | Residents | Before per insert; per victim | After per insert; per victim |
+|---|---|---:|---|---|
+| Non-partitioned | single | 100 | 1810–5020; 1810–5020 | 781–839; 781–839 |
+| Non-partitioned | multi | 100 | 17785–44812; 1778–4481 | 827–845; 82–84 |
+| Partitioned children | single | 100 | 4483–4826; 4483–4826 | 706–785; 706–785 |
+| Partitioned children | multi | 100 | 20650–23258; 2065–2325 | 760–862; 76–86 |
+| Partitioned children | below | 100 | 2564–2849; — | 610–787; — |
+| Non-partitioned | single | 1000 | 21689–22214; 21689–22214 | 8191–8977; 8191–8977 |
+| Non-partitioned | multi | 1000 | 217654–225595; 21765–22559 | 8016–8895; 801–889 |
+| Partitioned children | single | 1000 | 44027–45929; 44027–45929 | 6056–6833; 6056–6833 |
+| Partitioned children | multi | 1000 | 235102–248533; 23510–24853 | 6043–6135; 604–613 |
+| Partitioned children | below | 1000 | 22058–22670; — | 5277–5339; — |
+| Non-partitioned | single | 10000 | 216189–218918; 216189–218918 | 56581–56783; 56581–56783 |
+| Non-partitioned | multi | 10000 | 2169873–2193656; 216987–219365 | 56774–57802; 5677–5780 |
+| Partitioned children | single | 10000 | 420164–508050; 420164–508050 | 61733–77289; 61733–77289 |
+| Partitioned children | multi | 10000 | 2376130–2680870; 237613–268087 | 67602–72820; 6760–7282 |
+| Partitioned children | below | 10000 | 194004–241477; — | 61354–62293; — |
+
+Selection and contest were not independently timed. Allocations, bytes allocated,
+lock time, throughput, hit-heavy and scan/working-set traces, and energy were not
+measured. No fraction of the external 23 µs is inferred from this different workload.
 
 ## Recommendation and follow-up
 
-Approve and measure step 1 first. Then prototype per-cache ordered state for LRU, FIFO and
+If step 2 is approved, prototype per-cache ordered state for LRU, FIFO and
 CostAware and partition accounting, contingent on exact equivalence and end-to-end results.
 Treat batching as a separate opt-in experiment after measuring ScanResistant's contest cost
 and hit-rate tradeoff. Set the API's identity, tie, lock, nested-partition and invalid-result

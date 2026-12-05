@@ -4,8 +4,8 @@
 
 ### Changed
 
-- Cache bound enforcement snapshots resident facts once per eviction pass while preserving
-  policy ordering and victim choices (ledger #4752). This is a patch-level change.
+- Cache bound enforcement builds resident facts once per call without copying resident strings,
+  preserving policy ordering and victim choices (ledger #4752). This is a patch-level change.
 
 ## 0.5.10
 
