@@ -3169,14 +3169,15 @@ impl Kernel {
     /// Each nested level is one more resolution on the thread's stack, and a stack
     /// overflow ABORTS the whole process: the budget is only safe while that many levels
     /// fit on the stack of the thread that runs the request. Measured with endpoints that
-    /// do nothing but issue the next level (ledger #4670, `tests/nesting_stack.rs`, macOS
-    /// aarch64), a level costs about **5.6 KiB in a release build**, so a 2 MiB thread
-    /// (a tokio worker's default) holds about 370 levels, almost six times the default
-    /// budget; and about **33 KiB in a debug build**, so a 2 MiB thread holds about 62,
-    /// short of [`DEFAULT_MAX_DEPTH`]. An endpoint's own frames come on top of these.
+    /// do nothing but issue the next level (ledger #4670, #4672, `tests/nesting_stack.rs`, macOS
+    /// aarch64, 0.5.10), a level costs about **5.0 KiB in a release build**, so a 2 MiB thread
+    /// (a tokio worker's default) holds about 400 levels, six times the default budget; and
+    /// about **26 KiB in a debug build**, so a 2 MiB thread holds about 79, a quarter more
+    /// than [`DEFAULT_MAX_DEPTH`]. An endpoint's own frames come on top of these.
     ///
-    /// So a host built in debug (tests, a developer's local door) gives the threads that
-    /// run requests at least 8 MiB, or lowers the budget to what its stack holds; a
+    /// So a host built in debug (tests, a developer's local door) whose endpoints have
+    /// frames of their own gives the threads that run requests at least 8 MiB, or lowers the
+    /// budget to what its stack holds; a
     /// release host on 2 MiB workers keeps the budget at or below about 256, and gives
     /// more stack for more.
     ///
@@ -5338,9 +5339,12 @@ impl Kernel {
             row,
             defaulted,
             filled,
-        } = match self.prepare(request, capability, ctx)? {
-            Ok(prepared) => prepared,
-            Err(answer) => return Ok(answer),
+        } = {
+            let mut prepared = None;
+            if let Some(answer) = self.prepare(request, capability, ctx, &mut prepared)? {
+                return Ok(answer);
+            }
+            prepared.expect("`prepare` hands back what it prepared when it did not answer")
         };
         let alias = alias.as_ref();
         let answered = resolved.answered_by.as_ref();
@@ -5388,26 +5392,18 @@ impl Kernel {
         // endpoint answered with a stated expiry, until that expiry or a cut of a thread
         // it hung from (`served_from_cache`).
         if cacheable_verb {
-            let hit = Hit {
-                trace: &trace,
-                request: &request,
+            if let Some(served) = self.cached_answer(
+                key,
+                &request,
                 capability,
-                span,
-                parent,
-                started,
-                scope: &scope,
-                alias,
-                answered,
-                levels,
-                defaulted: &defaulted,
-                collected: &collected,
-                row,
-            };
-            let lookup = (key, buffer, incoming.as_ref(), &mut offer, &run, depth);
-            if let Some(served) = self.served_from_cache(lookup, failed.as_deref_mut(), hit) {
-                if let Some(served_hit) = served_hit {
-                    *served_hit = true;
-                }
+                (&trace, &scope, &run),
+                (span, parent, started, row, depth, buffer),
+                (alias, answered, levels, &defaulted, &collected),
+                incoming.as_ref(),
+                &mut offer,
+                failed.as_deref_mut(),
+                served_hit,
+            ) {
                 return served;
             }
         }
@@ -5583,6 +5579,7 @@ impl Kernel {
         })
     }
 
+    /// The synchronous head of [`issue_answer`](Self::issue_answer), everything before its
     /// first await: the kernel's rewrite, the nesting budget, the `urn:kernel:*` arm, the
     /// resolution and the rewrite it reports, the limiter, the floor and its refusals, and
     /// the declared defaults. `Ok(Err(answer))` when it answered (a kernel operation),
@@ -5597,7 +5594,8 @@ impl Kernel {
         request: Request,
         capability: &Capability,
         ctx: IssueCtx<'f>,
-    ) -> Result<std::result::Result<Prepared<'f>, Answer>> {
+        prepared: &mut Option<Prepared<'f>>,
+    ) -> Result<Option<Answer>> {
         let IssueCtx {
             parent,
             incoming,
@@ -5724,7 +5722,7 @@ impl Kernel {
                     &op, request, capability, &run, scope, trace, parent, incoming, buffer, alias,
                     taken,
                 )
-                .map(Err);
+                .map(Some);
         }
 
         let cacheable_verb = request.verb.is_cacheable();
@@ -6075,7 +6073,7 @@ impl Kernel {
             }
         }
 
-        Ok(Ok(Prepared {
+        *prepared = Some(Prepared {
             request,
             parent,
             incoming,
@@ -6101,7 +6099,65 @@ impl Kernel {
             row,
             defaulted,
             filled,
-        }))
+        });
+        Ok(None)
+    }
+
+    /// The representation-cache lookup of [`issue_answer`](Self::issue_answer): a stored
+    /// answer served for `request`, or a stale one left in `offer` (see
+    /// [`served_from_cache`](Self::served_from_cache)), with `served_hit` set when one was.
+    /// Out of line, so the lookup's temporaries stay out of the frame of the resolution path
+    /// (ledger #4672).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)] // the facts `issue_answer` holds, lent as they are
+    #[allow(clippy::type_complexity)] // the same facts, grouped in tuples; a named type would serve one call
+    fn cached_answer(
+        &self,
+        key: CacheKey,
+        request: &Request,
+        capability: &Capability,
+        (trace, scope, run): (&Option<TraceScope>, &Scope, &crate::run::IssueContext),
+        (span, parent, started, row, depth, buffer): (
+            Option<u64>,
+            Option<u64>,
+            Option<Time>,
+            u32,
+            u32,
+            bool,
+        ),
+        (alias, answered, levels, defaulted, collected): (
+            Option<&AliasHop>,
+            Option<&Iri>,
+            &LevelPath,
+            &[String],
+            &[String],
+        ),
+        incoming: Option<&Provenance>,
+        offer: &mut Option<Arc<Offer>>,
+        failed: Option<&mut Dependencies>,
+        served_hit: Option<&mut bool>,
+    ) -> Option<Result<Answer>> {
+        let hit = Hit {
+            trace,
+            request,
+            capability,
+            span,
+            parent,
+            started,
+            scope,
+            alias,
+            answered,
+            levels,
+            defaulted,
+            collected,
+            row,
+        };
+        let served =
+            self.served_from_cache((key, buffer, incoming, offer, run, depth), failed, hit)?;
+        if let Some(served_hit) = served_hit {
+            *served_hit = true;
+        }
+        Some(served)
     }
 
     /// A `Source` whose own action says it is unsafe to resend makes the run unsafe to retry
