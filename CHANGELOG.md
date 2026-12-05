@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.11 (unreleased)
+
+### Fixed
+
+- **A debug build fits the default nesting budget on a 2 MiB thread again** (ledger #4672,
+  follow-up of #4670). `Kernel::issue_answer` keeps only its awaits in its async body: its
+  synchronous head (`prepare`), the cache lookup (`cached_answer`), the invocation it builds
+  (`invocation_for`), what it makes of an answer (`invoked`), its failure arm
+  (`invoke_failed`) and its store and trace tail (`store_computed`) moved out of line, as
+  `settling` was. Its debug frame went from 17,824 bytes (0.5.10) to 9,328, so the deepest
+  nesting that fits a 2 MiB thread went from 58 to 79 levels in debug (above
+  `DEFAULT_MAX_DEPTH`, 64) and from 355 to 406 in release.
+  `tests/nesting_stack.rs` now pins the debug floor at `DEFAULT_MAX_DEPTH`. No behavior change.
+  **Release cost, measured with `examples/hot_path.rs`** (macOS aarch64, medians of three
+  runs of 21, main and this change run alternately; the cache lookup `cached_answer` is not
+  forced out of line, so release may inline it): a cache hit costs about 15 ns more (+2.8% at
+  depth 1, 527 to 542 ns; +2.8% at depth 32), a 1,000-deep chain about 10 ns more (+0.8 to
+  +1.0%), memoized Ackermann A(3,10) +0.2% (1,835 to 1,839 ns), and a 64-deep chain about
+  80 ns more (+6.5 to +7.1%, 1,145 to 1,226 ns not stored; the least steady point, its runs
+  spread by about 3%).
+
 ## 0.5.10
 
 ### Added
@@ -76,23 +97,6 @@
   a thread index, and a cut that walks its cone. Tests pin conditions 1, 3 and 4 and C4
   eviction on the structure. No kernel builds these sets and no cache decision reads them,
   so nothing a host caches changes. No public API or persisted data change.
-
-### Fixed
-
-- **A debug build fits the default nesting budget on a 2 MiB thread again** (ledger #4672,
-  follow-up of #4670). `Kernel::issue_answer` keeps only its awaits in its async body: its
-  synchronous head (`prepare`), the cache lookup (`cached_answer`), the invocation it builds
-  (`invocation_for`), what it makes of an answer (`invoked`), its failure arm
-  (`invoke_failed`) and its store and trace tail (`store_computed`) moved out of line, as
-  `settling` was. Its debug frame went from 17,824 bytes (0.5.10) to 9,328, so the deepest
-  nesting that fits a 2 MiB thread went from 58 to 79 levels in debug (above
-  `DEFAULT_MAX_DEPTH`, 64) and from 355 to 407 in release.
-  `tests/nesting_stack.rs` now pins the debug floor at `DEFAULT_MAX_DEPTH`. No behavior change.
-  **Release cost, measured with `examples/hot_path.rs`** (macOS aarch64, medians of three
-  runs of 21): about 30 ns more per request on the nested chains (+2.6 to +3.1%, 1,083 to
-  1,112 ns for a 64-deep chain not stored), +15 to +30 ns on a cache hit (+3.0% at depth 32,
-  +6.0% at depth 1, 497 to 527 ns), and +26 ns on memoized Ackermann A(3,10) (+1.5%, 1,754
-  to 1,780 ns).
 
 ### Documentation
 

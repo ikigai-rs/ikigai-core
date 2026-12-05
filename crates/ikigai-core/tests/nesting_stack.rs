@@ -15,7 +15,7 @@
 //! | 0.5.7 | 62 | 372 |
 //! | 0.5.8 | 62 | 372 |
 //! | 0.5.10 (main, before ledger #4672) | 58 | 355 |
-//! | 0.5.10, with ledger #4672 | 79 | 407 |
+//! | 0.5.10, with ledger #4672 | 79 | 406 |
 //!
 //! Both shapes gave the same numbers. The 0.5.7 to 0.5.8 rows are the earlier measurements,
 //! kept as history; the last two were measured on the rebased tree, on the same machine. Ledger
@@ -27,7 +27,7 @@
 //! margin. `Kernel::with_max_depth` documents the stack a host must give its workers.
 //!
 //! These tests pin floors under those numbers, so the next growth of the resolution path's
-//! frame fails here first: in release, `RELEASE_FLOOR` levels must fit (the measured 407, less
+//! frame fails here first: in release, `RELEASE_FLOOR` levels must fit (the measured 406, less
 //! margin for compilers and platforms); in debug, `DEBUG_FLOOR`.
 //!
 //! Every probe runs in a CHILD PROCESS (this test binary re-executed with one probe named in
@@ -46,7 +46,7 @@ const PROBE: &str = "IKIGAI_CORE_NESTING_STACK_PROBE";
 /// The stack a tokio worker gets, and a door serves each request on.
 const STACK: usize = 2 << 20;
 /// The nesting a release build must fit on `STACK`: four times `DEFAULT_MAX_DEPTH`. Measured
-/// 407 on macOS aarch64 (0.5.10, ledger #4672).
+/// 406 on macOS aarch64 (0.5.10, ledger #4672).
 #[cfg(not(debug_assertions))]
 const RELEASE_FLOOR: usize = 4 * ikigai_core::DEFAULT_MAX_DEPTH as usize;
 /// The nesting a debug build must fit on `STACK`: the default budget, `DEFAULT_MAX_DEPTH`.

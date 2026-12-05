@@ -6106,9 +6106,9 @@ impl Kernel {
     /// The representation-cache lookup of [`issue_answer`](Self::issue_answer): a stored
     /// answer served for `request`, or a stale one left in `offer` (see
     /// [`served_from_cache`](Self::served_from_cache)), with `served_hit` set when one was.
-    /// Out of line, so the lookup's temporaries stay out of the frame of the resolution path
-    /// (ledger #4672).
-    #[inline(never)]
+    /// A separate function, so the lookup's temporaries stay out of the frame of the resolution
+    /// path (ledger #4672); not `#[inline(never)]`, so a release build may inline it on a hit
+    /// (a debug build never does).
     #[allow(clippy::too_many_arguments)] // the facts `issue_answer` holds, lent as they are
     #[allow(clippy::type_complexity)] // the same facts, grouped in tuples; a named type would serve one call
     fn cached_answer(
