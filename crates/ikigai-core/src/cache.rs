@@ -3491,6 +3491,33 @@ mod tests {
     }
 
     #[test]
+    fn spike_4747_observes_resident_scans() {
+        use std::sync::Mutex;
+        struct Observe(Mutex<Vec<usize>>);
+        impl CachePolicy for Observe {
+            fn capacity(&self) -> CacheBound {
+                CacheBound::new(100, usize::MAX)
+            }
+            fn victim(&self, resident: &[EntryFacts<'_>]) -> Option<usize> {
+                self.0.lock().unwrap().push(resident.len());
+                Some(0)
+            }
+        }
+        let policy = Arc::new(Observe(Mutex::new(Vec::new())));
+        let cache = ReprCache::new(policy.clone());
+        for n in 0..102u8 {
+            assert!(cache.store(
+                key(n),
+                format!("urn:test:{n}"),
+                repr(8),
+                cache.snapshot(),
+                None
+            ));
+        }
+        assert_eq!(*policy.0.lock().unwrap(), vec![101, 101]);
+    }
+
+    #[test]
     fn the_entry_bound_evicts() {
         let cache = ReprCache::new(Arc::new(Lru::with_bound(CacheBound::new(2, 1 << 20))));
         for n in 0..4u8 {
