@@ -14,15 +14,20 @@
 //! | 0.4.3 | 68 | 419 |
 //! | 0.5.7 | 62 | 372 |
 //! | 0.5.8 | 62 | 372 |
+//! | 0.5.10 (main, before ledger #4672) | 58 | 355 |
+//! | 0.5.10, with ledger #4672 | 79 | 406 |
 //!
-//! Both shapes gave the same numbers. In release a level costs about 5.6 KiB, so the default
-//! budget fits with almost six times margin. In debug a level costs about 33 KiB, so a debug
-//! build does NOT fit `DEFAULT_MAX_DEPTH` on 2 MiB, even with endpoints that do nothing; with
-//! endpoints of their own weight, it overflows much sooner. `Kernel::with_max_depth` documents
-//! the stack a host must give its workers.
+//! Both shapes gave the same numbers. The 0.5.7 to 0.5.8 rows are the earlier measurements,
+//! kept as history; the last two were measured on the rebased tree, on the same machine. Ledger
+//! #4672 moved the cold and synchronous parts of `Kernel::issue_answer` out of its async body
+//! (its debug frame went from 17,824 bytes on 0.5.10 to 9,328), so a level now costs
+//! about 26 KiB in debug and a debug build fits `DEFAULT_MAX_DEPTH` on 2 MiB with a quarter to
+//! spare, with endpoints that do nothing; with endpoints of their own weight, it overflows
+//! sooner. In release a level costs about 5.0 KiB, so the default budget fits with six times
+//! margin. `Kernel::with_max_depth` documents the stack a host must give its workers.
 //!
 //! These tests pin floors under those numbers, so the next growth of the resolution path's
-//! frame fails here first: in release, `RELEASE_FLOOR` levels must fit (the measured 372, less
+//! frame fails here first: in release, `RELEASE_FLOOR` levels must fit (the measured 406, less
 //! margin for compilers and platforms); in debug, `DEBUG_FLOOR`.
 //!
 //! Every probe runs in a CHILD PROCESS (this test binary re-executed with one probe named in
@@ -41,13 +46,13 @@ const PROBE: &str = "IKIGAI_CORE_NESTING_STACK_PROBE";
 /// The stack a tokio worker gets, and a door serves each request on.
 const STACK: usize = 2 << 20;
 /// The nesting a release build must fit on `STACK`: four times `DEFAULT_MAX_DEPTH`. Measured
-/// 372 on macOS aarch64 (0.5.8).
+/// 406 on macOS aarch64 (0.5.10, ledger #4672).
 #[cfg(not(debug_assertions))]
 const RELEASE_FLOOR: usize = 4 * ikigai_core::DEFAULT_MAX_DEPTH as usize;
-/// The nesting a debug build must fit on `STACK`. Measured 62 on macOS aarch64 (0.5.8), below
-/// `DEFAULT_MAX_DEPTH`: a debug host gives its workers more stack (see `with_max_depth`).
+/// The nesting a debug build must fit on `STACK`: the default budget, `DEFAULT_MAX_DEPTH`.
+/// Measured 79 on macOS aarch64 (0.5.10, ledger #4672).
 #[cfg(debug_assertions)]
-const DEBUG_FLOOR: usize = 48;
+const DEBUG_FLOOR: usize = ikigai_core::DEFAULT_MAX_DEPTH as usize;
 
 fn level(k: usize) -> Iri {
     Iri::parse(format!("urn:nest:{k}")).unwrap()
@@ -157,7 +162,7 @@ fn a_release_build_fits_four_default_budgets_on_a_2_mib_thread() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn a_debug_build_fits_its_documented_floor_on_a_2_mib_thread() {
+fn a_debug_build_fits_the_default_budget_on_a_2_mib_thread() {
     for shape in ["one", "two"] {
         fits(DEBUG_FLOOR, shape);
     }

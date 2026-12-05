@@ -7,6 +7,25 @@
 - Cache bound enforcement builds resident facts once per call without copying resident strings,
   preserving policy ordering and victim choices (ledger #4752). This is a patch-level change.
 
+### Fixed
+
+- **A debug build fits the default nesting budget on a 2 MiB thread again** (ledger #4672,
+  follow-up of ledger #4670). `Kernel::issue_answer` keeps only its awaits in its async body: its
+  synchronous head (`prepare`), the cache lookup (`cached_answer`), the invocation it builds
+  (`invocation_for`), what it makes of an answer (`invoked`), its failure arm
+  (`invoke_failed`) and its store and trace tail (`store_computed`) moved out of line, as
+  `settling` was. Its debug frame went from 17,824 bytes (0.5.10) to 9,328, so the deepest
+  nesting that fits a 2 MiB thread went from 58 to 79 levels in debug (above
+  `DEFAULT_MAX_DEPTH`, 64) and from 355 to 406 in release.
+  `tests/nesting_stack.rs` now pins the debug floor at `DEFAULT_MAX_DEPTH`. No behavior change.
+  **Release cost, measured with `examples/hot_path.rs`** (macOS aarch64, medians of three
+  runs of 21, main and this change run alternately; the cache lookup `cached_answer` is not
+  forced out of line, so release may inline it): a cache hit costs about 15 ns more (+2.8% at
+  depth 1, 527 to 542 ns; +2.8% at depth 32), a 1,000-deep chain about 10 ns more (+0.8 to
+  +1.0%), memoized Ackermann A(3,10) +0.2% (1,835 to 1,839 ns), and a 64-deep chain about
+  80 ns more (+6.5 to +7.1%, 1,145 to 1,226 ns not stored; the least steady point, its runs
+  spread by about 3%).
+
 ## 0.5.10
 
 ### Added
