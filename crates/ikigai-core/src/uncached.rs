@@ -307,12 +307,16 @@ impl UncachedLog {
             return;
         }
         if self.rows.len() >= UNCACHED_LOG {
-            if let Some(oldest) = self
-                .rows
-                .iter()
-                .min_by_key(|(_, row)| row.tick)
-                .map(|(key, _)| *key)
-            {
+            // Track only the key and tick. Carrying the row reference as well
+            // can spill the running minimum to the stack on each iteration.
+            let (oldest, _) = self.rows.iter().fold((None, u64::MAX), |min, (key, row)| {
+                if row.tick < min.1 || min.0.is_none() {
+                    (Some(key), row.tick)
+                } else {
+                    min
+                }
+            });
+            if let Some(oldest) = oldest.copied() {
                 self.rows.remove(&oldest);
             }
         }
@@ -377,5 +381,34 @@ impl UncachedLog {
             ));
         }
         body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Request, Verb};
+
+    #[test]
+    fn full_log_forgets_the_least_recently_computed_row() {
+        let mut log = UncachedLog::default();
+        let mut record = |n| {
+            let target = Iri::parse(format!("urn:uncached:{n}")).unwrap();
+            let id = Request::new(Verb::Source, target.clone()).id();
+            log.record(id, 0, target.as_str(), String::new, Uncached::default());
+            (id, 0)
+        };
+        record(0);
+        let oldest = record(1);
+        for n in 2..UNCACHED_LOG {
+            record(n);
+        }
+        // Refreshing the first row makes the second row the oldest.
+        let refreshed = record(0);
+        let added = record(UNCACHED_LOG);
+        assert_eq!(log.rows.len(), UNCACHED_LOG);
+        assert_eq!(log.rows[&refreshed].count, 2);
+        assert!(log.rows.contains_key(&added));
+        assert!(!log.rows.contains_key(&oldest));
     }
 }

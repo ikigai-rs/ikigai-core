@@ -5492,8 +5492,12 @@ impl Kernel {
             // body follows above: see `SettleReferences`. Only when an argument is a
             // reference the contract says how to settle; the identity above is the
             // reference, so the referent's thread is what invalidates the answer.
-            let endpoint =
-                settle_references(&resolved.endpoint, &request, references, miss.offer.as_ref());
+            let endpoint = settle_references(
+                &resolved.endpoint,
+                &request,
+                references,
+                miss.offer.as_ref(),
+            );
             let representation = match endpoint.invoke_body(&invocation).await {
                 Ok(representation) => {
                     reach = invocation.reach();
@@ -6565,7 +6569,7 @@ impl Kernel {
         } = computed;
         let consumed = (reach - depth).max(offer.as_ref().map_or(0, |offer| offer.consumed));
         // …and is clean only if the offered computation was too (ledger #4581).
-        let clean = clean && miss.offer.as_ref().is_none_or(|offer| offer.clean);
+        let clean = clean && offer.as_ref().is_none_or(|offer| offer.clean);
         // What this computation adds to its totals row (ledger #4096): set below once
         // the store has said whether it kept the answer, and why not.
         let mut tally = crate::constraint::Tally::row(row);
@@ -6598,7 +6602,7 @@ impl Kernel {
             // The entry an offer was made from goes, whatever came back: a new answer
             // replaces it, and a refreshed one is stored afresh below, through the same
             // lost-cut check as any store (ledger #2534).
-            self.cache.discard(&key, &miss.offer);
+            self.cache.discard(&key, &offer);
             if why.is_empty() {
                 // The store may still decline: `taken` predates the invocation, so a
                 // cut that landed while it ran means this representation is already
@@ -7201,7 +7205,7 @@ impl Kernel {
                 );
                 body.push_str(&format!("  policy   {}\n", self.cache.policy_description()));
                 body.push_str(&format!("  evictions  {}\n", self.cache.evictions()));
-                let c = self.cache.counts();
+                let (c, overlap_counting) = self.cache.counts_with_overlap_mode();
                 body.push_str(&format!(
                     "  hits  {}\n  misses  never {}, expired {}, cut {}, evicted {}, unusable {}\n",
                     c.hits,
@@ -7211,7 +7215,7 @@ impl Kernel {
                     c.miss_evicted,
                     c.miss_unusable
                 ));
-                if self.cache.overlap_counting() {
+                if overlap_counting {
                     let misses = c.miss_never
                         + c.miss_expired
                         + c.miss_cut

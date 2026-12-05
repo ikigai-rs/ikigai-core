@@ -1352,8 +1352,6 @@ pub struct ReprCache {
     /// resolution path looks a failure up only on a cache that has ever held one, so a
     /// kernel whose endpoints state no failure expiry pays one atomic load for it.
     failed_once: AtomicBool,
-    /// Only a miss checks this flag. The builder sets it before requests can borrow the cache.
-    overlap_counting: bool,
     /// How many changes are open on any thread (ledger #4724, `docs/design/validate-and-retry.md`
     /// §6): the fast path of the open-change check. Advanced and retired only under the state
     /// lock, beside `CacheState::open`, so a reader that sees zero has nothing to look up.
@@ -1391,8 +1389,8 @@ struct CacheState {
     /// Lifetime lookup outcomes (ledger #4740): plain counters, bumped under the lock the
     /// lookup already holds, so a lookup allocates nothing for them.
     counts: CacheCounts,
-    /// Active miss computations per key. Absent keys have no active computation.
-    in_flight: HashMap<CacheKey, usize>,
+    /// Active miss computations per key, initialized only when the kernel opts in.
+    in_flight: Option<HashMap<CacheKey, usize>>,
     /// Keys the policy evicted to enforce a bound and that have not been stored since, so
     /// a later miss can say `evicted`. Bounded by `EVICTED_KEYS`; only an eviction (never a
     /// lookup) inserts.
@@ -1424,11 +1422,17 @@ pub(crate) struct Miss<'a> {
 impl<'a> Miss<'a> {
     /// Register under the same lock as the lookup, before another lookup can miss.
     #[inline(never)]
-    fn register(&mut self, cache: &'a ReprCache, state: &mut CacheState, key: &'a CacheKey) {
-        assert!(self.in_flight.is_none(), "miss state already registered");
-        let count = state.in_flight.entry(*key).or_default();
+    fn register(
+        &mut self,
+        cache: &'a ReprCache,
+        key: &'a CacheKey,
+        in_flight: &mut HashMap<CacheKey, usize>,
+        overlapping: &mut u64,
+    ) {
+        debug_assert!(self.in_flight.is_none(), "miss state already registered");
+        let count = in_flight.entry(*key).or_default();
         if *count != 0 {
-            state.counts.miss_overlapping += 1;
+            *overlapping += 1;
         }
         *count += 1;
         self.in_flight = Some(InFlight { cache, key });
@@ -1450,8 +1454,11 @@ impl Drop for InFlight<'_> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let std::collections::hash_map::Entry::Occupied(mut entry) =
-            state.in_flight.entry(*self.key)
+        let std::collections::hash_map::Entry::Occupied(mut entry) = state
+            .in_flight
+            .as_mut()
+            .expect("overlap enabled")
+            .entry(*self.key)
         else {
             unreachable!("in-flight key");
         };
@@ -1487,7 +1494,7 @@ impl ReprCache {
                 bytes: 0,
                 evictions: 0,
                 counts: CacheCounts::default(),
-                in_flight: HashMap::new(),
+                in_flight: None,
                 evicted_keys: HashSet::new(),
                 sweep_at: 0,
                 cone: Arc::new(Cone::default()),
@@ -1500,7 +1507,6 @@ impl ReprCache {
             policy,
             cut_seq: AtomicU64::new(0),
             failed_once: AtomicBool::new(false),
-            overlap_counting: false,
             opens: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -1737,8 +1743,8 @@ impl ReprCache {
                 }))
             },
             |state| {
-                if self.overlap_counting {
-                    miss.register(self, state, key);
+                if let Some(in_flight) = &mut state.in_flight {
+                    miss.register(self, key, in_flight, &mut state.counts.miss_overlapping);
                 }
             },
         );
@@ -1791,7 +1797,11 @@ impl ReprCache {
             |_| None,
             |state| {
                 // A standalone get can observe overlap but does not promise a computation.
-                if self.overlap_counting && state.in_flight.contains_key(key) {
+                if state
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|active| active.contains_key(key))
+                {
                     state.counts.miss_overlapping += 1;
                 }
             },
@@ -2287,16 +2297,26 @@ impl ReprCache {
     }
 
     pub(crate) fn set_overlap_counting(&mut self, enabled: bool) {
-        self.overlap_counting = enabled;
+        let state = self.state.get_mut().expect("cache lock");
+        if enabled {
+            state.in_flight.get_or_insert_with(HashMap::new);
+        } else {
+            state.in_flight = None;
+        }
     }
 
     pub(crate) fn overlap_counting(&self) -> bool {
-        self.overlap_counting
+        self.state.lock().expect("cache lock").in_flight.is_some()
     }
 
     /// Lifetime lookup totals, kernel-wide (ledger #4740). Reading them changes nothing.
     pub fn counts(&self) -> CacheCounts {
         self.state.lock().expect("cache lock").counts
+    }
+
+    pub(crate) fn counts_with_overlap_mode(&self) -> (CacheCounts, bool) {
+        let state = self.state.lock().expect("cache lock");
+        (state.counts, state.in_flight.is_some())
     }
 
     /// The bound in force, for the operator readout.
@@ -2970,7 +2990,35 @@ mod tests {
             .is_none());
         assert_eq!(cache.counts().miss_overlapping, 2);
         drop((second, third));
-        assert!(cache.state.lock().unwrap().in_flight.is_empty());
+        assert!(cache
+            .state
+            .lock()
+            .unwrap()
+            .in_flight
+            .as_ref()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn public_reads_observe_overlap_without_registering() {
+        let mut cache = ReprCache::default();
+        cache.set_overlap_counting(true);
+        let key = key(1);
+        let mut miss = Miss::default();
+        assert!(cache
+            .get_answer(&key, None, true, None, &mut miss)
+            .is_none());
+
+        assert!(cache.get(&key, None).is_none());
+        assert_eq!(cache.counts().miss_overlapping, 1);
+        assert!(cache.get_body(&key, None).is_none());
+        assert_eq!(cache.counts().miss_overlapping, 2);
+
+        drop(miss);
+        assert!(cache.get(&key, None).is_none());
+        assert!(cache.get_body(&key, None).is_none());
+        assert_eq!(cache.counts().miss_overlapping, 2);
     }
 
     #[test]
@@ -2982,7 +3030,7 @@ mod tests {
             .get_answer(&key, None, true, None, &mut miss)
             .is_none());
         assert!(miss.in_flight.is_none());
-        assert!(cache.state.lock().unwrap().in_flight.is_empty());
+        assert!(cache.state.lock().unwrap().in_flight.is_none());
     }
 
     #[test]
@@ -2996,7 +3044,7 @@ mod tests {
                 .get_answer(&key, None, true, None, &mut miss)
                 .is_none());
             let state = cache.state.lock().unwrap();
-            assert_eq!(state.in_flight.get(&key), Some(&1));
+            assert_eq!(state.in_flight.as_ref().unwrap().get(&key), Some(&1));
             // The mutex poisons before the miss guard runs, in reverse declaration order.
             std::panic::panic_any("poison cache lock");
         }));
@@ -3011,6 +3059,8 @@ mod tests {
             .unwrap()
             .into_inner()
             .in_flight
+            .as_ref()
+            .unwrap()
             .is_empty());
     }
 
