@@ -203,7 +203,7 @@ transreptor bound on the endpoint's own level is the one used.
    and leaves one loop to negotiate with.
 2. **core: opt-in `Source` negotiation on `as=`.** A kernel builder that applies the rule
    in this note: answers only, not redirects, essence compare, steps unnegotiated, `as`
-   stripped for endpoints that do not declare it, `BINDINGS_THREAD` dependency, and
+   stripped for endpoints that do not declare it, the `BINDINGS_THREAD` golden thread, and
    `InvalidArgument(as)` when no path exists. The tests in `source_negotiation.rs` become
    kernel tests.
 3. **core: how a `Source` caller consents to a lossy plan.** Choose the argument name or
