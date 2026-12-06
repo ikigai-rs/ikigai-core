@@ -1,6 +1,6 @@
 # An application as one document, loaded live — design
 
-**Status:** design spike, proposed (ledger #4776, arc 3 of the platform stories, #4772). One note;
+**Status:** design spike, proposed (ledger #4776, arc 3 of the platform stories, ledger #4772). One note;
 no implementation beyond `crates/ikigai-core/tests/application_document.rs`, which pins the worked
 example below. It extends [`space-declarations.md`](space-declarations.md): that note makes ONE
 space data; this one makes a whole application data. Names, vocabulary terms and bounds here are
@@ -42,7 +42,7 @@ Open, each with a recommendation:
    declares it. Clamping is silent for what is merely *declared* and a refusal for what is *needed*.
    *Recommend yes.*
 8. **Whose principal do an application's programs run as?** `Capability::clamp` keeps the
-   ceiling's principal ([`principal-capability.md`](principal-capability.md), #879). Recommend the
+   ceiling's principal ([`principal-capability.md`](principal-capability.md), ledger #879). Recommend the
    effective capability carries the LOADER's principal, so what a published application does is
    attributed to the person who published it. Needs an owner choice: the alternative is a
    principal of its own, `urn:application:id:{name}`, which needs a minting rule.
@@ -52,7 +52,34 @@ Open, each with a recommendation:
     stays running if the new one is refused.** *Recommend yes.*
 11. **Vocabulary home.** `app:` = `<https://ikigai-rs.dev/ns/app#>`, a separate vocabulary from
     `ik:`, so core's vocabulary does not grow for hosts that never load an application. *Recommend
-    yes;* it needs vocabulary review (`ikigai-vocab`) before anything ships.
+    yes;* it needs vocabulary review (`ikigai-vocab`) before anything ships. Its Turtle would live
+    in this repository at `crates/ikigai-vocab/src/app.ttl`, beside `vocabulary.ttl` (path
+    proposed); like `/ns` and `/ns/log`, `/ns/app` is published by hand, so deploying it is the
+    owner's manual step, and it gets a row in the drift scan that compares each deployed
+    vocabulary with the repository's.
+12. **Draft eviction.** `MAX_VERSIONS_PER_APPLICATION` (§9) evicts rather than refuses, the one
+    bound that does. *Recommend evict:* refusing would let anyone who can send a draft lock an
+    application out of new arrivals, including its own author's fix. Only an unpublished,
+    never-loaded draft is evicted, oldest arrival first; a published or loaded version never is.
+    Each eviction is recorded on the application's status resource (who sent the evicted draft,
+    when, and that the bound evicted it), and the arrival that caused it is answered with the
+    eviction named, so both the sender and the application's publishers are told.
+13. **What makes a publish a person's act.** This design does NOT yet establish it. §5 gates
+    publish on a scope, and a program can hold a scope. Options: (a) a publish must arrive
+    through a door that proves a holder-bound credential for a person (a principal of kind
+    person, the credential bound to the presenting holder), and any other caller is refused;
+    (b) the kernel never issues `urn:cap:application:publish` or `…:retire` into an application's
+    effective authority, so no program can hold it whatever it declares; (c) both. *Recommend
+    (c):* (b) alone stops an application's programs but not some other program a person
+    delegated to; (a) alone depends on every door checking. Whichever is chosen, §5's rule below
+    holds.
+14. **Are the per-version resources partitions or types?** `urn:application:version:…`,
+    `…:part:…`, `…:need:…`, `…:authority:…` and `…:status:…` (§8) are written as partitions of
+    the application set. The house rule puts the type first, which could instead make each its
+    own type (`urn:application-version:…` or similar). Owner's question; no recommendation.
+15. **Should node IRIs name their keys?** The example's `…:need:1`, `…:request:new-game` and
+    `…:program:winner` partition by position, not by a named key (`…:need:index:1`,
+    `…:request:name:new-game`). Owner's question; no recommendation.
 
 ## 1. What the document is
 
@@ -117,8 +144,9 @@ effective  =  declared  ∧  loader  ∧  host ceiling        (∧ = Capability:
 
 `declared` is the document's `app:authority` scopes, as a capability; `loader` is what the
 capability presented to the loader holds at load time; the ceiling is the host's. Result: never
-above its loader, the rule scripts already follow (a script runs with the meet of what it
-asks for and what its caller holds). Deny scopes (`urn:cap:fs:read:-/root/secret`) survive the
+above its loader. It is the same shape as the rule scripts already follow: a script runs with
+the meet of what the script declares, what its PUBLISHER held when it was published, and the
+host's ceiling, never above its publisher. Here the loader stands where the publisher stands. Deny scopes (`urn:cap:fs:read:-/root/secret`) survive the
 meet, as `clamp` already keeps them. Programs, screens and lenses run under `effective`, or
 narrower where their own node declares less (`app:authority` on a part, again a meet).
 
@@ -160,8 +188,14 @@ Status is the host's record (decision 5): `draft` → `published` → `loaded`, 
 - Arrival (a file, a peer, a paste, the debugger) always creates a `draft` of that version. Nothing
   parses beyond what inspection needs; nothing runs, binds or is cached.
 - Only a person publishes (D-d): a sink on the status resource with a capability the loader holds
-  (`urn:cap:application:publish`, name proposed), recording who and when. A program, a peer, or a
-  signature cannot.
+  (`urn:cap:application:publish`, name proposed), recording who and when. A peer or a signature
+  cannot. A capability alone does not make the act a person's, since a program can hold one; what
+  does is open decision 13, which this design does not yet settle.
+- An application's programs can never publish or retire an application, their own included. The
+  rule that enforces it: `urn:cap:application:publish` and `urn:cap:application:retire` are never
+  inside any application's `effective` authority. The loader strips them from `declared` before
+  the meet (§3), so a document that NEEDS either is refused as unmet (§2), and no program, screen
+  or lens running under an application holds them, whatever the loader holds.
 - `loaded` is the state of one version per application per host: the one the space is built from.
 
 ## 6. A live edit
@@ -226,7 +260,8 @@ Versions are immutable, so their answers are cacheable forever; status and the s
 
 The arrangement keeps `MAX_DECLARATION_DEPTH` (48), `MAX_DECLARATION_NODES` (65,536) and
 `MAX_DECLARATION_TEXT` (16 MiB), applied to the subgraph the loader hands to `from_turtle`.
-Added (proposed, each a public constant and each a refusal whole, never a truncation):
+Added (proposed, each a public constant). Every one but the last is a refusal whole, never a
+truncation; the last evicts, for the reason in decision 12:
 
 | bound | limit | why |
 |---|---|---|
@@ -235,7 +270,7 @@ Added (proposed, each a public constant and each a refusal whole, never a trunca
 | `MAX_APPLICATION_NEEDS` | 1,024 | stated plus derived: a check per need |
 | `MAX_PROGRAM_BYTES` | 1 MiB | one program's source; a component is a content id, not carried bytes, above it |
 | `MAX_SEXPR_DEPTH` | 64 | the s-expression front end recurses; a stack overflow aborts the process |
-| `MAX_VERSIONS_PER_APPLICATION` | 256 drafts | arrivals must not fill the store; the oldest unpublished draft goes first |
+| `MAX_VERSIONS_PER_APPLICATION` | 256 drafts | arrivals must not fill the store. EVICTS, not refuses (decision 12): the oldest unpublished, never-loaded draft goes first, the eviction is recorded on the status resource and named in the answer to the arrival; a published or loaded version is never evicted |
 
 ## 10. Worked example: tic-tac-toe
 
@@ -353,7 +388,11 @@ All name the node or part, as `DeclarationError` does:
    `NotPublished`; a valid signature does not publish.
 7. **Live edit:** change one door: only its names cut; change one program byte: only that
    resource and its dependents cut; a refused new version leaves the old serving.
-8. **Bounds:** each §9 bound at the limit builds, one over is `TooLarge`, on a 1 MiB stack.
+8. **Bounds:** each §9 bound at the limit builds, one over is `TooLarge`. The depth case runs in
+   a CHILD PROCESS on a 2 MiB thread, which is what a door's worker has: a stack overflow aborts
+   the process and cannot be caught in a test, so the parent asserts the child exited cleanly
+   (the pattern in ikigai-jsonld's `tests/json_depth.rs` and ikigai-sexpr's `tests/depth.rs`).
+   The 257th draft evicts the oldest unpublished one and never a published or loaded one.
 9. **Readers:** the accepted corpus reads identically under a Scheme and a Clojure reader; the
    rejected corpus is refused by ikigai-sexpr.
 10. **WebAssembly:** the same document with a component program loads on a wasm host unchanged.
@@ -372,9 +411,10 @@ All name the node or part, as `DeclarationError` does:
 
 ## 14. Recommendation
 
-Accept decisions 1–11 as recommended, in this order: land the vocabulary (`app:`) and the document
+Accept decisions 1–12 as recommended, in this order: land the vocabulary (`app:`) and the document
 reader in `ikigai-module` with needs, authority and the draft/publish status, since they carry
 every refusal; then identity and signing; then the live edit, which depends on
 [`leaf-cache-across-arrangements.md`](leaf-cache-across-arrangements.md) for how little it can cut.
 The s-expression front end can come last: the stored form does not wait for it. Decision 8
-(principal) and the signing trust roots (4) need the owner before anything ships.
+(principal), the signing trust roots (4) and what makes a publish a person's act (13) need the
+owner before anything ships; 14 and 15 are naming questions for the owner.
