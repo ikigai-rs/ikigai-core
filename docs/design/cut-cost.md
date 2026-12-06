@@ -49,44 +49,54 @@ that makes that lookup miss is not timed as part of the evaluation.
 
 Apple M5 Pro (arm64), macOS 27.2.1 (26B131), rustc 1.100.1, release profile
 with default features. Nine process runs per setting, alternating off and on.
-The table gives medians of the nine fitted coefficients and of their ratios to
-the fresh evaluation measured in the same process. A fraction of 0.10 means
-one tenth of the fresh evaluation time.
+Each row gives the median of nine independent fits, with the minimum and maximum
+in brackets for the coefficients and fit quality. The fractions are medians of
+the ratios to the fresh evaluation measured in the same process. A fraction of
+0.10 means one tenth of the fresh evaluation time. For each run, R² is one minus
+the residual sum of squares divided by the total sum of squares, computed from
+the six printed timings (excluding the empty control).
 
-| Cone validity | Depth | Fixed (µs) | Per entry (µs) | Fixed / fresh | Per entry / fresh |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Off | 1 | 0.155 | 0.000032 | 0.095 | 0.000020 |
-| Off | 3 | 0.153 | 0.000024 | 0.091 | 0.000015 |
-| Off | 6 | 0.151 | 0.000027 | 0.094 | 0.000016 |
-| On | 1 | 0.304 | 0.016310 | 0.159 | 0.008595 |
-| On | 3 | 0.242 | 0.016341 | 0.126 | 0.008239 |
-| On | 6 | 0.193 | 0.016883 | 0.094 | 0.008525 |
+| Cone validity | Depth | Fixed (µs) [min, max] | Per entry (µs) [min, max] | Fixed / fresh | Per entry / fresh | R² [min, max] |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off | 1 | 0.1544 [0.1495, 0.2343] | 0.000021 [−0.000246, 0.000039] | 0.0975 | 0.000013 | 0.3487 [0.1671, 0.8447] |
+| Off | 3 | 0.1508 [0.1445, 0.1638] | 0.000024 [0.000016, 0.000111] | 0.0946 | 0.000016 | 0.4678 [0.0951, 0.8768] |
+| Off | 6 | 0.1524 [0.1479, 0.1596] | 0.000017 [−0.000002, 0.000033] | 0.0959 | 0.000007 | 0.3465 [0.0007, 0.6936] |
+| On | 1 | 0.3038 [0.2166, 0.3314] | 0.016421 [0.015914, 0.018105] | 0.1570 | 0.008482 | 0.9999 [0.9986, 1.0000] |
+| On | 3 | 0.2431 [0.1439, 0.3511] | 0.016168 [0.014430, 0.020545] | 0.1246 | 0.008185 | 0.9996 [0.9956, 0.9997] |
+| On | 6 | 0.2084 [0.1371, 0.2802] | 0.016189 [0.014960, 0.021448] | 0.1021 | 0.008281 | 0.9996 [0.9990, 1.0000] |
 
-Median fresh evaluation was 1.67 µs with the cone off and 1.91 µs with it on.
-Median zero-entry controls were 0.132 and 0.143 µs, respectively. The tiny
-off slopes are descriptive fits, not a resolved per-entry cost. A no-listener
-cut with the cone off records the cut without visiting the dependent rows.
-With it on, the slope is roughly 16–17 ns per entry in this fixture, which has
-one visited set per dropped entry.
+Median fresh evaluation was 1.58 µs with the cone off and 1.93 µs with it on.
+Median zero-entry controls were 0.124 and 0.146 µs, respectively. The small and
+sometimes negative off slopes do not resolve an incremental cut-time cost.
+With the cone off, a no-listener cut records the cut without visiting dependent
+entries. Validation work is deferred, not eliminated. At lookup, the flat
+validity check can [walk the recent cuts](cone-lock-hold.md#hit-memory) or check
+the entry's dependency set against the last cut of each thread, whichever is
+cheaper. More cuts between storing and reading an entry can lengthen the log
+walk before the check switches to the dependency set. This benchmark does not
+measure lookup validation time.
 
-At depth 3 with the cone on, the median measured points were 0.398 µs at
-12 entries and 6.518 µs at 384. Across runs the fitted fixed cost at that
-depth ranged from 0.211 to 0.315 µs and the slope from 0.0144 to 0.0168 µs per
-entry. One depth-6 run's 384-entry point took 18.64 µs, versus 6.68 µs at the
-median, and pulled that run's fitted intercept below zero. The medians include
-that run. The intercepts are extrapolations and should not be read as evidence
-that deeper trees reduce the fixed work.
+With the cone on, the median slope is about 16 ns per entry at all three
+depths, with one visited set per dropped entry in this fixture. At depth 3,
+the median measured cut was 0.391 µs at 12 entries and 6.425 µs at 384.
+The intercepts are extrapolations and should not be read as evidence that
+deeper trees reduce the fixed work.
 
 ## Implication for fine threads
 
-At depth 3 the measured fixed cost is below the earlier 1.2–8 µs range used
-to motivate the comparison, but the full cost of a large cone cut can still be
-in that range. For these no-listener cuts, use the fixed cost against the
-number of cuts and, with the cone on, the slope against the total entries
-invalidated. If fine threads triple the cut count, the two additional fixed
-charges per coarse cut are about 0.31 µs with the cone off or 0.48 µs with it
-on. With the cone on, any reduction in total dropped entries also saves walk
-work in this model. Compare those costs with the recomputations actually
-avoided. This benchmark does not measure how often invalidated entries are read
-again, listener costs, or other graph shapes where multiple cache entries can
-share sets.
+At depth 3 the fixed cost is below the earlier 1.2–8 µs comparison range.
+The [earlier endpoint timings](golden-thread-cost.md#1-the-claim-reproduced)
+provide that scale, from about 1.2 µs for an unstored invocation to about 8 µs
+for a stored hit at the deepest chain tested. Those are request timings, not
+isolated cut timings. A large cone cut can still fall in that range.
+
+If fine threads multiply the cut count by *k*, they add *k* − 1 cuts per coarse
+cut. At depth 3 that adds about 0.151 × (*k* − 1) µs in fixed cut time with the
+cone off, or 0.243 × (*k* − 1) µs with it on. With the cone on, subtract about
+0.0162 µs for each entry that fine threads avoid dropping across those cuts.
+With the cone off, the formula gives the cut-time part only. More cuts can
+increase read-time validation work even if fewer entries become stale, and that
+work is not measured here. Compare the cut-time difference and any read-time
+difference with the recomputations actually avoided. This benchmark does not
+measure how often invalidated entries are read again, listener costs, or graph
+shapes where multiple cache entries can share sets.
