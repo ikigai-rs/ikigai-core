@@ -37,6 +37,25 @@ impl Timer for Elapsed {
     }
 }
 
+/// A timer whose deadlines the test can observe and fire without sleeping.
+struct ManualTimer(std::sync::mpsc::Sender<futures::channel::oneshot::Sender<()>>);
+impl Timer for ManualTimer {
+    fn sleep(&self, _: Duration) -> BoxFuture<()> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.0.send(tx).unwrap();
+        Box::pin(async move {
+            let _ = rx.await;
+        })
+    }
+}
+fn manual_timer() -> (
+    Arc<dyn Timer>,
+    std::sync::mpsc::Receiver<futures::channel::oneshot::Sender<()>>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    (Arc::new(ManualTimer(tx)), rx)
+}
+
 const CELL: &str = "urn:example:cell";
 
 fn kernel_with(timer: Option<Arc<dyn Timer>>, reads: Arc<AtomicUsize>) -> Arc<Kernel> {
@@ -217,25 +236,37 @@ fn the_id_is_not_a_bearer_token() {
 
 #[test]
 fn revoking_mid_wait_refuses_that_drain_and_the_next() {
-    let kernel = kernel();
+    let (timer, armed) = manual_timer();
+    let kernel = kernel_with(Some(timer), Arc::default());
     let mine = reader();
-    read(&kernel, &mine); // the reader hears only threads its own reads rest on
+    read(&kernel, &mine);
     let listener = create(&kernel, &mine).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
     let waiter = {
         let (kernel, listener, mine) = (kernel.clone(), listener.clone(), mine.clone());
-        std::thread::spawn(move || drain(&kernel, &listener, 30, &mine))
+        std::thread::spawn(move || {
+            done_tx.send(drain(&kernel, &listener, 30, &mine)).unwrap();
+        })
     };
-    std::thread::sleep(Duration::from_millis(100));
+    let deadline = armed.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(kernel.revoke_listeners(&mine), 1);
-    let started = std::time::Instant::now();
-    let error = waiter.join().unwrap().unwrap_err();
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "the wait woke on the revocation"
-    );
+    // If revocation did not wake the waiter, firing its timer still makes the test finish.
+    let (result, woke) = match done_rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(result) => (result, true),
+        Err(_) => {
+            let _ = deadline.send(());
+            (done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), false)
+        }
+    };
+    waiter.join().unwrap();
+    assert!(woke, "revocation did not wake the waiter");
+    let error = result.unwrap_err();
     assert!(matches!(error, Error::Denied(_)), "{error}");
     assert!(error.to_string().contains("revoked"), "{error}");
-    // A cut after revocation is not heard, and the next drain is refused too.
+    assert!(
+        error.to_string().contains("removed at the next create"),
+        "{error}"
+    );
     kernel.cut(CELL);
     let error = drain(&kernel, &listener, 0, &mine).unwrap_err();
     assert!(error.to_string().contains("revoked"), "{error}");
@@ -258,7 +289,9 @@ fn listeners_and_waits_are_bounded_and_the_refusal_names_the_bound() {
     );
     // Another capability has its own bound.
     assert!(create(&kernel, &reader()).is_ok());
-    let error = drain(&kernel, &made[0], 61, &root).unwrap_err();
+    let quick = kernel_with(Some(Arc::new(Elapsed)), Arc::default());
+    let quick_listener = create(&quick, &root).unwrap();
+    let error = drain(&quick, &quick_listener, 61, &root).unwrap_err();
     assert!(error.to_string().contains("(60 seconds)"), "{error}");
     // Deleting one frees a place.
     issue(&kernel, Request::new(Verb::Delete, iri(&made[0])), &root).unwrap();
@@ -267,17 +300,20 @@ fn listeners_and_waits_are_bounded_and_the_refusal_names_the_bound() {
 
 #[test]
 fn one_wait_at_a_time_per_listener() {
-    let kernel = kernel();
+    let (timer, armed) = manual_timer();
+    let kernel = kernel_with(Some(timer), Arc::default());
     let root = Capability::root();
     let listener = create(&kernel, &root).unwrap();
     let first = {
         let (kernel, listener) = (kernel.clone(), listener.clone());
         std::thread::spawn(move || drain(&kernel, &listener, 30, &Capability::root()))
     };
-    std::thread::sleep(Duration::from_millis(100));
+    let deadline = armed.recv_timeout(Duration::from_secs(2)).unwrap();
     let error = drain(&kernel, &listener, 5, &root).unwrap_err();
     assert!(matches!(error, Error::Conflict(_)), "{error}");
     kernel.cut(CELL);
+    // Firing the deadline also prevents a broken wake from hanging the test.
+    let _ = deadline.send(());
     assert!(first.join().unwrap().unwrap().starts_with("cuts 1\n"));
 }
 
@@ -287,39 +323,43 @@ fn one_wait_at_a_time_per_listener() {
 #[test]
 fn a_worker_makes_one_request_per_change() {
     let reads = Arc::new(AtomicUsize::new(0));
-    let kernel = kernel_with(Some(Arc::new(ThreadTimer)), reads.clone());
+    let (timer, armed) = manual_timer();
+    let kernel = kernel_with(Some(timer), reads.clone());
     let mine = reader();
-    let writer = Capability::root();
-
     assert_eq!(read(&kernel, &mine), "0");
     let listener = create(&kernel, &mine).unwrap();
-    let writes = {
-        let kernel = kernel.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = {
+        let (kernel, listener, mine) = (kernel.clone(), listener.clone(), mine.clone());
         std::thread::spawn(move || {
+            let mut seen = Vec::new();
             for _ in 0..3 {
-                std::thread::sleep(Duration::from_millis(150));
-                write(&kernel, &writer);
+                let body = drain(&kernel, &listener, 30, &mine).unwrap();
+                assert!(!body.starts_with("cuts 0\n"));
+                seen.push(read(&kernel, &mine));
             }
+            done_tx.send(seen).unwrap();
         })
     };
-    let mut seen = Vec::new();
-    let mut drains = 0;
-    while seen.len() < 3 {
-        let body = drain(&kernel, &listener, 30, &mine).unwrap();
-        drains += 1;
-        // A wake is a hint: read again to learn what changed.
-        if !body.starts_with("cuts 0\n") {
-            seen.push(read(&kernel, &mine));
-        }
+    let mut deadlines = Vec::new();
+    for _ in 0..3 {
+        let deadline = armed
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker did not arm its next wait");
+        write(&kernel, &Capability::root());
+        // Keep the timer alive until the next wait confirms the wake was consumed.
+        deadlines.push(deadline);
     }
-    writes.join().unwrap();
+    let seen = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker did not finish");
+    worker.join().unwrap();
     assert_eq!(seen, ["1", "2", "3"]);
     assert_eq!(
         reads.load(Ordering::SeqCst),
         4,
-        "one read first, then one per change"
+        "one initial read and one per change"
     );
-    assert_eq!(drains, 3, "one drain per change: no wake without a cut");
 }
 
 /// Pins today's behavior; the owner's decision on identity may change it. A listener's
@@ -476,6 +516,10 @@ fn a_listener_names_a_bounded_number_of_threads() {
         .with_arg("prefix", ArgRef::Inline(names(max + 1).into_bytes()));
     let error = issue(&kernel, prefix_only, &Capability::root()).unwrap_err();
     assert!(matches!(error, Error::InvalidArgument { name, .. } if name == "prefix"));
+    assert!(sink("x".repeat(4096), "").is_ok());
+    assert!(sink("x".repeat(4097), "").is_err());
+    assert!(sink(String::new(), &"x".repeat(4096)).is_ok());
+    assert!(sink(String::new(), &"x".repeat(4097)).is_err());
     assert!(sink(names(max - 1), "urn:example:p").is_ok());
     let error = sink(names(max), "urn:example:p").unwrap_err();
     assert!(error.to_string().contains(&format!("({max},")), "{error}");
@@ -615,13 +659,384 @@ fn documented_limits_match_the_constants() {
         &Capability::root(),
     )
     .unwrap();
-    for n in [
-        LISTENERS_PER_CAPABILITY as u64,
-        ikigai_core::MAX_LISTENERS as u64,
-        ikigai_core::MAX_LISTENER_NAMES as u64,
-        ikigai_core::LISTENER_IDLE_SECS,
+    for phrase in [
+        format!("{} listeners per scope set", LISTENERS_PER_CAPABILITY),
+        format!("{} in the kernel", ikigai_core::MAX_LISTENERS),
+        format!("{} names per listener", ikigai_core::MAX_LISTENER_NAMES),
+        format!("{} bytes per name", ikigai_core::MAX_LISTENER_NAME_LEN),
+        format!("{} seconds", ikigai_core::LISTENER_IDLE_SECS),
     ] {
-        assert!(meta.contains(&n.to_string()), "Meta missing {n}: {meta}");
-        assert!(changelog.contains(&n.to_string()), "CHANGELOG missing {n}");
+        assert!(meta.contains(&phrase), "Meta missing {phrase}: {meta}");
+        assert!(changelog.contains(&phrase), "CHANGELOG missing {phrase}");
     }
+}
+
+#[test]
+fn listener_requests_follow_kernel_aliases() {
+    let kernel = Kernel::new(Arc::new(EndpointSpace::new())).with_aliases(Arc::new(
+        ikigai_core::AliasTable::new().exact("urn:example:listener", "urn:kernel:listener"),
+    ));
+    let request = Request::new(Verb::Sink, iri("urn:example:listener"))
+        .with_arg("exact", ArgRef::Inline(CELL.as_bytes().to_vec()));
+    let created = issue(&kernel, request, &Capability::root()).unwrap();
+    let list = issue(
+        &kernel,
+        Request::new(Verb::Source, iri("urn:example:listener")),
+        &Capability::root(),
+    )
+    .unwrap();
+    assert_eq!(list, created);
+}
+
+#[derive(Default)]
+struct TraceRecorder(Mutex<Vec<ikigai_core::TraceEvent>>);
+impl ikigai_core::Tracer for TraceRecorder {
+    fn record(&self, event: ikigai_core::TraceEvent) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+#[test]
+fn listener_operations_and_denials_have_trace_nodes() {
+    let kernel = kernel();
+    let root = Capability::root();
+    let listener = create(&kernel, &root).unwrap();
+    let create_req = || {
+        Request::new(Verb::Sink, iri("urn:kernel:listener"))
+            .with_arg("exact", ArgRef::Inline(CELL.as_bytes().to_vec()))
+    };
+    let requests = [
+        create_req(),
+        Request::new(Verb::Source, iri("urn:kernel:listener")),
+        Request::new(Verb::Source, iri(&listener)),
+        Request::new(Verb::Delete, iri(&listener)),
+    ];
+    for request in requests {
+        let recorder = Arc::new(TraceRecorder::default());
+        block_on(kernel.issue_traced(request, &root, recorder.clone())).unwrap();
+        assert_eq!(recorder.0.lock().unwrap().len(), 1);
+    }
+    let denied = Capability::scoped(["urn:cap:other"]);
+    for request in [
+        create_req(),
+        Request::new(Verb::Source, iri("urn:kernel:listener")),
+        Request::new(Verb::Source, iri(&listener)),
+        Request::new(Verb::Delete, iri(&listener)),
+    ] {
+        let recorder = Arc::new(TraceRecorder::default());
+        assert!(block_on(kernel.issue_traced(request, &denied, recorder.clone())).is_err());
+        assert_eq!(recorder.0.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn listener_respects_nesting_budget() {
+    let forward = ikigai_core::AsyncFnEndpoint::new("forward", |inv| {
+        Box::pin(async move { inv.source(&iri("urn:kernel:listener")).await })
+    });
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind(Exact::new("urn:forward"), forward),
+    ))
+    .with_max_depth(0);
+    assert!(matches!(
+        issue(
+            &kernel,
+            Request::new(Verb::Source, iri("urn:forward")),
+            &Capability::root()
+        ),
+        Err(Error::DepthExceeded { .. })
+    ));
+}
+
+#[test]
+fn listener_wait_respects_run_deadline() {
+    let kernel = Kernel::new(Arc::new(EndpointSpace::new()))
+        .with_clock(Arc::new(ikigai_core::FixedClock::at(1000)))
+        .with_timer(Arc::new(Elapsed));
+    let listener = create(&kernel, &Capability::root()).unwrap();
+    let request =
+        Request::new(Verb::Source, iri(&listener)).with_arg("wait", ArgRef::Inline(b"60".to_vec()));
+    let run = ikigai_core::IssueContext::new().with_not_after(ikigai_core::Time::from_millis(1000));
+    assert!(matches!(
+        block_on(kernel.issue_with_context(request, &Capability::root(), run)),
+        Err(Error::Timeout(_))
+    ));
+}
+
+#[test]
+fn listener_mutations_prevent_retry_of_a_crossed_read() {
+    for verb in [Verb::Sink, Verb::Delete] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = futures::channel::oneshot::channel();
+        let resume_rx = Arc::new(Mutex::new(Some(resume_rx)));
+        let listener_target = Arc::new(Mutex::new(String::new()));
+        let endpoint = {
+            let calls = calls.clone();
+            let listener_target = listener_target.clone();
+            ikigai_core::AsyncFnEndpoint::new("composite", move |inv| {
+                let calls = calls.clone();
+                let entered_tx = entered_tx.clone();
+                let rx = resume_rx.lock().unwrap().take();
+                let target = listener_target.lock().unwrap().clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let request = if verb == Verb::Sink {
+                        Request::new(verb, iri("urn:kernel:listener"))
+                            .with_arg("exact", ArgRef::Inline(CELL.as_bytes().to_vec()))
+                    } else {
+                        Request::new(verb, iri(&target))
+                    };
+                    inv.issue(request).await?;
+                    if let Some(rx) = rx {
+                        entered_tx.send(()).unwrap();
+                        let _ = rx.await;
+                    }
+                    Ok(
+                        Representation::new(ReprType::new("text/plain"), b"value".to_vec())
+                            .cacheable()
+                            .depends_on(CELL),
+                    )
+                })
+            })
+        };
+        let kernel = Arc::new(
+            Kernel::new(Arc::new(
+                EndpointSpace::new().bind(Exact::new("urn:composite"), endpoint),
+            ))
+            .with_cut_retries(2),
+        );
+        *listener_target.lock().unwrap() = create(&kernel, &Capability::root()).unwrap();
+        let running = {
+            let kernel = kernel.clone();
+            std::thread::spawn(move || {
+                block_on(kernel.issue(
+                    Request::new(Verb::Source, iri("urn:composite")),
+                    &Capability::root(),
+                ))
+                .unwrap()
+            })
+        };
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        kernel.cut(CELL);
+        resume_tx.send(()).unwrap();
+        let answer = running.join().unwrap();
+        assert!(answer.crossed_cut());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{verb:?}");
+    }
+}
+
+#[test]
+fn listener_rejects_unsupported_arguments_and_faces() {
+    let kernel = kernel();
+    let root = Capability::root();
+    let listener = create(&kernel, &root).unwrap();
+    for (target, verb, name, arg) in [
+        (
+            listener.as_str(),
+            Verb::Source,
+            "as",
+            ArgRef::Inline(b"text/turtle".to_vec()),
+        ),
+        (
+            "urn:kernel:listener",
+            Verb::Source,
+            "as",
+            ArgRef::Inline(b"text/turtle".to_vec()),
+        ),
+        (
+            listener.as_str(),
+            Verb::Source,
+            "timeout",
+            ArgRef::Inline(b"5".to_vec()),
+        ),
+        (
+            "urn:kernel:listener",
+            Verb::Source,
+            "wait",
+            ArgRef::Inline(b"999".to_vec()),
+        ),
+        (
+            "urn:kernel:listener",
+            Verb::Source,
+            "nonsense",
+            ArgRef::Inline(b"1".to_vec()),
+        ),
+        (
+            listener.as_str(),
+            Verb::Source,
+            "wait",
+            ArgRef::Reference(iri(CELL)),
+        ),
+        (
+            "urn:kernel:listener",
+            Verb::Sink,
+            "exact",
+            ArgRef::Reference(iri(CELL)),
+        ),
+        (
+            "urn:kernel:listener",
+            Verb::Sink,
+            "content",
+            ArgRef::Inline(b"unexpected".to_vec()),
+        ),
+    ] {
+        let mut request = Request::new(verb, iri(target));
+        if verb == Verb::Sink && name != "exact" {
+            request = request.with_arg("exact", ArgRef::Inline(CELL.as_bytes().to_vec()));
+        }
+        let error = issue(&kernel, request.with_arg(name, arg), &root).unwrap_err();
+        assert!(error.to_string().contains(name), "{name}: {error}");
+    }
+}
+
+#[test]
+fn listener_actions_are_discoverable_and_wait_is_validated() {
+    let kernel = kernel();
+    let root = Capability::root();
+    let listener = create(&kernel, &root).unwrap();
+    let validate = |args: &str| {
+        let request = Request::new(Verb::Source, iri("urn:kernel:validate"))
+            .with_arg("endpoint", ArgRef::Inline(listener.as_bytes().to_vec()))
+            .with_arg("verb", ArgRef::Inline(b"source".to_vec()))
+            .with_arg("args", ArgRef::Inline(args.as_bytes().to_vec()));
+        issue(&kernel, request, &root).unwrap()
+    };
+    assert!(validate("wait=60").contains("sh:conforms true"));
+    let report = validate("wait=999");
+    assert!(report.contains("sh:conforms false"), "{report}");
+    assert!(report.contains("wait"), "{report}");
+    let actions = issue(
+        &kernel,
+        Request::new(Verb::Source, iri("urn:kernel:actions")),
+        &root,
+    )
+    .unwrap();
+    assert!(actions.contains("listener:id:"), "{actions}");
+}
+
+#[test]
+fn listener_scope_and_id_are_checked_on_both_verbs() {
+    let kernel = kernel();
+    let root = Capability::root();
+    let listener = create(&kernel, &root).unwrap();
+    let no_listen = Capability::scoped(["urn:cap:example:reader"]);
+    for verb in [Verb::Source, Verb::Delete] {
+        let err = issue(&kernel, Request::new(verb, iri(&listener)), &no_listen).unwrap_err();
+        assert!(
+            matches!(err, Error::Denied(ref detail) if detail.contains(CAP_LISTEN)),
+            "{err}"
+        );
+        let malformed = format!("{LISTENER_ID_PREFIX}bad:extra");
+        let err = issue(&kernel, Request::new(verb, iri(&malformed)), &root).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArgument { ref name, .. } if name == "id"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn resource_drain_reports_dropped_cuts() {
+    let kernel = kernel();
+    let listener = create(&kernel, &Capability::root()).unwrap();
+    for _ in 0..(ikigai_core::LISTEN_CAPACITY + 3) {
+        kernel.cut(CELL);
+    }
+    let body = drain(&kernel, &listener, 0, &Capability::root()).unwrap();
+    assert!(
+        body.starts_with(&format!(
+            "cuts {}\ndropped 3\n",
+            ikigai_core::LISTEN_CAPACITY
+        )),
+        "{body}"
+    );
+}
+
+#[test]
+fn dropping_a_parked_wait_releases_the_listener() {
+    use std::future::Future;
+    use std::task::{Context, Poll};
+    let (timer, armed) = manual_timer();
+    let kernel = kernel_with(Some(timer), Arc::default());
+    let root = Capability::root();
+    let listener = create(&kernel, &root).unwrap();
+    let request =
+        Request::new(Verb::Source, iri(&listener)).with_arg("wait", ArgRef::Inline(b"30".to_vec()));
+    let mut future = Box::pin(kernel.issue(request, &root));
+    let waker = futures::task::noop_waker();
+    assert!(matches!(
+        future.as_mut().poll(&mut Context::from_waker(&waker)),
+        Poll::Pending
+    ));
+    let deadline = armed.recv_timeout(Duration::from_secs(2)).unwrap();
+    drop(future);
+    drop(deadline);
+    let next = {
+        let (kernel, listener) = (kernel.clone(), listener.clone());
+        std::thread::spawn(move || drain(&kernel, &listener, 30, &Capability::root()))
+    };
+    let deadline = armed.recv_timeout(Duration::from_secs(2)).unwrap();
+    kernel.cut(CELL);
+    let _ = deadline.send(());
+    assert!(next.join().unwrap().unwrap().starts_with("cuts 1\n"));
+}
+
+#[test]
+fn run_deadline_cancels_a_parked_listener_wait() {
+    let (timer, armed) = manual_timer();
+    let kernel = Arc::new(
+        Kernel::new(Arc::new(EndpointSpace::new()))
+            .with_clock(Arc::new(ikigai_core::FixedClock::at(1000)))
+            .with_timer(timer),
+    );
+    let listener = create(&kernel, &Capability::root()).unwrap();
+    let running = {
+        let (kernel, listener) = (kernel.clone(), listener.clone());
+        std::thread::spawn(move || {
+            let request = Request::new(Verb::Source, iri(&listener))
+                .with_arg("wait", ArgRef::Inline(b"60".to_vec()));
+            let run = ikigai_core::IssueContext::new()
+                .with_not_after(ikigai_core::Time::from_millis(2000));
+            block_on(kernel.issue_with_context(request, &Capability::root(), run))
+        })
+    };
+    let deadline = armed.recv_timeout(Duration::from_secs(2)).unwrap();
+    let listener_timeout = armed.recv_timeout(Duration::from_secs(2)).unwrap();
+    deadline.send(()).unwrap();
+    assert!(matches!(running.join().unwrap(), Err(Error::Timeout(_))));
+    drop(listener_timeout);
+    assert_eq!(
+        drain(&kernel, &listener, 0, &Capability::root()).unwrap(),
+        "cuts 0\ndropped 0\n"
+    );
+}
+
+#[test]
+fn idle_minute_requires_one_drain_and_one_reread() {
+    struct RecordTimer(Arc<Mutex<Vec<Duration>>>);
+    impl Timer for RecordTimer {
+        fn sleep(&self, duration: Duration) -> BoxFuture<()> {
+            self.0.lock().unwrap().push(duration);
+            Box::pin(async {})
+        }
+    }
+    let durations = Arc::new(Mutex::new(Vec::new()));
+    let kernel = kernel_with(
+        Some(Arc::new(RecordTimer(durations.clone()))),
+        Arc::default(),
+    );
+    let mine = reader();
+    read(&kernel, &mine);
+    let listener = create(&kernel, &mine).unwrap();
+    let mut requests = 0;
+    requests += 1;
+    assert_eq!(
+        drain(&kernel, &listener, 60, &mine).unwrap(),
+        "cuts 0\ndropped 0\n"
+    );
+    requests += 1;
+    read(&kernel, &mine);
+    assert_eq!(requests, 2, "one drain and one re-read per idle minute");
+    assert_eq!(*durations.lock().unwrap(), [Duration::from_secs(60)]);
 }

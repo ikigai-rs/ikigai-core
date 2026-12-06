@@ -138,13 +138,15 @@ fn by_door(
     let mut out = BTreeMap::new();
     for (subject, predicates) in manifold {
         let doors = predicates.get("endpoint").cloned().unwrap_or_default();
+        let templates = predicates.get("template").cloned().unwrap_or_default();
         assert_eq!(
-            doors.len(),
+            doors.len() + templates.len(),
             1,
-            "{subject} names {} doors, so a consumer keyed by subject keeps one: {predicates:?}",
-            doors.len()
+            "{subject} must name exactly one door or template: {predicates:?}",
         );
-        let door = doors.into_iter().next().unwrap();
+        let Some(door) = doors.into_iter().next() else {
+            continue;
+        };
         if door.contains("toUpper") || door == "urn:shout" {
             out.insert(door, (subject.clone(), predicates.clone()));
         }

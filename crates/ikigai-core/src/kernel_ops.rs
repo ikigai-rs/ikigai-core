@@ -65,6 +65,7 @@ pub(crate) const OPS: &[&str] = &[
     "dependents",
     "explain",
     "listener",
+    "listener:id:{id}",
     "scheduler",
     "threads",
     "topology",
@@ -246,14 +247,15 @@ fn listener() -> Description {
              urn:kernel:listener:id:{{id}}. A listener hears what its creator's capability may \
              hear: root every matching cut, any other capability only cuts of threads its own \
              cached reads rest on. At most {} listeners per scope set, {} in the kernel and \
-             {} names per listener; one not drained for {} seconds is reclaimed at the next \
+             {} names per listener, at most {} bytes per name; one not drained for {} seconds is reclaimed at the next \
              create on a kernel with a clock. Source lists the caller's own listener IRIs, one per line.",
             crate::listener::LISTENERS_PER_CAPABILITY, crate::listener::MAX_LISTENERS,
-            crate::listener::MAX_LISTENER_NAMES, crate::listener::LISTENER_IDLE_SECS,
+            crate::listener::MAX_LISTENER_NAMES, crate::listener::MAX_LISTENER_NAME_LEN, crate::listener::LISTENER_IDLE_SECS,
         ))
         .action(
             ActionSpec::new(Verb::Source)
                 .summary("list the caller's own listener IRIs, one per line")
+                .input(single_face("text/plain"))
                 .requires(crate::listen::CAP_LISTEN)
                 .output(TEXT_PLAIN_UTF8),
         )
@@ -263,19 +265,22 @@ fn listener() -> Description {
                 .requires(crate::listen::CAP_LISTEN)
                 .input(
                     ArgSpec::new("exact")
-                        .summary("thread names to hear exactly, comma- or space-separated")
+                        .summary("thread names to hear exactly, comma- or space-separated; a name containing a comma cannot be selected exactly")
+                        .class("http://www.w3.org/2001/XMLSchema#string")
                         .optional()
                         .list(ListSeparator::CommaOrWhitespace),
                 )
                 .input(
                     ArgSpec::new("prefix")
                         .summary("thread-name prefixes to hear, comma- or space-separated")
+                        .class("http://www.w3.org/2001/XMLSchema#string")
                         .optional()
                         .list(ListSeparator::CommaOrWhitespace),
                 )
                 .input(
                     ArgSpec::new("content")
                         .summary("ignored when blank")
+                        .one_of([""])
                         .optional(),
                 )
                 .group(InputGroup::at_least_one(["exact", "prefix"]))
@@ -302,16 +307,38 @@ fn listener_id() -> Description {
              and its revocation; the grant is checked again at every drain. Listeners do \
              not survive a kernel restart.",
         )
-        .verb(Verb::Source)
-        .verb(Verb::Delete)
+        .action(
+            ActionSpec::new(Verb::Source)
+                .requires(crate::listen::CAP_LISTEN)
+                .input(
+                    ArgSpec::new("id")
+                        .class("http://www.w3.org/2001/XMLSchema#string")
+                        .binding(),
+                )
+                .input(
+                    ArgSpec::new("wait")
+                        .summary("seconds to wait for a cut, 0 to 60; 0 drains at once")
+                        .class("http://www.w3.org/2001/XMLSchema#integer")
+                        .one_of(
+                            (0..=crate::listener::MAX_LISTENER_WAIT_SECS).map(|n| n.to_string()),
+                        )
+                        .default_value("0"),
+                )
+                .input(single_face("text/plain"))
+                .output(TEXT_PLAIN_UTF8),
+        )
+        .action(
+            ActionSpec::new(Verb::Delete)
+                .requires(crate::listen::CAP_LISTEN)
+                .input(
+                    ArgSpec::new("id")
+                        .class("http://www.w3.org/2001/XMLSchema#string")
+                        .binding(),
+                )
+                .output(TEXT_PLAIN_UTF8),
+        )
         .verb(Verb::Meta)
         .requires(crate::listen::CAP_LISTEN)
-        .input(
-            ArgSpec::new("wait")
-                .summary("seconds to wait for a cut, 0 to 60; 0 drains at once")
-                .optional(),
-        )
-        .output(TEXT_PLAIN_UTF8)
 }
 
 /// The description of `urn:kernel:dependents` — what a cut would recompute.
@@ -717,7 +744,8 @@ mod tests {
         let entries = space.entries().expect("enumerable");
         assert_eq!(entries.len(), OPS.len());
         for entry in &entries {
-            let iri = crate::iri::Iri::parse(&entry.pattern).expect("op patterns are exact IRIs");
+            let probe = entry.pattern.replace("{id}", "probe");
+            let iri = crate::iri::Iri::parse(&probe).expect("op pattern expands to an IRI");
             let Resolution::Hit(resolved) =
                 space.resolve(&Request::new(Verb::Meta, iri), &Scope::empty())
             else {

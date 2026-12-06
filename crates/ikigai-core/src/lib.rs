@@ -223,7 +223,8 @@ pub use listen::{
 };
 pub use listener::{
     is_listener_id, Timer, LISTENERS_PER_CAPABILITY, LISTENER_IDLE_SECS, LISTENER_ID_PREFIX,
-    LISTENER_NS, MAX_LISTENERS, MAX_LISTENER_ID_LEN, MAX_LISTENER_NAMES, MAX_LISTENER_WAIT_SECS,
+    LISTENER_NS, MAX_LISTENERS, MAX_LISTENER_ID_LEN, MAX_LISTENER_NAMES, MAX_LISTENER_NAME_LEN,
+    MAX_LISTENER_WAIT_SECS,
 };
 pub use media::{media_type_essence, media_types_agree};
 pub use meta::MetaRenderer;

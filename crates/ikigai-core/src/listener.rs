@@ -34,6 +34,9 @@
 //! wakes and is refused. Later drains are refused as revoked until a create reclaims
 //! the entry, after which its id is unknown.
 //!
+//! `exact` and `prefix` split on commas and whitespace. A name containing a comma
+//! cannot be selected exactly; select it with a prefix ending before the comma instead.
+//!
 //! # Hearing, and the lost-change window
 //!
 //! A non-root listener hears a cut only while a cache entry computed under its
@@ -61,8 +64,8 @@
 //! create, and on a kernel with a [`Clock`](crate::Clock) ([`Kernel::with_clock`]) a
 //! live one not drained for [`LISTENER_IDLE_SECS`] seconds, at the next create (a wait
 //! in progress counts as use). The wall clock can step: a forward step can cause early
-//! reclaim, while a backward step can delay it. The kernel has no monotonic clock input. The kernel has no clock of its own, so a kernel with none reclaims nothing by
-//! idleness. A reclaimed listener's id is refused as unknown. `source
+//! reclaim, while a backward step can delay it. Core has a [`MonotonicClock`](crate::MonotonicClock), but a kernel takes only a wall
+//! [`Clock`](crate::Clock); a kernel given none reclaims nothing by idleness. A reclaimed listener's id is refused as unknown. `source
 //! urn:kernel:listener` lists the caller's own listener IRIs, one per line, so a caller
 //! that lost them can delete them. The registry lives in the [`Kernel`] value and is not
 //! persisted: when the kernel is dropped or the process restarts, every
@@ -73,8 +76,10 @@
 //! at anyone's next create; until then a drain says the grant was revoked, afterward it
 //! is unknown. Lists omit revoked entries and sort by id text, not creation order.
 //!
-//! The total bound is first come, with no share per caller. Attenuated scope sets can
-//! fill it, and revoking one exact set does not revoke its children. Without a clock,
+//! The total bound is first come, with no share per caller. One holder of six extra
+//! scopes can attenuate to 64 scope sets, fill all 1,024 places, and leave every other
+//! caller, root included, refused. `revoke_listeners` on one exact set frees only that
+//! set's 16 places, not its other attenuations. Without a clock,
 //! idle entries never leave; repeated drains can keep them alive with a clock. These
 //! limits and the idle interval are constants, not kernel options.
 //!
@@ -180,8 +185,9 @@ pub fn is_listener_id(id: &str) -> bool {
 const NOT_YOURS: &str = "this capability holds no listener with that id; a listener id is not a \
                          bearer token, and only a caller whose scope set equals its creator's \
                          may drain or delete it";
-const REVOKED: &str = "this listener's grant was revoked; delete it, then create a new one under \
-                       the current capability and re-read what it covered";
+const REVOKED: &str =
+    "this listener's grant was revoked; create a new one under the current capability and \
+                       re-read what it covered; this one is removed at the next create";
 
 impl ListenerRegistry {
     /// A fresh id: a sequence number and 64 bits from this process's random hasher
@@ -364,6 +370,12 @@ fn wait_secs(request: &Request) -> Result<u64> {
         name: "wait".to_string(),
         detail: format!("`{value}` is not a whole number of seconds"),
     })?;
+    if secs.to_string() != value.trim() {
+        return Err(Error::InvalidArgument {
+            name: "wait".to_string(),
+            detail: "use a whole number of seconds without leading zeroes".to_string(),
+        });
+    }
     if secs > MAX_LISTENER_WAIT_SECS {
         return Err(Error::InvalidArgument {
             name: "wait".to_string(),
@@ -419,6 +431,51 @@ impl Kernel {
             None if op == "listener" => None,
             None => return Err(Error::Unresolved(request.target.clone())),
         };
+        let allowed: &[&str] = match (id, request.verb) {
+            (None, Verb::Sink) => &["exact", "prefix", "content"],
+            (None, Verb::Source) => &["as"],
+            (Some(_), Verb::Source) => &["wait", "as"],
+            (Some(_), Verb::Delete) => &[],
+            _ => &[],
+        };
+        for (name, value) in &request.args {
+            if !allowed.contains(&name.as_str()) {
+                return Err(Error::InvalidArgument {
+                    name: name.clone(),
+                    detail: format!(
+                        "`{name}` is not accepted by {:?} on {}",
+                        request.verb, request.target
+                    ),
+                });
+            }
+            let ArgRef::Inline(bytes) = value else {
+                return Err(Error::InvalidArgument {
+                    name: name.clone(),
+                    detail: format!("`{name}` must be given inline"),
+                });
+            };
+            let text = std::str::from_utf8(bytes).map_err(|_| Error::InvalidArgument {
+                name: name.clone(),
+                detail: "value must be UTF-8".into(),
+            })?;
+            if name == "as" && !text.trim().is_empty() && text.trim() != "text/plain" {
+                return Err(Error::InvalidArgument {
+                    name: name.clone(),
+                    detail: format!(
+                        "{:?} on {} serves text/plain, not `{text}`",
+                        request.verb, request.target
+                    ),
+                });
+            }
+            if name == "content" && !text.trim().is_empty() {
+                return Err(Error::InvalidArgument {
+                    name: name.clone(),
+                    detail:
+                        "listener creation accepts only blank `content`; use `exact` or `prefix`"
+                            .into(),
+                });
+            }
+        }
         match (id, request.verb) {
             (None, Verb::Sink) => {
                 let (exact, prefix) = (arg(request, "exact"), arg(request, "prefix"));
