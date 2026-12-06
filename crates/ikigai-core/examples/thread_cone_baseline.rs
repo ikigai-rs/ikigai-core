@@ -7,7 +7,8 @@
 //! cargo run --release -p ikigai-core --example thread_cone_baseline
 //! ```
 //!
-//! Four tables:
+//! Pass `-- cut-cost` to run only the fixed/per-entry cut benchmark (ledger #4765),
+//! described in `docs/design/cut-cost.md`. The default run keeps the original four tables:
 //!
 //! - **chain, by depth**: a chain of stored levels (`urn:chain:{n}` sources `n - 1`), the cache
 //!   bounded at 4,096 entries so the whole chain up to 4,096 levels stays resident. A hit at the
@@ -489,6 +490,163 @@ fn race_check() {
     println!();
 }
 
+const CUT_THREAD: &str = "urn:cut-cost:shared";
+const CUT_BATCHES: usize = 7;
+const CUTS_PER_BATCH: u32 = 32;
+
+fn cut_cost_space() -> EndpointSpace {
+    // Each branch is a chain. Its leaf declares the common thread, and each level
+    // above it inherits that dependency by sourcing its child.
+    let control = AsyncFnEndpoint::new("unrelated control", |_| {
+        Box::pin(async { Ok(answer(None)) })
+    });
+    let level = AsyncFnEndpoint::new("cut cost level", |inv| {
+        let (branch, level) = (binding(inv, "branch"), binding(inv, "level"));
+        Box::pin(async move {
+            if level == 1 {
+                Ok(answer(Some(CUT_THREAD.to_owned())))
+            } else {
+                inv.source(&iri(&format!("urn:cut-cost:{branch}:{}", level - 1)))
+                    .await?;
+                Ok(answer(None))
+            }
+        })
+    });
+    let space = EndpointSpace::new().bind(ikigai_core::Exact::new("urn:cut-cost:control"), control);
+    bind(space, "urn:cut-cost:{branch}:{level}", level)
+}
+
+/// The median of batch means, in microseconds. Setup and assertions are untimed.
+fn cut_sample(mut sample: impl FnMut() -> Duration) -> f64 {
+    for _ in 0..CUTS_PER_BATCH {
+        sample();
+    }
+    let mut means: [f64; CUT_BATCHES] = std::array::from_fn(|_| {
+        let elapsed: Duration = (0..CUTS_PER_BATCH).map(|_| sample()).sum();
+        elapsed.as_secs_f64() * 1e6 / f64::from(CUTS_PER_BATCH)
+    });
+    means.sort_by(f64::total_cmp);
+    means[CUT_BATCHES / 2]
+}
+
+fn cut_point(depth: usize, entries: usize) -> f64 {
+    assert_eq!(entries % depth, 0);
+    let kernel = kernel(cut_cost_space(), entries + 1);
+    let cap = Capability::root();
+    let control = Request::new(Verb::Source, iri("urn:cut-cost:control"));
+    block_on(kernel.issue(control.clone(), &cap)).expect("the unrelated control entry");
+    let requests: Vec<_> = (0..entries / depth)
+        .flat_map(|branch| {
+            (1..=depth).map(move |level| {
+                Request::new(Verb::Source, iri(&format!("urn:cut-cost:{branch}:{level}")))
+            })
+        })
+        .collect();
+    // Start after the cut log reaches capacity so its allocations do not depend
+    // on where a sample happens to fall in the log's growth.
+    for _ in 0..4_096 {
+        kernel.cut(CUT_THREAD);
+    }
+
+    let cone_on = cone();
+    cut_sample(|| {
+        for (i, request) in requests.iter().enumerate() {
+            let fresh = block_on(kernel.issue(request.clone(), &cap)).expect("a tree entry");
+            let level = i % depth + 1;
+            assert_eq!(fresh.cone_shape(), cone_on.then_some((level, level - 1)));
+            assert!(
+                kernel.is_cached(request, &cap),
+                "tree entry must be usable before cut"
+            );
+        }
+        assert_eq!(kernel.cache_len(), entries + 1);
+        let started = Instant::now();
+        kernel.cut(CUT_THREAD);
+        let elapsed = started.elapsed();
+        // Cuts invalidate entries lazily, rather than removing the resident rows.
+        assert_eq!(kernel.cache_len(), entries + 1);
+        for request in &requests {
+            assert!(
+                !kernel.is_cached(request, &cap),
+                "tree entry must be unusable after cut"
+            );
+        }
+        assert!(
+            kernel.is_cached(&control, &cap),
+            "unrelated entry must survive cut"
+        );
+        elapsed
+    })
+}
+
+fn cheap_evaluation() -> f64 {
+    let kernel = kernel(cut_cost_space(), 1);
+    let request = Request::new(Verb::Source, iri("urn:cut-cost:0:1"));
+    let cap = Capability::root();
+    // Prime routing and admission so this measures reevaluating a stale entry.
+    block_on(kernel.issue(request.clone(), &cap)).expect("the cheap endpoint");
+    cut_sample(|| {
+        kernel.cut(CUT_THREAD);
+        assert!(!kernel.is_cached(&request, &cap));
+        let request = request.clone();
+        let started = Instant::now();
+        let result = block_on(kernel.issue(request, &cap));
+        let elapsed = started.elapsed();
+        std::hint::black_box(result.expect("the cheap endpoint"));
+        elapsed
+    })
+}
+
+/// Least-squares fit of cut time in microseconds against entries invalidated.
+fn fit_cut(points: &[(f64, f64)]) -> (f64, f64) {
+    let count = points.len() as f64;
+    let mean_x = points.iter().map(|p| p.0).sum::<f64>() / count;
+    let mean_y = points.iter().map(|p| p.1).sum::<f64>() / count;
+    let slope = points
+        .iter()
+        .map(|(x, y)| (x - mean_x) * (y - mean_y))
+        .sum::<f64>()
+        / points
+            .iter()
+            .map(|(x, _)| (x - mean_x).powi(2))
+            .sum::<f64>();
+    (mean_y - slope * mean_x, slope)
+}
+
+fn cut_cost() {
+    let fresh = cheap_evaluation();
+    println!(
+        "### Cut cost without listeners (cone {})",
+        if cone() { "on" } else { "off" }
+    );
+    println!("Fresh evaluation of the cheap endpoint: {fresh:.4} µs.\n");
+    println!("| Depth | Entries invalidated | Cut time (µs) |");
+    println!("| ---: | ---: | ---: |");
+    let mut fits = Vec::new();
+    let empty = cut_point(1, 0);
+    for depth in [1, 3, 6] {
+        println!("| {depth} | 0 | {empty:.4} |");
+        let points = [12, 24, 48, 96, 192, 384].map(|entries| {
+            let time = cut_point(depth, entries);
+            println!("| {depth} | {entries} | {time:.4} |");
+            (entries as f64, time)
+        });
+        fits.push((depth, fit_cut(&points)));
+    }
+
+    println!(
+        "\n| Depth | Fixed cost (µs) | Cost per entry (µs) | Fixed / fresh | Per entry / fresh |"
+    );
+    println!("| ---: | ---: | ---: | ---: | ---: |");
+    for (depth, (fixed, per_entry)) in fits {
+        println!(
+            "| {depth} | {fixed:.4} | {per_entry:.6} | {:.4} | {:.6} |",
+            fixed / fresh,
+            per_entry / fresh,
+        );
+    }
+}
+
 /// Whether the cone decides validity (ledger #4681, Step 4): set `IKIGAI_CONE=1` to measure
 /// with the switch on; unset, today's path, as on main.
 fn cone() -> bool {
@@ -509,6 +667,10 @@ fn main() {
     }
     if let Some(n) = cut_retries() {
         println!("validate at the top ON: with_cut_retries({n}) (IKIGAI_CUT_RETRIES)\n");
+    }
+    if std::env::args().nth(1).as_deref() == Some("cut-cost") {
+        cut_cost();
+        return;
     }
     let worker = std::thread::Builder::new()
         .stack_size(5_000 * STACK_PER_LEVEL)
