@@ -588,13 +588,20 @@ impl Scope {
     /// host corridors, unchanged and whole; then `path`; then the confined
     /// corridors and the root, as they were. Only the level stack changes on the
     /// way down; everything a host or a confinement put on the chain is kept.
+    /// Consecutive copies of the same level form one scope frame.
     ///
     /// An endpoint found outside every level gets this chain with its level stack
     /// emptied — for a chain a host built, which has none, that is this very chain,
     /// returned without an allocation. That is the backward-compatibility property:
     /// a kernel with no `Level` in it hands every endpoint exactly the chain it
     /// handed it before levels existed.
-    pub(crate) fn descend(&self, path: LevelPath) -> Scope {
+    pub(crate) fn descend(&self, mut path: LevelPath) -> Scope {
+        // A self-delegating rewrite can report the same level twice. An
+        // endpoint can only issue into its scope, and repeating a level does
+        // not change the bindings those requests find. Normalize the scope
+        // before fingerprinting so chain introspection agrees with the key.
+        // The original found path on Resolved remains available for tracing.
+        path.0.dedup_by(|a, b| Arc::ptr_eq(a, b));
         let current = self.chain.as_ref().map(|chain| &chain.levels);
         if current.map_or(path.is_empty(), |levels| levels.same_as(&path)) {
             return self.clone();
@@ -687,7 +694,8 @@ impl Scope {
     /// key. Otherwise BLAKE3 over whether the root is present and each corridor's
     /// identity in chain order — the **whole** chain, not the corridors actually
     /// consulted, which is sound and over-partitioned (two chains differing only
-    /// in a corridor neither request touched do not share).
+    /// in a corridor neither request touched do not share). Consecutive copies
+    /// of the same level contribute just once.
     pub fn fingerprint(&self) -> u64 {
         self.chain.as_ref().map_or(0, |chain| chain.fingerprint)
     }
@@ -2551,6 +2559,25 @@ mod tests {
     use super::*;
     use crate::builtins;
     use crate::grammar::{Exact, UriTemplate};
+
+    #[test]
+    fn scope_fingerprint_skips_only_adjacent_copies_of_the_same_level() {
+        let level = |name| Level::new(Iri::parse(name).unwrap(), Arc::new(EndpointSpace::new()));
+        let m = level("urn:level:m").core;
+        let n = level("urn:level:n").core;
+        let other_m = level("urn:level:m").core;
+        let fingerprint = |levels| Scope::empty().descend(LevelPath(levels)).fingerprint();
+
+        assert_eq!(
+            fingerprint(vec![m.clone(), m.clone(), n.clone(), n.clone(), m.clone()]),
+            fingerprint(vec![m.clone(), n.clone(), m.clone()]),
+        );
+        assert_ne!(
+            fingerprint(vec![m.clone(), n.clone(), m.clone()]),
+            fingerprint(vec![m.clone(), n]),
+        );
+        assert_ne!(fingerprint(vec![m.clone(), other_m]), fingerprint(vec![m]),);
+    }
 
     #[test]
     fn endpoint_space_enumerates_its_bindings() {
