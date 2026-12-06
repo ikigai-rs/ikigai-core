@@ -57,8 +57,14 @@
 //!
 //! # Lifetime
 //!
-//! A listener leaves only through `delete`. The registry lives in the [`Kernel`] value
-//! and is not persisted: when the kernel is dropped or the process restarts, every
+//! A listener leaves through `delete`, or is reclaimed: a revoked one at the next
+//! create, and on a kernel with a [`Clock`](crate::Clock) ([`Kernel::with_clock`]) a
+//! live one not drained for [`LISTENER_IDLE_SECS`] seconds (a wait in progress counts as
+//! use). The kernel has no clock of its own, so a kernel with none reclaims nothing by
+//! idleness. A reclaimed listener's id is refused as unknown. `source
+//! urn:kernel:listener` lists the caller's own listener IRIs, one per line, so a caller
+//! that lost them can delete them. The registry lives in the [`Kernel`] value and is not
+//! persisted: when the kernel is dropped or the process restarts, every
 //! listener is gone, and a drain of an old id is refused as unknown. The caller then
 //! creates a new listener and re-reads everything the old one covered.
 //!
@@ -71,8 +77,9 @@
 //!
 //! # Bounds
 //!
-//! At most [`LISTENERS_PER_CAPABILITY`] listeners per capability, and a wait of at most
-//! [`MAX_LISTENER_WAIT_SECS`] seconds; past either the request is refused with a
+//! At most [`LISTENERS_PER_CAPABILITY`] listeners per scope set, [`MAX_LISTENERS`] in
+//! the whole kernel (every cut walks every listener), [`MAX_LISTENER_NAMES`] names per
+//! listener, and a wait of at most [`MAX_LISTENER_WAIT_SECS`] seconds; past either the request is refused with a
 //! sentence naming the bound. Each listener's queue is bounded as every
 //! [`CutListener`]'s is. A wait needs a host timer ([`Kernel::with_timer`]): a kernel
 //! with none refuses a non-zero `wait=` rather than block without a deadline.
@@ -103,6 +110,18 @@ pub const LISTENER_ID_PREFIX: &str = "urn:kernel:listener:id:";
 /// How many listeners one capability may hold at once.
 pub const LISTENERS_PER_CAPABILITY: usize = 16;
 
+/// How many listeners the whole kernel holds at once, over every capability. Every cut
+/// walks every registered listener, so this bounds what one cut costs.
+pub const MAX_LISTENERS: usize = 1024;
+
+/// How many thread names (`exact` plus `prefix`) one listener may name.
+pub const MAX_LISTENER_NAMES: usize = 64;
+
+/// How long a listener may go undrained before the kernel reclaims it, in seconds,
+/// read on the kernel's [`Clock`](crate::Clock). Longer than the longest wait, so a
+/// client that drains in a loop is never reclaimed.
+pub const LISTENER_IDLE_SECS: u64 = 600;
+
 /// The longest `wait=` a drain accepts, in seconds.
 pub const MAX_LISTENER_WAIT_SECS: u64 = 60;
 
@@ -122,6 +141,9 @@ struct Entry {
     listener: Option<Arc<CutListener>>,
     /// Whether a wait is in progress; one at a time.
     waiting: bool,
+    /// When it was created or last drained, in milliseconds on the kernel's clock;
+    /// `None` on a kernel with no clock, which reclaims nothing by idleness.
+    used: Option<u64>,
 }
 
 /// The kernel's listener resources, by id.
@@ -156,8 +178,33 @@ impl ListenerRegistry {
         format!("{n:x}-{:016x}", self.hasher.hash_one(n))
     }
 
-    fn create(&self, listener: CutListener, creator: u64) -> Result<String> {
+    /// Reclaim what no one can use: a revoked listener at once, and a live one that has
+    /// not been drained for [`LISTENER_IDLE_SECS`] (only on a kernel with a clock).
+    fn reclaim(entries: &mut BTreeMap<String, Entry>, now: Option<u64>) {
+        let idle_ms = LISTENER_IDLE_SECS * 1000;
+        entries.retain(|_, e| {
+            let idle = matches!((now, e.used), (Some(now), Some(used))
+                if !e.waiting && now.saturating_sub(used) >= idle_ms);
+            let keep = e.listener.is_some() && !idle;
+            if !keep {
+                if let Some(listener) = &e.listener {
+                    listener.close();
+                }
+            }
+            keep
+        });
+    }
+
+    fn create(&self, listener: CutListener, creator: u64, now: Option<u64>) -> Result<String> {
         let mut entries = self.entries.lock().expect("listener registry");
+        Self::reclaim(&mut entries, now);
+        if entries.len() >= MAX_LISTENERS {
+            return Err(Error::Refused(format!(
+                "this kernel already holds {} listeners, the most it holds at once \
+                 ({MAX_LISTENERS}); delete one, or wait for an idle one to be reclaimed",
+                entries.len()
+            )));
+        }
         let held = entries.values().filter(|e| e.creator == creator).count();
         if held >= LISTENERS_PER_CAPABILITY {
             return Err(Error::Refused(format!(
@@ -173,6 +220,7 @@ impl ListenerRegistry {
                 creator,
                 listener: Some(Arc::new(listener)),
                 waiting: false,
+                used: now,
             },
         );
         Ok(id)
@@ -180,15 +228,28 @@ impl ListenerRegistry {
 
     /// The caller's live listener, rechecked: refused when the id is unknown, another
     /// capability's, or revoked.
-    fn check(&self, id: &str, caller: u64) -> Result<Arc<CutListener>> {
-        let entries = self.entries.lock().expect("listener registry");
-        match entries.get(id) {
+    fn check(&self, id: &str, caller: u64, now: Option<u64>) -> Result<Arc<CutListener>> {
+        let mut entries = self.entries.lock().expect("listener registry");
+        match entries.get_mut(id) {
             Some(entry) if entry.creator == caller => match &entry.listener {
-                Some(listener) => Ok(listener.clone()),
+                Some(listener) => {
+                    entry.used = now;
+                    Ok(listener.clone())
+                }
                 None => Err(Error::Denied(REVOKED.into())),
             },
             _ => Err(Error::Denied(NOT_YOURS.into())),
         }
+    }
+
+    /// The caller's live listener ids, in id order.
+    fn list(&self, caller: u64) -> Vec<String> {
+        let entries = self.entries.lock().expect("listener registry");
+        entries
+            .iter()
+            .filter(|(_, e)| e.creator == caller && e.listener.is_some())
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     fn set_waiting(&self, id: &str, waiting: bool) -> bool {
@@ -330,6 +391,7 @@ impl Kernel {
         }
         let caller = capability_key(capability);
         let registry = self.listener_registry();
+        let now = || self.clock().map(|clock| clock.now().0);
         let id = match op.strip_prefix("listener:id:") {
             Some(id) if is_listener_id(id) => Some(id),
             Some(_) => {
@@ -347,24 +409,39 @@ impl Kernel {
         match (id, request.verb) {
             (None, Verb::Sink) => {
                 let (exact, prefix) = (arg(request, "exact"), arg(request, "prefix"));
+                let count = names(exact).count() + names(prefix).count();
+                if count > MAX_LISTENER_NAMES {
+                    return Err(Error::InvalidArgument {
+                        name: "exact".to_string(),
+                        detail: format!(
+                            "a listener naming {count} threads names more than one listener \
+                             may ({MAX_LISTENER_NAMES}, exact and prefix together); use a \
+                             prefix, or more listeners"
+                        ),
+                    });
+                }
                 let mut spec = ListenSpec::new();
-                let mut any = false;
                 for name in names(exact) {
                     spec = spec.exact(name);
-                    any = true;
                 }
                 for name in names(prefix) {
                     spec = spec.prefix(name);
-                    any = true;
                 }
-                if !any {
+                if count == 0 {
                     return Err(Error::MissingArgument(
                         "exact or prefix: the threads the listener hears".to_string(),
                     ));
                 }
                 let listener = self.listen(spec, capability)?;
-                let id = registry.create(listener, caller)?;
+                let id = registry.create(listener, caller, now())?;
                 Ok(text(format!("{LISTENER_ID_PREFIX}{id}\n")))
+            }
+            (None, Verb::Source) => {
+                let mut body = String::new();
+                for id in registry.list(caller) {
+                    body.push_str(&format!("{LISTENER_ID_PREFIX}{id}\n"));
+                }
+                Ok(text(body))
             }
             (Some(id), Verb::Delete) => {
                 registry.delete(id, caller)?;
@@ -373,7 +450,7 @@ impl Kernel {
             (Some(id), Verb::Source) => {
                 let secs = wait_secs(request)?;
                 // Re-arm: the grant is checked before anything is taken.
-                let listener = registry.check(id, caller)?;
+                let listener = registry.check(id, caller, now())?;
                 let batch = listener.drain();
                 if !batch.is_empty() || secs == 0 {
                     return Ok(render(&batch));
@@ -403,7 +480,7 @@ impl Kernel {
                     }
                 };
                 // Wake: the grant is checked again before anything is disclosed.
-                let listener = registry.check(id, caller)?;
+                let listener = registry.check(id, caller, now())?;
                 let mut batch = woke;
                 let more = listener.drain();
                 batch.events.extend(more.events);

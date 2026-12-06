@@ -413,3 +413,105 @@ fn a_cut_during_the_re_read_is_not_heard_today() {
     // Only a re-read after the `cuts 0` deadline sees the current value.
     assert_eq!(read(&kernel, &mine), "3");
 }
+
+fn list(kernel: &Kernel, cap: &Capability) -> Vec<String> {
+    issue(
+        kernel,
+        Request::new(Verb::Source, iri("urn:kernel:listener")),
+        cap,
+    )
+    .unwrap()
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+#[test]
+fn the_kernel_holds_a_bounded_number_of_listeners_in_all() {
+    let kernel = kernel();
+    let per = LISTENERS_PER_CAPABILITY;
+    for n in 0..ikigai_core::MAX_LISTENERS / per {
+        let cap = Capability::scoped([CAP_LISTEN.to_string(), format!("urn:cap:example:{n}")]);
+        for _ in 0..per {
+            create(&kernel, &cap).unwrap();
+        }
+    }
+    let error = create(&kernel, &reader()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("({})", ikigai_core::MAX_LISTENERS)),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_listener_names_a_bounded_number_of_threads() {
+    let kernel = kernel();
+    let max = ikigai_core::MAX_LISTENER_NAMES;
+    let names = |n: usize| {
+        (0..n)
+            .map(|i| format!("urn:example:t{i}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let sink = |exact: String, prefix: &str| {
+        let request = Request::new(Verb::Sink, iri("urn:kernel:listener"))
+            .with_arg("exact", ArgRef::Inline(exact.into_bytes()))
+            .with_arg("prefix", ArgRef::Inline(prefix.as_bytes().to_vec()));
+        issue(&kernel, request, &Capability::root())
+    };
+    assert!(sink(names(max - 1), "urn:example:p").is_ok());
+    let error = sink(names(max), "urn:example:p").unwrap_err();
+    assert!(error.to_string().contains(&format!("({max},")), "{error}");
+}
+
+/// A clock the test moves.
+struct TestClock(std::sync::atomic::AtomicU64);
+
+impl ikigai_core::Clock for TestClock {
+    fn now(&self) -> ikigai_core::Time {
+        ikigai_core::Time::from_millis(self.0.load(Ordering::SeqCst))
+    }
+}
+
+#[test]
+fn an_idle_listener_and_a_revoked_one_are_reclaimed() {
+    let clock = Arc::new(TestClock(1_000_000.into()));
+    let kernel = Kernel::new(Arc::new(EndpointSpace::new())).with_clock(clock.clone());
+    let root = Capability::root();
+    let made: Vec<String> = (0..LISTENERS_PER_CAPABILITY)
+        .map(|_| create(&kernel, &root).unwrap())
+        .collect();
+    assert!(create(&kernel, &root).is_err());
+    // Drained listeners stay; undrained ones are reclaimed after the idle time.
+    clock.0.fetch_add(
+        (ikigai_core::LISTENER_IDLE_SECS - 1) * 1000,
+        Ordering::SeqCst,
+    );
+    drain(&kernel, &made[0], 0, &root).unwrap();
+    clock.0.fetch_add(1000, Ordering::SeqCst);
+    let fresh = create(&kernel, &root).unwrap();
+    let mut expected = vec![made[0].clone(), fresh.clone()];
+    expected.sort();
+    assert_eq!(list(&kernel, &root), expected);
+    let error = drain(&kernel, &made[1], 0, &root).unwrap_err();
+    assert!(error.to_string().contains("not a bearer token"), "{error}");
+    // Revoked: after revocation a holder who never saw the ids can create again.
+    while list(&kernel, &root).len() < LISTENERS_PER_CAPABILITY {
+        create(&kernel, &root).unwrap();
+    }
+    assert!(create(&kernel, &root).is_err());
+    kernel.revoke_listeners(&root);
+    assert!(create(&kernel, &root).is_ok());
+    assert_eq!(list(&kernel, &root).len(), 1);
+}
+
+#[test]
+fn a_caller_lists_only_its_own_listeners() {
+    let kernel = kernel();
+    let mine = reader();
+    let listener = create(&kernel, &mine).unwrap();
+    create(&kernel, &Capability::root()).unwrap();
+    assert_eq!(list(&kernel, &mine), [listener]);
+}

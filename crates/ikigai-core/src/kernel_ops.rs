@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::describe::{ArgSpec, Description, InputGroup, ListSeparator};
+use crate::describe::{ActionSpec, ArgSpec, Description, InputGroup, ListSeparator};
 use crate::endpoint::{Endpoint, Invocation};
 use crate::error::{Error, Result};
 use crate::grammar::Bindings;
@@ -236,39 +236,51 @@ fn catalog() -> Description {
         .output(TEXT_TURTLE)
 }
 
-/// The description of `urn:kernel:listener` — create a listener resource.
+/// The description of `urn:kernel:listener` — create and list listener resources.
 fn listener() -> Description {
     Description::new("kernel-listener")
         .title("Listeners")
         .summary(
             "Wait for a change instead of polling. Sink creates a listener for the threads named \
              by exact= and prefix= (comma- or space-separated) and answers its IRI, \
-             urn:kernel:listener:id:{id}. A listener hears what its creator's capability may hear: root every matching cut, \
-             any other capability only cuts of threads its own cached reads rest on. At most \
-             16 listeners per capability.",
+             urn:kernel:listener:id:{id}. A listener hears what its creator's capability may \
+             hear: root every matching cut, any other capability only cuts of threads its own \
+             cached reads rest on. At most 16 listeners per scope set, 1024 in the kernel and \
+             64 names per listener; one not drained for 600 seconds is reclaimed on a kernel \
+             with a clock. Source lists the caller's own listener IRIs, one per line.",
         )
-        .verb(Verb::Sink)
+        .action(
+            ActionSpec::new(Verb::Source)
+                .summary("list the caller's own listener IRIs, one per line")
+                .requires(crate::listen::CAP_LISTEN)
+                .output(TEXT_PLAIN_UTF8),
+        )
+        .action(
+            ActionSpec::new(Verb::Sink)
+                .summary("create a listener and answer its IRI")
+                .requires(crate::listen::CAP_LISTEN)
+                .input(
+                    ArgSpec::new("exact")
+                        .summary("thread names to hear exactly, comma- or space-separated")
+                        .optional()
+                        .list(ListSeparator::CommaOrWhitespace),
+                )
+                .input(
+                    ArgSpec::new("prefix")
+                        .summary("thread-name prefixes to hear, comma- or space-separated")
+                        .optional()
+                        .list(ListSeparator::CommaOrWhitespace),
+                )
+                .input(
+                    ArgSpec::new("content")
+                        .summary("ignored when blank")
+                        .optional(),
+                )
+                .group(InputGroup::at_least_one(["exact", "prefix"]))
+                .output(TEXT_PLAIN_UTF8),
+        )
         .verb(Verb::Meta)
         .requires(crate::listen::CAP_LISTEN)
-        .input(
-            ArgSpec::new("exact")
-                .summary("thread names to hear exactly, comma- or space-separated")
-                .optional()
-                .list(ListSeparator::CommaOrWhitespace),
-        )
-        .input(
-            ArgSpec::new("prefix")
-                .summary("thread-name prefixes to hear, comma- or space-separated")
-                .optional()
-                .list(ListSeparator::CommaOrWhitespace),
-        )
-        .input(
-            ArgSpec::new("content")
-                .summary("ignored when blank")
-                .optional(),
-        )
-        .group(InputGroup::at_least_one(["exact", "prefix"]))
-        .output(TEXT_PLAIN_UTF8)
 }
 
 /// The description of `urn:kernel:listener:id:{id}` — drain or delete one listener.
