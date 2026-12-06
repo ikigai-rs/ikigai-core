@@ -4,6 +4,10 @@
 
 ### Added
 
+- `urn:kernel:uncached` now offers a live Turtle face for the bounded uncached
+  computation log and its cached failure footer (ledger #4782). The text face
+  is unchanged. This is a patch-level addition.
+
 - The `decaying-cost-aware` cache policy is opt-in; `half_life_requests` is
   positive, defaults to 4096, and can be set per partition. All defaults remain
   unchanged (ledger #4764). This is a patch-level addition.

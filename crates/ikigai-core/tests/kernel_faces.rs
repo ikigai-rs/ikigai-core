@@ -17,7 +17,6 @@ impl MetaRenderer for TurtleRenderer {
 const SINGLE: &[(&str, Verb, &str)] = &[
     ("aliases", Verb::Source, "text/plain"),
     ("cached", Verb::Source, "text/plain"),
-    ("uncached", Verb::Source, "text/plain"),
     ("cut", Verb::Sink, "text/plain"),
     ("catalog", Verb::Source, "text/turtle"),
     ("topology", Verb::Source, "text/turtle"),
@@ -101,6 +100,7 @@ fn two_face_operations_refuse_unsupported_as() {
         "explain",
         "scheduler",
         "threads",
+        "uncached",
     ] {
         let result = block_on(kernel.issue(
             request(op, Verb::Source, Some("application/json")),
@@ -163,4 +163,15 @@ fn single_face_validation_preserves_capability_gates() {
             "{op}"
         );
     }
+}
+
+#[test]
+fn uncached_accepts_turtle() {
+    let kernel = Kernel::new(Arc::new(EndpointSpace::new()));
+    let reply = block_on(kernel.issue(
+        request("uncached", Verb::Source, Some("text/turtle")),
+        &Capability::root(),
+    ))
+    .unwrap();
+    assert_eq!(reply.repr_type.media_type, "text/turtle");
 }

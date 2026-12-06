@@ -12,6 +12,7 @@
     "BlindedPrincipal": "ik:BlindedPrincipal",
     "Brief": "ik:Brief",
     "CacheEntry": "ik:CacheEntry",
+    "CachedFailure": "ik:CachedFailure",
     "Chain": "ik:Chain",
     "Collaboration": "ik:Collaboration",
     "Confine": "ik:Confine",
@@ -71,6 +72,7 @@
     "Step": "ik:Step",
     "Symlink": "ik:Symlink",
     "Transreptor": "ik:Transreptor",
+    "UncachedEntry": "ik:UncachedEntry",
     "about": {
       "@id": "ik:about",
       "@type": "@id"
@@ -158,6 +160,10 @@
     },
     "cachedPercent": {
       "@id": "ik:cachedPercent",
+      "@type": "xsd:nonNegativeInteger"
+    },
+    "cachedUntilMillis": {
+      "@id": "ik:cachedUntilMillis",
       "@type": "xsd:nonNegativeInteger"
     },
     "calendar": "ik:calendar",
@@ -488,6 +494,10 @@
       "@id": "ik:offeredItems",
       "@type": "xsd:integer"
     },
+    "omittedDependencyCount": {
+      "@id": "ik:omittedDependencyCount",
+      "@type": "xsd:nonNegativeInteger"
+    },
     "oneOf": "ik:oneOf",
     "opaque": {
       "@id": "ik:opaque",
@@ -786,10 +796,15 @@
       "@id": "ik:uncachedCallCount",
       "@type": "xsd:nonNegativeInteger"
     },
+    "uncachedDependency": {
+      "@id": "ik:uncachedDependency",
+      "@type": "@id"
+    },
     "uncachedMillis": {
       "@id": "ik:uncachedMillis",
       "@type": "xsd:nonNegativeInteger"
     },
+    "uncachedReason": "ik:uncachedReason",
     "underlineLinks": {
       "@id": "ik:underlineLinks",
       "@type": "xsd:boolean"
