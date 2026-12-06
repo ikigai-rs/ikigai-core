@@ -27,7 +27,7 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   message that names the inputs it is about (for example, which of a group is required, and what
   was given).
 - **The kernel's text faces**: the `text/plain` answers of `urn:kernel:aliases`, `cached`,
-  `uncached`, `cut`, `threads`, `explain`, `listener` (`cuts N`, `dropped N`, then one `cut {sequence} {thread}` line per cut, since 2026-12-06) and the dynamic space's status (`src/kernel_ops.rs`,
+  `uncached`, `cut`, `threads`, `explain`, `listener` (a list of listener IRIs, or `cuts N`, `dropped N`, then one `cut {sequence} {thread}` line per cut, since 2026-12-06) and the dynamic space's status (`src/kernel_ops.rs`,
   `src/explain.rs`, `src/uncached.rs`, `src/dynamic.rs`): plain lines, some laid out as a
   label column and a value column.
 - **A host's practices, as text**: the `text/plain` face of `ikigai_vocab::practices::to_text`
@@ -55,7 +55,7 @@ that remain blocked:
 - An error names what it is about: a missing or invalid argument by its name, an unresolved
   target and a depth refusal by the IRI, a retry that gave up by its attempts and its time in
   milliseconds (since 2026-11-10). The first words say the kind of failure in words (`denied:`,
-  `not found:`, `gone:`, `conflict:`, `timeout:`, `gave up`), never a code alone.
+  `not found:`, `gone:`, `conflict:`, `timeout:`, `refused:`, `gave up`), never a code alone.
 - A kernel operation asked for a face it does not serve refuses with a sentence that names the
   face it was asked for, the operation, and the faces it does serve.
 - Keep built-in messages and `text/plain` faces readable without color, terminal escapes or

@@ -240,15 +240,17 @@ fn catalog() -> Description {
 fn listener() -> Description {
     Description::new("kernel-listener")
         .title("Listeners")
-        .summary(
+        .summary(format!(
             "Wait for a change instead of polling. Sink creates a listener for the threads named \
              by exact= and prefix= (comma- or space-separated) and answers its IRI, \
-             urn:kernel:listener:id:{id}. A listener hears what its creator's capability may \
+             urn:kernel:listener:id:{{id}}. A listener hears what its creator's capability may \
              hear: root every matching cut, any other capability only cuts of threads its own \
-             cached reads rest on. At most 16 listeners per scope set, 1024 in the kernel and \
-             64 names per listener; one not drained for 600 seconds is reclaimed on a kernel \
-             with a clock. Source lists the caller's own listener IRIs, one per line.",
-        )
+             cached reads rest on. At most {} listeners per scope set, {} in the kernel and \
+             {} names per listener; one not drained for {} seconds is reclaimed at the next \
+             create on a kernel with a clock. Source lists the caller's own listener IRIs, one per line.",
+            crate::listener::LISTENERS_PER_CAPABILITY, crate::listener::MAX_LISTENERS,
+            crate::listener::MAX_LISTENER_NAMES, crate::listener::LISTENER_IDLE_SECS,
+        ))
         .action(
             ActionSpec::new(Verb::Source)
                 .summary("list the caller's own listener IRIs, one per line")

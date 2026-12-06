@@ -437,10 +437,21 @@ fn the_kernel_holds_a_bounded_number_of_listeners_in_all() {
         }
     }
     let error = create(&kernel, &reader()).unwrap_err();
+    assert!(matches!(error, Error::Refused(_)), "{error}");
     assert!(
         error
             .to_string()
             .contains(&format!("({})", ikigai_core::MAX_LISTENERS)),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("delete one"), "{error}");
+    let full = Capability::scoped([CAP_LISTEN.to_string(), "urn:cap:example:0".to_string()]);
+    let error = create(&kernel, &full).unwrap_err();
+    assert!(error.to_string().contains("scope set"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("({LISTENERS_PER_CAPABILITY})")),
         "{error}"
     );
 }
@@ -461,6 +472,10 @@ fn a_listener_names_a_bounded_number_of_threads() {
             .with_arg("prefix", ArgRef::Inline(prefix.as_bytes().to_vec()));
         issue(&kernel, request, &Capability::root())
     };
+    let prefix_only = Request::new(Verb::Sink, iri("urn:kernel:listener"))
+        .with_arg("prefix", ArgRef::Inline(names(max + 1).into_bytes()));
+    let error = issue(&kernel, prefix_only, &Capability::root()).unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument { name, .. } if name == "prefix"));
     assert!(sink(names(max - 1), "urn:example:p").is_ok());
     let error = sink(names(max), "urn:example:p").unwrap_err();
     assert!(error.to_string().contains(&format!("({max},")), "{error}");
@@ -514,4 +529,99 @@ fn a_caller_lists_only_its_own_listeners() {
     let listener = create(&kernel, &mine).unwrap();
     create(&kernel, &Capability::root()).unwrap();
     assert_eq!(list(&kernel, &mine), [listener]);
+}
+
+#[test]
+fn long_thread_names_are_refused_and_name_the_supplied_argument() {
+    let kernel = kernel();
+    let request = Request::new(Verb::Sink, iri("urn:kernel:listener"))
+        .with_arg("prefix", ArgRef::Inline(vec![b'a'; 1_000_000]));
+    let error = issue(&kernel, request, &Capability::root()).unwrap_err();
+    assert!(
+        matches!(&error, Error::InvalidArgument { name, .. } if name == "prefix"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("4096"), "{error}");
+}
+
+#[test]
+fn parked_wait_survives_idle_reclamation() {
+    use std::future::Future;
+    use std::task::{Context, Poll};
+    let clock = Arc::new(TestClock(1_000_000.into()));
+    let kernel = Kernel::new(Arc::new(EndpointSpace::new()))
+        .with_clock(clock.clone())
+        .with_timer(Arc::new(ThreadTimer));
+    let root = Capability::root();
+    let listener = create(&kernel, &root).unwrap();
+    let request =
+        Request::new(Verb::Source, iri(&listener)).with_arg("wait", ArgRef::Inline(b"60".to_vec()));
+    let mut wait = Box::pin(kernel.issue(request, &root));
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(wait.as_mut().poll(&mut cx), Poll::Pending));
+    clock
+        .0
+        .fetch_add(ikigai_core::LISTENER_IDLE_SECS * 1000, Ordering::SeqCst);
+    create(&kernel, &root).unwrap();
+    kernel.cut(CELL);
+    let result = block_on(wait).unwrap();
+    assert!(String::from_utf8(result.bytes)
+        .unwrap()
+        .starts_with("cuts 1\n"));
+}
+
+#[test]
+fn list_omits_revoked_listeners_and_is_uncacheable() {
+    let kernel = kernel();
+    let root = Capability::root();
+    let listener = create(&kernel, &root).unwrap();
+    let request = || Request::new(Verb::Source, iri("urn:kernel:listener"));
+    let result = block_on(kernel.issue(request(), &root)).unwrap();
+    assert_eq!(result.expiry, ikigai_core::Expiry::Always);
+    assert!(String::from_utf8(result.bytes).unwrap().contains(&listener));
+    kernel.revoke_listeners(&root);
+    assert!(list(&kernel, &root).is_empty());
+}
+
+#[test]
+fn idle_interval_exceeds_maximum_wait() {
+    assert!(
+        std::hint::black_box(ikigai_core::LISTENER_IDLE_SECS) > ikigai_core::MAX_LISTENER_WAIT_SECS
+    );
+}
+
+#[test]
+fn documented_limits_match_the_constants() {
+    let changelog = include_str!("../../../CHANGELOG.md");
+    struct SummaryRenderer;
+    impl ikigai_core::MetaRenderer for SummaryRenderer {
+        fn render(
+            &self,
+            description: &ikigai_core::Description,
+            _: &ReprType,
+        ) -> ikigai_core::Result<Representation> {
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                description.summary.as_bytes().to_vec(),
+            ))
+        }
+    }
+    let kernel =
+        Kernel::with_meta_renderer(Arc::new(EndpointSpace::new()), Arc::new(SummaryRenderer));
+    let meta = issue(
+        &kernel,
+        Request::new(Verb::Meta, iri("urn:kernel:listener")),
+        &Capability::root(),
+    )
+    .unwrap();
+    for n in [
+        LISTENERS_PER_CAPABILITY as u64,
+        ikigai_core::MAX_LISTENERS as u64,
+        ikigai_core::MAX_LISTENER_NAMES as u64,
+        ikigai_core::LISTENER_IDLE_SECS,
+    ] {
+        assert!(meta.contains(&n.to_string()), "Meta missing {n}: {meta}");
+        assert!(changelog.contains(&n.to_string()), "CHANGELOG missing {n}");
+    }
 }

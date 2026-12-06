@@ -31,8 +31,8 @@
 //! **The grant is rechecked at every drain**, each wake and each re-arm, never only at
 //! creation. A host that revokes a grant calls [`Kernel::revoke_listeners`]: every
 //! listener created under that scope set stops hearing at once, a wait in progress
-//! wakes and is refused, and so is every later drain, until the caller deletes the
-//! listener.
+//! wakes and is refused. Later drains are refused as revoked until a create reclaims
+//! the entry, after which its id is unknown.
 //!
 //! # Hearing, and the lost-change window
 //!
@@ -59,14 +59,24 @@
 //!
 //! A listener leaves through `delete`, or is reclaimed: a revoked one at the next
 //! create, and on a kernel with a [`Clock`](crate::Clock) ([`Kernel::with_clock`]) a
-//! live one not drained for [`LISTENER_IDLE_SECS`] seconds (a wait in progress counts as
-//! use). The kernel has no clock of its own, so a kernel with none reclaims nothing by
+//! live one not drained for [`LISTENER_IDLE_SECS`] seconds, at the next create (a wait
+//! in progress counts as use). The wall clock can step: a forward step can cause early
+//! reclaim, while a backward step can delay it. The kernel has no monotonic clock input. The kernel has no clock of its own, so a kernel with none reclaims nothing by
 //! idleness. A reclaimed listener's id is refused as unknown. `source
 //! urn:kernel:listener` lists the caller's own listener IRIs, one per line, so a caller
 //! that lost them can delete them. The registry lives in the [`Kernel`] value and is not
 //! persisted: when the kernel is dropped or the process restarts, every
 //! listener is gone, and a drain of an old id is refused as unknown. The caller then
 //! creates a new listener and re-reads everything the old one covered.
+//!
+//! A drain's start and wake count as use; listing does not. Revoked entries are dropped
+//! at anyone's next create; until then a drain says the grant was revoked, afterward it
+//! is unknown. Lists omit revoked entries and sort by id text, not creation order.
+//!
+//! The total bound is first come, with no share per caller. Attenuated scope sets can
+//! fill it, and revoking one exact set does not revoke its children. Without a clock,
+//! idle entries never leave; repeated drains can keep them alive with a clock. These
+//! limits and the idle interval are constants, not kernel options.
 //!
 //! # A wake is a hint, never proof
 //!
@@ -79,7 +89,7 @@
 //!
 //! At most [`LISTENERS_PER_CAPABILITY`] listeners per scope set, [`MAX_LISTENERS`] in
 //! the whole kernel (every cut walks every listener), [`MAX_LISTENER_NAMES`] names per
-//! listener, and a wait of at most [`MAX_LISTENER_WAIT_SECS`] seconds; past either the request is refused with a
+//! listener, at most [`MAX_LISTENER_NAME_LEN`] bytes per name, and a wait of at most [`MAX_LISTENER_WAIT_SECS`] seconds; past any bound the request is refused with a
 //! sentence naming the bound. Each listener's queue is bounded as every
 //! [`CutListener`]'s is. A wait needs a host timer ([`Kernel::with_timer`]): a kernel
 //! with none refuses a non-zero `wait=` rather than block without a deadline.
@@ -107,7 +117,7 @@ pub const LISTENER_NS: &str = "urn:kernel:listener";
 /// The prefix of one listener's IRI; the id follows it.
 pub const LISTENER_ID_PREFIX: &str = "urn:kernel:listener:id:";
 
-/// How many listeners one capability may hold at once.
+/// How many listeners one scope set may hold at once.
 pub const LISTENERS_PER_CAPABILITY: usize = 16;
 
 /// How many listeners the whole kernel holds at once, over every capability. Every cut
@@ -116,6 +126,9 @@ pub const MAX_LISTENERS: usize = 1024;
 
 /// How many thread names (`exact` plus `prefix`) one listener may name.
 pub const MAX_LISTENER_NAMES: usize = 64;
+
+/// Maximum length of one exact name or prefix, in bytes.
+pub const MAX_LISTENER_NAME_LEN: usize = 4096;
 
 /// How long a listener may go undrained before the kernel reclaims it, in seconds,
 /// read on the kernel's [`Clock`](crate::Clock). Longer than the longest wait, so a
@@ -198,18 +211,18 @@ impl ListenerRegistry {
     fn create(&self, listener: CutListener, creator: u64, now: Option<u64>) -> Result<String> {
         let mut entries = self.entries.lock().expect("listener registry");
         Self::reclaim(&mut entries, now);
-        if entries.len() >= MAX_LISTENERS {
-            return Err(Error::Refused(format!(
-                "this kernel already holds {} listeners, the most it holds at once \
-                 ({MAX_LISTENERS}); delete one, or wait for an idle one to be reclaimed",
-                entries.len()
-            )));
-        }
         let held = entries.values().filter(|e| e.creator == creator).count();
         if held >= LISTENERS_PER_CAPABILITY {
             return Err(Error::Refused(format!(
-                "this capability already holds {held} listeners, the most one capability may \
+                "this scope set already holds {held} listeners, the most one scope set may \
                  hold ({LISTENERS_PER_CAPABILITY}); delete one before creating another"
+            )));
+        }
+        if entries.len() >= MAX_LISTENERS {
+            return Err(Error::Refused(format!(
+                "this kernel already holds {} listeners, the most it holds at once \
+                 ({MAX_LISTENERS}); wait for an idle one to be reclaimed",
+                entries.len()
             )));
         }
         let id = self.mint();
@@ -366,7 +379,7 @@ fn wait_secs(request: &Request) -> Result<u64> {
 impl Kernel {
     /// Stop every listener resource created under `capability`'s scope set: each stops
     /// hearing at once, a wait in progress wakes and is refused, and every later drain
-    /// is refused until the caller deletes it. The scope set is what is compared, so
+    /// is refused as revoked until a create reclaims it, then as unknown. The scope set is what is compared, so
     /// this also stops the listeners of every other capability with an equal scope set
     /// (every root caller, two sessions of one role); see the module's "Authority". The host calls this when it revokes the grant behind
     /// `capability`; the kernel has no other way to learn that a capability value is no
@@ -412,13 +425,23 @@ impl Kernel {
                 let count = names(exact).count() + names(prefix).count();
                 if count > MAX_LISTENER_NAMES {
                     return Err(Error::InvalidArgument {
-                        name: "exact".to_string(),
+                        name: if exact.is_some() { "exact" } else { "prefix" }.to_string(),
                         detail: format!(
                             "a listener naming {count} threads names more than one listener \
                              may ({MAX_LISTENER_NAMES}, exact and prefix together); use a \
                              prefix, or more listeners"
                         ),
                     });
+                }
+                for (argument, value) in [("exact", exact), ("prefix", prefix)] {
+                    if names(value).any(|name| name.len() > MAX_LISTENER_NAME_LEN) {
+                        return Err(Error::InvalidArgument {
+                            name: argument.to_string(),
+                            detail: format!(
+                                "each listener name may have at most {MAX_LISTENER_NAME_LEN} bytes"
+                            ),
+                        });
+                    }
                 }
                 let mut spec = ListenSpec::new();
                 for name in names(exact) {
