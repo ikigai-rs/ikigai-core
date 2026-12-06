@@ -687,7 +687,8 @@ impl Scope {
     /// key. Otherwise BLAKE3 over whether the root is present and each corridor's
     /// identity in chain order — the **whole** chain, not the corridors actually
     /// consulted, which is sound and over-partitioned (two chains differing only
-    /// in a corridor neither request touched do not share).
+    /// in a corridor neither request touched do not share). Consecutive copies
+    /// of the same level contribute just once.
     pub fn fingerprint(&self) -> u64 {
         self.chain.as_ref().map_or(0, |chain| chain.fingerprint)
     }
@@ -1130,8 +1131,18 @@ impl Chain {
         if !self.levels.is_empty() {
             crate::hashing::feed_u8(&mut hasher, 3);
             hasher.update(&(self.confined as u64).to_le_bytes());
+            let mut previous = None;
             for level in &self.levels.0 {
+                // A self-delegating rewrite can report the same level twice.
+                // An endpoint can only issue into its scope, and repeating a
+                // level does not change which binding those requests find.
+                // Keep the found path intact and skip only adjacent copies of
+                // the same level, not distinct levels that claim the same name.
+                if previous.is_some_and(|prior| Arc::ptr_eq(prior, level)) {
+                    continue;
+                }
                 crate::hashing::feed_str(&mut hasher, level.name.as_str());
+                previous = Some(level);
             }
         }
         let digest = hasher.finalize();
@@ -2551,6 +2562,25 @@ mod tests {
     use super::*;
     use crate::builtins;
     use crate::grammar::{Exact, UriTemplate};
+
+    #[test]
+    fn scope_fingerprint_skips_only_adjacent_copies_of_the_same_level() {
+        let level = |name| Level::new(Iri::parse(name).unwrap(), Arc::new(EndpointSpace::new()));
+        let m = level("urn:level:m").core;
+        let n = level("urn:level:n").core;
+        let other_m = level("urn:level:m").core;
+        let fingerprint = |levels| Scope::empty().descend(LevelPath(levels)).fingerprint();
+
+        assert_eq!(
+            fingerprint(vec![m.clone(), m.clone(), n.clone(), n.clone(), m.clone()]),
+            fingerprint(vec![m.clone(), n.clone(), m.clone()]),
+        );
+        assert_ne!(
+            fingerprint(vec![m.clone(), n.clone(), m.clone()]),
+            fingerprint(vec![m.clone(), n]),
+        );
+        assert_ne!(fingerprint(vec![m.clone(), other_m]), fingerprint(vec![m]),);
+    }
 
     #[test]
     fn endpoint_space_enumerates_its_bindings() {
