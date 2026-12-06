@@ -12,10 +12,18 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::cache::{CacheBound, CachePolicy, CostAware, Fifo, Lru, Partitioned, ScanResistant};
+use crate::cache::{
+    CacheBound, CachePolicy, CostAware, DecayingCostAware, Fifo, Lru, Partitioned, ScanResistant,
+};
 
 /// The policies a config can name, in the order an error lists them.
-pub const CACHE_POLICIES: [&str; 4] = ["lru", "fifo", "cost-aware", "scan-resistant"];
+pub const CACHE_POLICIES: [&str; 5] = [
+    "lru",
+    "fifo",
+    "cost-aware",
+    "decaying-cost-aware",
+    "scan-resistant",
+];
 
 /// A host's `[cache]` table: which policy, over what bound, with which partitions.
 /// Every key is optional; an empty table is the default cache ([`Lru`] over
@@ -23,9 +31,10 @@ pub const CACHE_POLICIES: [&str; 4] = ["lru", "fifo", "cost-aware", "scan-resist
 ///
 /// ```toml
 /// [cache]
-/// policy = "scan-resistant"     # lru (the default) | fifo | cost-aware | scan-resistant
+/// policy = "scan-resistant"     # lru (the default) | fifo | cost-aware | decaying-cost-aware | scan-resistant
 /// max_entries = 16384           # the whole cache, partitions included
 /// max_bytes = 536870912         # 512 MiB
+/// # half_life_requests = 4096   # decaying-cost-aware only
 /// protected_percent = 80        # scan-resistant only
 ///
 /// [[cache.partition]]           # a budget of its own for every IRI under a prefix
@@ -62,6 +71,9 @@ pub struct CacheConfig {
     /// The share of the bound protected entries may hold, `1..=99`; `scan-resistant` only.
     #[serde(default)]
     pub protected_percent: Option<u64>,
+    /// Use-count half-life in cache lookups, `decaying-cost-aware` only.
+    #[serde(default)]
+    pub half_life_requests: Option<u64>,
     /// Budgets of their own for names under a prefix, taken out of the whole.
     #[serde(default, rename = "partition")]
     pub partitions: Vec<PartitionConfig>,
@@ -84,6 +96,9 @@ pub struct PartitionConfig {
     /// Its policy; by default the cache's own.
     #[serde(default)]
     pub policy: Option<String>,
+    /// Its half-life, `decaying-cost-aware` only; by default the cache's own.
+    #[serde(default)]
+    pub half_life_requests: Option<u64>,
     /// Its protected share, `scan-resistant` only; by default the cache's own.
     #[serde(default)]
     pub protected_percent: Option<u64>,
@@ -126,16 +141,29 @@ fn policy(
     name: &str,
     bound: CacheBound,
     protected_percent: Option<u64>,
+    half_life_requests: Option<u64>,
 ) -> Result<Arc<dyn CachePolicy>, CacheConfigError> {
     if protected_percent.is_some() && name != "scan-resistant" {
         return Err(CacheConfigError::new(format!(
             "{key}protected_percent is a scan-resistant setting, and the policy is \"{name}\""
         )));
     }
+    if half_life_requests.is_some() && name != "decaying-cost-aware" {
+        return Err(CacheConfigError::new(format!("{key}half_life_requests is a decaying-cost-aware setting, and the policy is \"{name}\"")));
+    }
+    if half_life_requests == Some(0) {
+        return Err(CacheConfigError::new(format!(
+            "{key}half_life_requests must be at least 1"
+        )));
+    }
     Ok(match name {
         "lru" => Arc::new(Lru::with_bound(bound)),
         "fifo" => Arc::new(Fifo::with_bound(bound)),
         "cost-aware" => Arc::new(CostAware::with_bound(bound)),
+        "decaying-cost-aware" => Arc::new(DecayingCostAware::new(
+            bound,
+            half_life_requests.unwrap_or(DecayingCostAware::DEFAULT_HALF_LIFE),
+        )),
         "scan-resistant" => {
             let mut policy = ScanResistant::with_bound(bound);
             if let Some(percent) = protected_percent {
@@ -181,10 +209,22 @@ impl CacheConfig {
         );
         let name = self.policy.as_deref().unwrap_or("lru");
         if self.partitions.is_empty() {
-            return policy("", name, total, self.protected_percent);
+            return policy(
+                "",
+                name,
+                total,
+                self.protected_percent,
+                self.half_life_requests,
+            );
         }
         // Checked before any partition is, so an unknown name is reported as itself.
-        policy("", name, total, self.protected_percent)?;
+        policy(
+            "",
+            name,
+            total,
+            self.protected_percent,
+            self.half_life_requests,
+        )?;
 
         let mut rest = total;
         let mut built: Vec<(String, Arc<dyn CachePolicy>)> = Vec::new();
@@ -230,6 +270,13 @@ impl CacheConfig {
                     partition_name,
                     CacheBound::new(entries, bytes),
                     protected,
+                    if partition.half_life_requests.is_none()
+                        && partition_name != "decaying-cost-aware"
+                    {
+                        None
+                    } else {
+                        partition.half_life_requests.or(self.half_life_requests)
+                    },
                 )?,
             ));
         }
@@ -240,7 +287,13 @@ impl CacheConfig {
                 total.max_entries, total.max_bytes
             )));
         }
-        let mut partitioned = Partitioned::new(policy("", name, rest, self.protected_percent)?);
+        let mut partitioned = Partitioned::new(policy(
+            "",
+            name,
+            rest,
+            self.protected_percent,
+            self.half_life_requests,
+        )?);
         for (prefix, policy) in built {
             partitioned = partitioned.partition(prefix, policy);
         }

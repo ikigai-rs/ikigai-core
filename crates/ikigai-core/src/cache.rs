@@ -336,6 +336,8 @@ struct Slot {
     valid_at: u64,
     cost_millis: Option<u64>,
     hits: u64,
+    decayed_uses: f64,
+    decay_tick: u64,
     stored_tick: u64,
     last_used_tick: u64,
     /// The depth its computation consumed, δ (above).
@@ -542,7 +544,7 @@ impl Slot {
         body_size(&self.representation.bytes)
     }
 
-    fn facts(&self, request: RequestId) -> EntryFacts<'_> {
+    fn facts(&self, request: RequestId, now: u64) -> EntryFacts<'_> {
         EntryFacts {
             request,
             target: &self.target,
@@ -550,6 +552,9 @@ impl Slot {
             bytes: self.bytes(),
             cost_millis: self.cost_millis,
             hits: self.hits,
+            decayed_uses: self.decayed_uses,
+            decay_tick: self.decay_tick,
+            request_tick: now,
             threads: self.representation.thread_set().len(),
             stored_tick: self.stored_tick,
             last_used_tick: self.last_used_tick,
@@ -583,6 +588,12 @@ pub struct EntryFacts<'a> {
     pub cost_millis: Option<u64>,
     /// How many times it has been served since being stored (0 for a candidate).
     pub hits: u64,
+    /// Decayed uses as of `decay_tick`, including the original computation.
+    pub decayed_uses: f64,
+    /// Request tick at which `decayed_uses` was last updated.
+    pub decay_tick: u64,
+    /// Current cache lookup tick, including misses.
+    pub request_tick: u64,
     /// How many golden threads it depends on.
     pub threads: usize,
     /// The cache tick at which it was stored: a monotonic insertion order.
@@ -717,6 +728,12 @@ pub trait CachePolicy: Send + Sync {
     /// The ceiling this policy enforces. Read on every store, so keep it cheap.
     fn capacity(&self) -> CacheBound {
         CacheBound::default()
+    }
+
+    /// Half-life for the per-entry use count, in cache lookups. `None` disables it.
+    /// Called under the cache lock; implementations must not reenter the cache.
+    fn decay_half_life(&self, _target: &str) -> Option<u64> {
+        None
     }
 
     /// Whether to store a candidate at all. The default refuses a single entry
@@ -867,6 +884,80 @@ impl CachePolicy for CostAware {
                 / (facts.bytes.max(1) as u64);
             (density, facts.last_used_tick)
         })
+    }
+}
+
+/// Cost per resident byte weighted by a use count with a request half-life.
+///
+/// This opt-in policy leaves [`CostAware`] unchanged. Each lookup, including a miss,
+/// advances the cache's request clock. On a hit the stored count is decayed to the
+/// current tick and incremented; at eviction all scores are decayed lazily. The
+/// original computation counts as one use. Unmeasured costs fall back as in CostAware.
+#[derive(Clone, Copy, Debug)]
+pub struct DecayingCostAware {
+    bound: CacheBound,
+    half_life: u64,
+}
+
+impl DecayingCostAware {
+    /// Default half-life, in cache lookups. Hosts should tune it to their workload.
+    pub const DEFAULT_HALF_LIFE: u64 = 4096;
+
+    /// Construct the policy. A zero half-life is clamped to one lookup.
+    pub fn new(bound: CacheBound, half_life: u64) -> Self {
+        Self {
+            bound,
+            half_life: half_life.max(1),
+        }
+    }
+}
+
+impl Default for DecayingCostAware {
+    fn default() -> Self {
+        Self::new(CacheBound::default(), Self::DEFAULT_HALF_LIFE)
+    }
+}
+
+fn decay(uses: f64, elapsed: u64, half_life: u64) -> f64 {
+    uses * (-((elapsed as f64) / (half_life.max(1) as f64))).exp2()
+}
+
+impl CachePolicy for DecayingCostAware {
+    fn capacity(&self) -> CacheBound {
+        self.bound
+    }
+    fn decay_half_life(&self, _target: &str) -> Option<u64> {
+        Some(self.half_life)
+    }
+    fn describe(&self) -> String {
+        format!(
+            "{}; half-life {} lookups",
+            describe_bound("decaying-cost-aware", self.bound),
+            self.half_life
+        )
+    }
+    fn victim(&self, resident: &[EntryFacts<'_>]) -> Option<usize> {
+        if resident.iter().all(|f| f.cost_millis.is_none()) {
+            return argmin(resident, |f| f.last_used_tick);
+        }
+        resident
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let score = |f: &EntryFacts<'_>| {
+                    (f.cost_millis.unwrap_or(0) as f64)
+                        * decay(
+                            f.decayed_uses,
+                            f.request_tick.saturating_sub(f.decay_tick),
+                            self.half_life,
+                        )
+                        / (f.bytes.max(1) as f64)
+                };
+                score(a)
+                    .total_cmp(&score(b))
+                    .then_with(|| a.last_used_tick.cmp(&b.last_used_tick))
+            })
+            .map(|(i, _)| i)
     }
 }
 
@@ -1224,6 +1315,11 @@ impl Partitioned {
 }
 
 impl CachePolicy for Partitioned {
+    fn decay_half_life(&self, target: &str) -> Option<u64> {
+        self.policy(self.partition_of(target))
+            .decay_half_life(target)
+    }
+
     fn capacity(&self) -> CacheBound {
         self.partitions
             .iter()
@@ -1382,6 +1478,7 @@ struct CacheState {
     /// A monotonic tick advanced on every store and every hit, giving the policy an
     /// insertion order and a recency order without a clock.
     tick: u64,
+    request_tick: u64,
     /// Running total of `entries`' payload bytes.
     bytes: usize,
     /// Lifetime representation removals, excluding replacements and failures.
@@ -1491,6 +1588,7 @@ impl ReprCache {
                 horizon: 0,
                 seq: 0,
                 tick: 0,
+                request_tick: 0,
                 bytes: 0,
                 evictions: 0,
                 counts: CacheCounts::default(),
@@ -1821,6 +1919,7 @@ impl ReprCache {
         on_miss: impl FnOnce(&mut CacheState),
     ) -> Served<T> {
         let mut state = self.state.lock().expect("cache lock");
+        state.request_tick = state.request_tick.saturating_add(1);
         let Some(entry) = state.entries.get(key) else {
             if state.evicted_keys.remove(key) {
                 state.counts.miss_evicted += 1;
@@ -1841,7 +1940,16 @@ impl ReprCache {
                 state.tick += 1;
                 let tick = state.tick;
                 let seq = state.valid_point();
+                let now = state.request_tick;
                 let entry = state.entries.get_mut(key).expect("entry present");
+                if let Some(half_life) = self.policy.decay_half_life(&entry.target) {
+                    entry.decayed_uses = decay(
+                        entry.decayed_uses,
+                        now.saturating_sub(entry.decay_tick),
+                        half_life,
+                    ) + 1.0;
+                    entry.decay_tick = now;
+                }
                 entry.hits += 1;
                 entry.last_used_tick = tick;
                 // Its check just showed no thread in its set was cut up to now, under this
@@ -2003,6 +2111,9 @@ impl ReprCache {
             bytes: body_size(&representation.bytes),
             cost_millis,
             hits: 0,
+            decayed_uses: 1.0,
+            decay_tick: state.request_tick,
+            request_tick: state.request_tick,
             threads: threads.len(),
             stored_tick: state.tick,
             last_used_tick: state.tick,
@@ -2021,7 +2132,7 @@ impl ReprCache {
                 let resident: Vec<EntryFacts<'_>> = state
                     .entries
                     .iter()
-                    .map(|(key, slot)| slot.facts(key.request))
+                    .map(|(key, slot)| slot.facts(key.request, state.request_tick))
                     .collect();
                 if !self.policy.contest(&candidate, &resident) {
                     return Err(Declined::Policy);
@@ -2035,6 +2146,8 @@ impl ReprCache {
             valid_at,
             cost_millis,
             hits: 0,
+            decayed_uses: 1.0,
+            decay_tick: state.request_tick,
             stored_tick: state.tick,
             last_used_tick: state.tick,
             consumed: depth.consumed,
@@ -2467,7 +2580,7 @@ impl ReprCache {
             let mut facts = Vec::with_capacity(state.entries.len());
             for (key, slot) in &state.entries {
                 keys.push(key);
-                facts.push(slot.facts(key.request));
+                facts.push(slot.facts(key.request, state.request_tick));
             }
             (keys, facts)
         } else {
@@ -2476,7 +2589,7 @@ impl ReprCache {
             let facts: Vec<_> = state
                 .entries
                 .iter()
-                .map(|(key, slot)| slot.facts(key.request))
+                .map(|(key, slot)| slot.facts(key.request, state.request_tick))
                 .collect();
             if !self.policy.over_partition(&facts) {
                 return;
@@ -2540,7 +2653,7 @@ impl ReprCache {
             let keys: Vec<_> = state.entries.keys().copied().collect();
             let facts: Vec<_> = keys
                 .iter()
-                .map(|key| state.entries[key].facts(key.request))
+                .map(|key| state.entries[key].facts(key.request, state.request_tick))
                 .collect();
             if !over && !self.policy.over_partition(&facts) {
                 return;
@@ -4138,6 +4251,162 @@ mod tests {
             "cheap-per-byte is evicted first"
         );
         assert!(cache.probe(&key(2), None));
+    }
+
+    #[test]
+    fn cost_aware_old_popularity_outlives_a_shift() {
+        let cache = ReprCache::new(Arc::new(CostAware::with_bound(CacheBound::new(2, 1024))));
+        cache.store(key(1), "old".into(), repr(8), cache.snapshot(), Some(1));
+        for _ in 0..100 {
+            assert!(cache.get(&key(1), None).is_some());
+        }
+        cache.store(key(2), "current".into(), repr(8), cache.snapshot(), Some(1));
+        for _ in 0..20 {
+            assert!(cache.get(&key(2), None).is_some());
+        }
+        cache.store(key(3), "new".into(), repr(8), cache.snapshot(), Some(1));
+        assert!(
+            cache.probe(&key(1), None),
+            "old popularity remains resident"
+        );
+        assert!(
+            !cache.probe(&key(3), None),
+            "new entries cannot displace it"
+        );
+    }
+
+    #[test]
+    fn decaying_cost_can_evict_a_once_hot_entry() {
+        let cache = ReprCache::new(Arc::new(DecayingCostAware::new(
+            CacheBound::new(2, 1024),
+            10,
+        )));
+        cache.store(key(1), "old".into(), repr(8), cache.snapshot(), Some(1));
+        for _ in 0..40 {
+            assert!(cache.get(&key(1), None).is_some());
+        }
+        // Misses also advance the request clock, even if they are not stored.
+        for _ in 0..100 {
+            assert!(cache.get(&key(4), None).is_none());
+        }
+        cache.store(key(2), "current".into(), repr(8), cache.snapshot(), Some(1));
+        cache.store(key(3), "new".into(), repr(8), cache.snapshot(), Some(1));
+        assert!(!cache.probe(&key(1), None));
+        assert!(cache.probe(&key(2), None));
+        assert!(cache.probe(&key(3), None));
+    }
+
+    #[test]
+    fn decay_counts_belong_to_each_cache_and_partition() {
+        let bound = CacheBound::new(2, 1024);
+        let policy: Arc<dyn CachePolicy> = Arc::new(
+            Partitioned::new(Arc::new(Lru::with_bound(bound)))
+                .partition("urn:decay:", Arc::new(DecayingCostAware::new(bound, 5))),
+        );
+        let first = ReprCache::new(policy.clone());
+        let second = ReprCache::new(policy);
+        for cache in [&first, &second] {
+            cache.store(
+                key(1),
+                "urn:decay:old".into(),
+                repr(8),
+                cache.snapshot(),
+                Some(1),
+            );
+        }
+        for _ in 0..30 {
+            assert!(first.get(&key(1), None).is_some());
+        }
+        for _ in 0..100 {
+            assert!(first.get(&key(4), None).is_none());
+        }
+        for cache in [&first, &second] {
+            cache.store(
+                key(2),
+                "urn:decay:new".into(),
+                repr(8),
+                cache.snapshot(),
+                Some(1),
+            );
+            cache.store(
+                key(3),
+                "urn:decay:newer".into(),
+                repr(8),
+                cache.snapshot(),
+                Some(1),
+            );
+            assert!(!cache.probe(&key(1), None));
+        }
+    }
+
+    #[test]
+    fn decaying_policy_without_cost_uses_lru() {
+        let cache = ReprCache::new(Arc::new(DecayingCostAware::new(
+            CacheBound::new(2, 1024),
+            10,
+        )));
+        cache.store(key(1), "a".into(), repr(8), cache.snapshot(), None);
+        cache.store(key(2), "b".into(), repr(8), cache.snapshot(), None);
+        assert!(cache.get(&key(1), None).is_some());
+        cache.store(key(3), "c".into(), repr(8), cache.snapshot(), None);
+        assert!(cache.probe(&key(1), None));
+        assert!(!cache.probe(&key(2), None));
+        assert!(cache.probe(&key(3), None));
+    }
+
+    #[test]
+    fn cost_policy_workload_measurement() {
+        fn run(policy: Arc<dyn CachePolicy>, trace: &[usize]) -> (usize, u64, u64) {
+            let cache = ReprCache::new(policy);
+            let (mut hits, mut saved, mut total) = (0, 0, 0);
+            for &n in trace {
+                let cost = if n % 7 == 0 { 20 } else { 1 };
+                let bytes = if n % 3 == 0 { 32 } else { 16 };
+                let (key, target) = named(&format!("urn:measure:{n}"));
+                total += cost;
+                if cache.get(&key, None).is_some() {
+                    hits += 1;
+                    saved += cost;
+                } else {
+                    cache.store(key, target, repr(bytes), cache.snapshot(), Some(cost));
+                }
+            }
+            (hits, saved, total)
+        }
+        let mut random = 4764u64;
+        let mut shift = Vec::new();
+        for phase in 0..8 {
+            for _ in 0..3000 {
+                random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let n = (random >> 32) as usize;
+                shift.push(if n.is_multiple_of(10) {
+                    n % 800
+                } else {
+                    phase * 100 + n % 100
+                });
+            }
+        }
+        let scan: Vec<_> = (0..20).flat_map(|_| 0..120).collect();
+        let repl: Vec<_> = (0..200)
+            .flat_map(|i| (0..30).map(move |n| if n < 24 { n % 8 } else { 8 + (i * 6 + n) % 80 }))
+            .collect();
+        let bound = CacheBound::new(30, 30 * 24);
+        for (name, trace) in [("shift", &shift), ("scan", &scan), ("repl", &repl)] {
+            for (label, policy) in [
+                (
+                    "lru",
+                    Arc::new(Lru::with_bound(bound)) as Arc<dyn CachePolicy>,
+                ),
+                ("cost", Arc::new(CostAware::with_bound(bound))),
+                ("decay", Arc::new(DecayingCostAware::new(bound, 3000))),
+            ] {
+                let (hits, saved, total) = run(policy, trace);
+                println!(
+                    "{name} {label}: hits {hits}/{}; saved {saved}/{total} modeled ms",
+                    trace.len()
+                );
+            }
+        }
     }
 
     #[test]

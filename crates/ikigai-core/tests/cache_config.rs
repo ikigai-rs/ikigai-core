@@ -59,6 +59,23 @@ fn each_policy_is_named_with_its_parameters() {
 }
 
 #[test]
+fn decaying_policy_is_configurable_and_validated() {
+    assert_eq!(
+        describe("[cache]\npolicy = \"decaying-cost-aware\"\nhalf_life_requests = 123\n"),
+        "decaying-cost-aware (4096 entries, 67108864 bytes); half-life 123 lookups"
+    );
+    assert!(
+        refusal("[cache]\npolicy = \"decaying-cost-aware\"\nhalf_life_requests = 0\n")
+            .contains("half_life_requests must be at least 1")
+    );
+    assert!(refusal("[cache]\nhalf_life_requests = 1\n")
+        .contains("half_life_requests is a decaying-cost-aware setting"));
+    let partitioned = describe("[cache]\npolicy = \"decaying-cost-aware\"\nhalf_life_requests = 50\n[[cache.partition]]\nprefix = \"urn:feed:\"\nmax_bytes = 1000\nhalf_life_requests = 20\n");
+    assert!(partitioned.contains("half-life 20 lookups"));
+    assert!(partitioned.contains("half-life 50 lookups"));
+}
+
+#[test]
 fn partitions_take_their_budget_out_of_the_whole() {
     let config = r#"
 [cache]
@@ -93,14 +110,14 @@ fn an_unknown_policy_fails_loud_and_names_the_known_ones() {
     assert_eq!(
         refusal("[cache]\npolicy = \"lfu\"\n"),
         "cache config: unknown cache policy \"lfu\" at policy \
-         (known: lru, fifo, cost-aware, scan-resistant)"
+         (known: lru, fifo, cost-aware, decaying-cost-aware, scan-resistant)"
     );
     assert_eq!(
         refusal(
             "[cache]\n[[cache.partition]]\nprefix = \"urn:feed:\"\nmax_bytes = 1\npolicy = \"arc\"\n"
         ),
         "cache config: unknown cache policy \"arc\" at partition[0].policy \
-         (known: lru, fifo, cost-aware, scan-resistant)"
+         (known: lru, fifo, cost-aware, decaying-cost-aware, scan-resistant)"
     );
 }
 
@@ -186,5 +203,24 @@ fn the_configured_policy_reaches_the_kernel_and_its_readout() {
     assert!(
         text.contains("  evictions  0\n"),
         "a declined newcomer evicts nothing: {text}"
+    );
+}
+
+#[test]
+fn decaying_policy_is_named_in_the_kernel_readout() {
+    let policy =
+        cache_table("[cache]\npolicy = \"decaying-cost-aware\"\nhalf_life_requests = 17\n")
+            .to_policy()
+            .unwrap();
+    let kernel = Kernel::new(Arc::new(EndpointSpace::new())).with_cache_policy(policy);
+    let out = block_on(kernel.issue(
+        Request::new(Verb::Source, Iri::parse("urn:kernel:cache").unwrap()),
+        &Capability::root(),
+    ))
+    .unwrap();
+    let text = String::from_utf8(out.bytes).unwrap();
+    assert!(
+        text.contains("decaying-cost-aware (4096 entries, 67108864 bytes); half-life 17 lookups"),
+        "{text}"
     );
 }
