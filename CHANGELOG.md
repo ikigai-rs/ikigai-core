@@ -1,8 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.5.11
 
 ### Added
+
+- Trace spans record their verb in a `verb` note (ledger #4773).
+  A tracer can opt in to golden-thread names with `Tracer::wants_dependencies`.
+  Each span then lists up to 32 names as `depends-on` notes, plus a
+  `depends-on-more` count if any were omitted. Cache hits use the stored set.
+  The `TraceEvent` fields and wire layout are unchanged.
 
 - The `decaying-cost-aware` cache policy is opt-in; `half_life_requests` is
   positive, defaults to 4096, and can be set per partition. All defaults remain

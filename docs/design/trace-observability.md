@@ -272,6 +272,26 @@ failed. Decisions:
   a failure the kernel raises before entering an endpoint (a malformed rewrite, a `Meta` with no
   renderer or a failed Meta transreption), and a failed `urn:kernel:*` operation.
 
+## Verb and dependency notes
+
+Each span the kernel records carries a `verb` note with one of `source`, `sink`,
+`exists`, `delete`, or `meta`. This includes recorded refusals and failures.
+It does not change which requests get spans.
+
+`Tracer::wants_dependencies` defaults to `false`. When it returns `true`, the
+kernel adds one `depends-on` note per recorded golden thread, using the same
+plain name as the text face of `urn:kernel:threads`. Computed answers use their
+effective set, cache hits use the set held by the entry, and failed invocations
+use their recorded failure dependencies. An empty set adds no dependency
+notes. A span lists at most 32 names, in no guaranteed order. If more exist,
+one `depends-on-more` note gives the number not shown.
+
+These notes add no argument values or representation bytes and change no
+`TraceEvent` fields or postcard layout. `Invocation::record_subtree` keeps
+a remote span's notes as received and only rebases its span and parent IDs.
+A local tracer's preference controls local recording, not which notes a remote
+kernel sends.
+
 ## Logistics & constitution
 
 - **Hub work, not a satellite repo:** the arc spans ikigai-core (`TraceEvent`) and

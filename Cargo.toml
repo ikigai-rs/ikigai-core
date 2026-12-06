@@ -21,7 +21,8 @@ members = ["crates/*"]
 # 0.5.3: `ikigai_vocab::practices`, the PracticeSet renderer (ledger #4562). Additive.
 # 0.5.2: sub-request delegation for statically enumerated grants (ledger #3769). Additive.
 # 0.5.1: `Invocation::optional_arg` and `optional_str` (ledger #4370). Additive.
-version = "0.5.10"
+# 0.5.11: verb and opt-in dependency trace notes (ledger #4773). Additive.
+version = "0.5.11"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Brian Sletten <brian.sletten@gmail.com>"]
