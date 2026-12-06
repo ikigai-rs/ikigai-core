@@ -138,7 +138,7 @@ mod iri;
 mod kernel;
 mod kernel_ops;
 pub mod listen;
-mod listener;
+pub mod listener;
 mod media;
 mod meta;
 mod monotonic;

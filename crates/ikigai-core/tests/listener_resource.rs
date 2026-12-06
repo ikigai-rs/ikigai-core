@@ -321,3 +321,95 @@ fn a_worker_makes_one_request_per_change() {
     );
     assert_eq!(drains, 3, "one drain per change: no wake without a cut");
 }
+
+/// Pins today's behavior; the owner's decision on identity may change it. A listener's
+/// "creator" is the caller's scope set, not a capability value: two separately minted
+/// capabilities with equal scope sets drain and delete each other's listeners, share one
+/// bound, and are both stopped by one `revoke_listeners` call.
+#[test]
+fn capabilities_with_equal_scope_sets_share_listeners_today() {
+    let kernel = kernel();
+    let first = Capability::scoped([CAP_LISTEN, "urn:cap:example:twin"]);
+    let second = Capability::scoped([CAP_LISTEN, "urn:cap:example:twin"]);
+    let listener = create(&kernel, &first).unwrap();
+    assert!(drain(&kernel, &listener, 0, &second).is_ok());
+    for _ in 1..LISTENERS_PER_CAPABILITY {
+        create(&kernel, &first).unwrap();
+    }
+    let error = create(&kernel, &second).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("({LISTENERS_PER_CAPABILITY})")),
+        "{error}"
+    );
+    assert_eq!(kernel.revoke_listeners(&second), LISTENERS_PER_CAPABILITY);
+    let error = drain(&kernel, &listener, 0, &first).unwrap_err();
+    assert!(error.to_string().contains("revoked"), "{error}");
+    issue(&kernel, Request::new(Verb::Delete, iri(&listener)), &second).unwrap();
+}
+
+/// Pins today's behavior; the owner's decision on hearing may change it. A non-root
+/// listener hears a cut only while a cache entry computed under its partition is
+/// resident. A cut that lands while the caller's re-read is computing leaves no entry
+/// behind, so neither that cut nor any later one is heard: every drain says `cuts 0`.
+/// A correct client therefore re-reads after every `cuts 0` deadline too.
+#[test]
+fn a_cut_during_the_re_read_is_not_heard_today() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{OnceLock, Weak};
+    let value = Arc::new(Mutex::new(0u32));
+    let cut_mid_read = Arc::new(AtomicBool::new(false));
+    let handle: Arc<OnceLock<Weak<Kernel>>> = Arc::default();
+    let cell = {
+        let (value, cut_mid_read, handle) = (value.clone(), cut_mid_read.clone(), handle.clone());
+        FnEndpoint::new("cell", move |inv| {
+            let v = *value.lock().unwrap();
+            if inv.request.verb == Verb::Source && cut_mid_read.swap(false, Ordering::SeqCst) {
+                // A write lands while this read is computing.
+                *value.lock().unwrap() += 1;
+                handle.get().unwrap().upgrade().unwrap().cut(CELL);
+            }
+            Ok(
+                Representation::new(ReprType::new("text/plain"), v.to_string().into_bytes())
+                    .cacheable(),
+            )
+        })
+    };
+    let kernel = Arc::new(
+        Kernel::new(Arc::new(EndpointSpace::new().bind(Exact::new(CELL), cell)))
+            .with_timer(Arc::new(Elapsed)),
+    );
+    handle.set(Arc::downgrade(&kernel)).unwrap();
+    let mine = reader();
+    assert_eq!(read(&kernel, &mine), "0");
+    let listener = create(&kernel, &mine).unwrap();
+    // A change the listener hears.
+    *value.lock().unwrap() += 1;
+    kernel.cut(CELL);
+    assert!(drain(&kernel, &listener, 0, &mine)
+        .unwrap()
+        .starts_with("cuts 1\n"));
+    // The re-read; a write lands while it computes.
+    cut_mid_read.store(true, Ordering::SeqCst);
+    assert_eq!(
+        read(&kernel, &mine),
+        "1",
+        "the re-read answers the value before the mid-read write"
+    );
+    let heard_mid_read = drain(&kernel, &listener, 0, &mine).unwrap();
+    assert_eq!(
+        heard_mid_read, "cuts 0\ndropped 0\n",
+        "the mid-read cut is not heard"
+    );
+    // A later write, with nothing of this partition resident.
+    *value.lock().unwrap() += 1;
+    kernel.cut(CELL);
+    let heard_later = drain(&kernel, &listener, 1, &mine).unwrap();
+    assert_eq!(
+        heard_later, "cuts 0\ndropped 0\n",
+        "the later cut is not heard"
+    );
+    // Only a re-read after the `cuts 0` deadline sees the current value.
+    assert_eq!(read(&kernel, &mine), "3");
+}

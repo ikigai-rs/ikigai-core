@@ -13,18 +13,54 @@
 //!
 //! Every verb requires [`CAP_LISTEN`]. A listener hears what [`Kernel::listen`] would
 //! hear under its creator's capability: root hears every matching cut, any other
-//! capability only cuts of threads its own cached reads rest on.
+//! capability only cuts of threads its own cached reads rest on (see "Hearing" below).
 //!
 //! **The id is not a bearer token.** Holding it grants nothing: every drain and delete
 //! is checked against the caller's own capability, and refused unless the caller holds
-//! `urn:cap:kernel:listen` and is the listener's creator (the same capability partition
-//! the cache keys by). A listener that does not exist and one that belongs to someone
-//! else are refused with the same sentence, so an id cannot be probed.
+//! `urn:cap:kernel:listen` and its **scope set** equals the scope set of the capability
+//! that created the listener. That scope set is what is compared, not a capability
+//! value: it is the same key the cache partitions by. So every caller whose scope set
+//! is equal shares a listener today: every root caller, two sessions of one role, and a
+//! capability attenuated to the same set may drain and delete each other's listeners,
+//! count against one [`LISTENERS_PER_CAPABILITY`] bound, and are all stopped by one
+//! [`Kernel::revoke_listeners`] call. A listener that does not exist and one whose
+//! creator's scope set differs are refused with the same sentence, so an id cannot be
+//! probed. Whether identity should be something narrower a door supplies is an open
+//! decision.
 //!
 //! **The grant is rechecked at every drain**, each wake and each re-arm, never only at
 //! creation. A host that revokes a grant calls [`Kernel::revoke_listeners`]: every
-//! listener that capability created stops hearing at once, a wait in progress wakes and
-//! is refused, and so is every later drain, until the caller deletes the listener.
+//! listener created under that scope set stops hearing at once, a wait in progress
+//! wakes and is refused, and so is every later drain, until the caller deletes the
+//! listener.
+//!
+//! # Hearing, and the lost-change window
+//!
+//! A non-root listener hears a cut only while a cache entry computed under its
+//! partition is resident. A cut that lands while the caller's re-read is still
+//! computing leaves no such entry behind, so that cut is not heard, and neither is any
+//! later one until the caller reads again: the caller would hold a stale value while
+//! every drain says `cuts 0`. A correct client therefore **re-reads after every drain
+//! that names a cut and after every `cuts 0` deadline**:
+//!
+//! ```text
+//! read
+//! loop: drain wait=60; read
+//! ```
+//!
+//! # Delivery is at most once
+//!
+//! A drain takes what it answers out of the listener. A drain whose answer is lost on
+//! the way to the caller loses those cuts, and `dropped` does not count them; `dropped`
+//! counts only cuts the bounded queue could not hold. Re-reading after every drain, as
+//! above, is what makes a lost answer harmless.
+//!
+//! # Lifetime
+//!
+//! A listener leaves only through `delete`. The registry lives in the [`Kernel`] value
+//! and is not persisted: when the kernel is dropped or the process restarts, every
+//! listener is gone, and a drain of an old id is refused as unknown. The caller then
+//! creates a new listener and re-reads everything the old one covered.
 //!
 //! # A wake is a hint, never proof
 //!
@@ -107,8 +143,8 @@ pub fn is_listener_id(id: &str) -> bool {
 }
 
 const NOT_YOURS: &str = "this capability holds no listener with that id; a listener id is not a \
-                         bearer token, and only the capability that created it may drain or \
-                         delete it";
+                         bearer token, and only a caller whose scope set equals its creator's \
+                         may drain or delete it";
 const REVOKED: &str = "this listener's grant was revoked; delete it, then create a new one under \
                        the current capability and re-read what it covered";
 
@@ -267,9 +303,11 @@ fn wait_secs(request: &Request) -> Result<u64> {
 }
 
 impl Kernel {
-    /// Stop every listener resource `capability` created: each stops hearing at once,
-    /// a wait in progress wakes and is refused, and every later drain is refused until
-    /// the caller deletes it. The host calls this when it revokes the grant behind
+    /// Stop every listener resource created under `capability`'s scope set: each stops
+    /// hearing at once, a wait in progress wakes and is refused, and every later drain
+    /// is refused until the caller deletes it. The scope set is what is compared, so
+    /// this also stops the listeners of every other capability with an equal scope set
+    /// (every root caller, two sessions of one role); see the module's "Authority". The host calls this when it revokes the grant behind
     /// `capability`; the kernel has no other way to learn that a capability value is no
     /// longer good. Answers how many listeners were stopped.
     pub fn revoke_listeners(&self, capability: &Capability) -> usize {

@@ -236,7 +236,7 @@ fn catalog() -> Description {
         .output(TEXT_TURTLE)
 }
 
-/// The description of `urn:kernel:listener` — create and list listener resources.
+/// The description of `urn:kernel:listener` — create a listener resource.
 fn listener() -> Description {
     Description::new("kernel-listener")
         .title("Listeners")
@@ -279,10 +279,14 @@ fn listener_id() -> Description {
             "Source drains the listener: a `cuts N` line, a `dropped N` line, then one \
              `cut {sequence} {thread}` line per cut. With wait={s} (at most 60) it waits up \
              to s seconds for a cut, and answers `cuts 0` on the deadline. A cut is a hint, \
-             never proof: read again to learn what changed, and re-read everything when \
-             dropped is not 0. Delete removes the listener. The id is not a bearer token: \
-             only the capability that created the listener may drain or delete it, and its \
-             grant is checked again at every drain.",
+             never proof: read again after every drain, a `cuts 0` deadline included, because \
+             a cut that lands while a re-read computes is not heard; re-read everything \
+             when dropped is not 0. Delivery is at most once: a drain whose answer is lost \
+             loses its cuts. Delete removes the listener. The id is not a bearer token: a \
+             drain or delete is allowed only to a caller whose scope set equals the \
+             creator's, so every caller with that scope set shares the listener, its bound \
+             and its revocation; the grant is checked again at every drain. Listeners do \
+             not survive a kernel restart.",
         )
         .verb(Verb::Source)
         .verb(Verb::Delete)

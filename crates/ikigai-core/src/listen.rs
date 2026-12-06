@@ -290,7 +290,9 @@ impl CutListener {
     }
 
     /// A future that resolves to the next non-empty [`CutBatch`] — at once if one is
-    /// queued, else when a cut (or a drop) arrives. Runtime-free: it parks on the
+    /// queued, else when a cut (or a drop) arrives — or, once the kernel has closed this
+    /// listener (a revoked or deleted listener resource, [`crate::listener`]), at once
+    /// to an empty batch, every time. Runtime-free: it parks on the
     /// [`Waker`] it is polled with, and the cut wakes it after releasing every kernel
     /// lock. One waiter at a time: a second concurrent `wait` replaces the first's
     /// waker.

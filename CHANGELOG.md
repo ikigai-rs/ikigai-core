@@ -9,9 +9,14 @@
   exact=… prefix=…` creates a cut listener under the caller's capability and answers its IRI,
   `urn:kernel:listener:id:{id}`; `source` on that IRI drains it, and `wait={s}` (at most 60)
   waits for a cut and answers `cuts 0` at the deadline; `delete` removes it. Every verb needs `urn:cap:kernel:listen`. The id
-  is not a bearer token: only the creating capability may drain or delete it, and its grant is
-  checked again at every drain, on each wake and each re-arm. `Kernel::revoke_listeners` stops
-  a revoked capability's listeners and wakes their waits, which are refused. Ids use RFC 3986
+  is not a bearer token: a drain or delete is allowed only to a caller whose scope set equals the
+  creator's, so every caller with an equal scope set (every root caller, two sessions of one
+  role) shares the listener, the per-capability bound and its revocation. The grant is checked
+  again at every drain, on each wake and each re-arm. `Kernel::revoke_listeners` stops the
+  listeners of a revoked scope set and wakes their waits, which are refused. A non-root listener
+  hears a cut only while a cache entry of its partition is resident, so a cut during the
+  caller's re-read is not heard: re-read after every drain, a `cuts 0` deadline included.
+  Delivery is at most once. Listeners do not survive a kernel restart. Ids use RFC 3986
   unreserved characters, at most 128 (`is_listener_id`). At most 16 listeners per capability.
   A wait needs a host timer, `Kernel::with_timer` (the new `Timer` trait); without one a
   non-zero wait is refused. A wake is a hint, never proof: read again. This is a patch-level
