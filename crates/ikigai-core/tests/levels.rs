@@ -540,6 +540,10 @@ fn a_self_delegating_mapper_shares_the_direct_levels_cache_entry() {
             ])),
         )
     });
+    let Resolution::Hit(mapped) = level.resolve(&source("urn:m:alias"), &Scope::empty()) else {
+        panic!("the mapper did not resolve");
+    };
+    assert_eq!(mapped.levels().len(), 2);
     let kernel = Kernel::new(level);
     assert_eq!(get(&kernel, "urn:m:alias"), "data");
     assert_eq!(get(&kernel, "urn:m:read"), "data");

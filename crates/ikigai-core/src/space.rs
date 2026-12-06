@@ -588,13 +588,20 @@ impl Scope {
     /// host corridors, unchanged and whole; then `path`; then the confined
     /// corridors and the root, as they were. Only the level stack changes on the
     /// way down; everything a host or a confinement put on the chain is kept.
+    /// Consecutive copies of the same level form one scope frame.
     ///
     /// An endpoint found outside every level gets this chain with its level stack
     /// emptied — for a chain a host built, which has none, that is this very chain,
     /// returned without an allocation. That is the backward-compatibility property:
     /// a kernel with no `Level` in it hands every endpoint exactly the chain it
     /// handed it before levels existed.
-    pub(crate) fn descend(&self, path: LevelPath) -> Scope {
+    pub(crate) fn descend(&self, mut path: LevelPath) -> Scope {
+        // A self-delegating rewrite can report the same level twice. An
+        // endpoint can only issue into its scope, and repeating a level does
+        // not change the bindings those requests find. Normalize the scope
+        // before fingerprinting so chain introspection agrees with the key.
+        // The original found path on Resolved remains available for tracing.
+        path.0.dedup_by(|a, b| Arc::ptr_eq(a, b));
         let current = self.chain.as_ref().map(|chain| &chain.levels);
         if current.map_or(path.is_empty(), |levels| levels.same_as(&path)) {
             return self.clone();
@@ -1131,18 +1138,8 @@ impl Chain {
         if !self.levels.is_empty() {
             crate::hashing::feed_u8(&mut hasher, 3);
             hasher.update(&(self.confined as u64).to_le_bytes());
-            let mut previous = None;
             for level in &self.levels.0 {
-                // A self-delegating rewrite can report the same level twice.
-                // An endpoint can only issue into its scope, and repeating a
-                // level does not change which binding those requests find.
-                // Keep the found path intact and skip only adjacent copies of
-                // the same level, not distinct levels that claim the same name.
-                if previous.is_some_and(|prior| Arc::ptr_eq(prior, level)) {
-                    continue;
-                }
                 crate::hashing::feed_str(&mut hasher, level.name.as_str());
-                previous = Some(level);
             }
         }
         let digest = hasher.finalize();
