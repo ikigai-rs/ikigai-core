@@ -4,6 +4,10 @@
 
 ### Added
 
+- The `decaying-cost-aware` cache policy is opt-in; `half_life_requests` is
+  positive, defaults to 4096, and can be set per partition. All defaults remain
+  unchanged (ledger #4764). This is a patch-level addition.
+
 - **Overlapping cache misses, off by default** (ledger #4751).
   `Kernel::with_overlap_counting(true)` enables `CacheCounts::miss_overlapping` and its
   `urn:kernel:cache` readout. When enabled, a miss updates an active-key map under the
