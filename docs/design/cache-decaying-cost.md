@@ -101,10 +101,11 @@ share back to milliseconds.
 ### Adverse shift, repeated scan, and REPL-like reads
 
 Each trace has 24,000 lookups over 800 keys. The adverse shift preserves the
-previous trace: equal 16-byte entries, a hot set of 100 keys picked on 90% of
-requests, its wholesale replacement every 3,000 lookups, and 1 ms or 20 ms
-costs sampled for each request independently of the key. A stored cost is
-therefore not predictive. Recency is the useful signal for detecting the abrupt
+previous trace: equal 16-byte entries, a 100-key block replaced wholesale every
+3,000 lookups, and 1 ms or 20 ms costs sampled independently for each request.
+The original modulo split sends about 90% of requests to nonmultiples of ten in
+the active block and the rest to multiples of ten across all 800 keys. A stored
+cost is not predictive. Recency is the useful signal for detecting the abrupt
 shift. At 80 entries, LRU hits 67.75% of requests, versus 82.65% covered by the
 80 most requested keys per phase with lookahead (79.99% after cold misses).
 
