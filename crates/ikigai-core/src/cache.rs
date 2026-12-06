@@ -338,6 +338,7 @@ struct Slot {
     hits: u64,
     decayed_uses: f64,
     decay_tick: u64,
+    decay_half_life: Option<u64>,
     stored_tick: u64,
     last_used_tick: u64,
     /// The depth its computation consumed, δ (above).
@@ -731,7 +732,8 @@ pub trait CachePolicy: Send + Sync {
     }
 
     /// Half-life for the per-entry use count, in cache lookups. `None` disables it.
-    /// Called under the cache lock; implementations must not reenter the cache.
+    /// Called once per admitted store under the cache lock; implementations must not
+    /// reenter the cache. The returned value is retained until replacement or removal.
     fn decay_half_life(&self, _target: &str) -> Option<u64> {
         None
     }
@@ -1942,7 +1944,7 @@ impl ReprCache {
                 let seq = state.valid_point();
                 let now = state.request_tick;
                 let entry = state.entries.get_mut(key).expect("entry present");
-                if let Some(half_life) = self.policy.decay_half_life(&entry.target) {
+                if let Some(half_life) = entry.decay_half_life {
                     entry.decayed_uses = decay(
                         entry.decayed_uses,
                         now.saturating_sub(entry.decay_tick),
@@ -2139,6 +2141,7 @@ impl ReprCache {
                 }
             }
         }
+        let decay_half_life = self.policy.decay_half_life(&target);
         let entry = Slot {
             incoming: incoming.cloned(),
             target,
@@ -2148,6 +2151,7 @@ impl ReprCache {
             hits: 0,
             decayed_uses: 1.0,
             decay_tick: state.request_tick,
+            decay_half_life,
             stored_tick: state.tick,
             last_used_tick: state.tick,
             consumed: depth.consumed,
@@ -4355,20 +4359,57 @@ mod tests {
     }
 
     #[test]
+    fn serving_hits_does_not_query_policy_for_decay() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingPolicy(AtomicUsize);
+        impl CachePolicy for CountingPolicy {
+            fn decay_half_life(&self, _: &str) -> Option<u64> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            fn victim(&self, resident: &[EntryFacts<'_>]) -> Option<usize> {
+                Lru::default().victim(resident)
+            }
+        }
+        let child = Arc::new(CountingPolicy(AtomicUsize::new(0)));
+        let policy =
+            Partitioned::new(Arc::new(Lru::default())).partition("urn:test:", child.clone());
+        let cache = ReprCache::new(Arc::new(policy));
+        cache.store(
+            key(1),
+            "urn:test:one".into(),
+            repr(8),
+            cache.snapshot(),
+            Some(1),
+        );
+        let after_store = child.0.load(Ordering::Relaxed);
+        assert_eq!(after_store, 1);
+        for _ in 0..5 {
+            assert!(cache.get(&key(1), None).is_some());
+        }
+        assert_eq!(child.0.load(Ordering::Relaxed), after_store);
+    }
+
+    #[test]
     fn cost_policy_workload_measurement() {
+        // Costs vary independently of the requested key, with the same deterministic
+        // sequence for every policy. A miss records that request's observed cost.
         fn run(policy: Arc<dyn CachePolicy>, trace: &[usize]) -> (usize, u64, u64) {
             let cache = ReprCache::new(policy);
             let (mut hits, mut saved, mut total) = (0, 0, 0);
+            let mut random = 987654321u64;
             for &n in trace {
-                let cost = if n % 7 == 0 { 20 } else { 1 };
-                let bytes = if n % 3 == 0 { 32 } else { 16 };
+                random = random
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let cost = if random >> 60 < 2 { 20 } else { 1 };
                 let (key, target) = named(&format!("urn:measure:{n}"));
                 total += cost;
                 if cache.get(&key, None).is_some() {
                     hits += 1;
                     saved += cost;
                 } else {
-                    cache.store(key, target, repr(bytes), cache.snapshot(), Some(cost));
+                    cache.store(key, target, repr(16), cache.snapshot(), Some(cost));
                 }
             }
             (hits, saved, total)
@@ -4386,25 +4427,25 @@ mod tests {
                 });
             }
         }
-        let scan: Vec<_> = (0..20).flat_map(|_| 0..120).collect();
-        let repl: Vec<_> = (0..200)
-            .flat_map(|i| (0..30).map(move |n| if n < 24 { n % 8 } else { 8 + (i * 6 + n) % 80 }))
+        let scan: Vec<_> = (0..30).flat_map(|_| 0..800).collect();
+        let repl: Vec<_> = (0..800)
+            .flat_map(|i| (0..30).map(move |n| if n < 24 { n % 8 } else { 8 + (i * 6 + n) % 792 }))
             .collect();
-        let bound = CacheBound::new(30, 30 * 24);
         for (name, trace) in [("shift", &shift), ("scan", &scan), ("repl", &repl)] {
-            for (label, policy) in [
-                (
-                    "lru",
-                    Arc::new(Lru::with_bound(bound)) as Arc<dyn CachePolicy>,
-                ),
-                ("cost", Arc::new(CostAware::with_bound(bound))),
-                ("decay", Arc::new(DecayingCostAware::new(bound, 3000))),
-            ] {
-                let (hits, saved, total) = run(policy, trace);
-                println!(
-                    "{name} {label}: hits {hits}/{}; saved {saved}/{total} modeled ms",
-                    trace.len()
-                );
+            for size in [8, 80] {
+                let bound = CacheBound::new(size, size * 16);
+                let lru = run(Arc::new(Lru::with_bound(bound)), trace);
+                let cost = run(Arc::new(CostAware::with_bound(bound)), trace);
+                for half in [1000, 3000, 4096, 12000] {
+                    let decay = run(Arc::new(DecayingCostAware::new(bound, half)), trace);
+                    if name == "shift" {
+                        assert!(
+                            decay.1 >= cost.1,
+                            "shift {size} {half}: decay {decay:?}, cost {cost:?}"
+                        );
+                    }
+                    println!("{name} {size} {half}: lru {lru:?}; cost {cost:?}; decay {decay:?}");
+                }
             }
         }
     }

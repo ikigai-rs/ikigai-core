@@ -1,7 +1,8 @@
 # Decaying cost-aware eviction
 
 `decaying-cost-aware` is opt-in. Existing `cost-aware` and the default LRU keep
-their behavior. A cache lookup, including a miss or an unusable entry, advances a
+their behavior. It is a separate policy because changing `CostAware` would change
+behavior for hosts that already chose it. A cache lookup, including a miss or an unusable entry, advances a
 per-cache request clock. Each admitted entry begins with one use; each successful
 serve decays its count to that clock and adds one. On eviction its score is
 `cost_millis × decayed uses ÷ max(bytes, 1)`. The default half-life is 4096 lookups;
@@ -30,34 +31,65 @@ updated under the existing lock; sharing a policy does not share counts. Selecti
 still scans and evaluates an exponential per resident, so eviction overhead can
 increase. No timing or energy improvement is claimed.
 
+If step 2 lands, its per-cache `PolicyOrder` should absorb this policy's count
+and hit updates and replace the parallel `decay_half_life` and decay-facts seam
+for this policy. The transition must preserve the scanning fallback and existing
+custom policy behavior, with the API migration and compatibility settled in that
+separate design and review.
+
 ## Measurement
 
-Run `cargo test -p ikigai-core --lib cost_policy_workload_measurement -- --nocapture`.
-The deterministic trace uses the real `ReprCache`, 30 entries and 720 bytes,
-16- or 32-byte entries, with synthetic recomputation costs of 1 or 20 ms. Saved
-work is the sum of the assigned costs of hits, not measured elapsed time; it
-assumes independent recomputations and excludes cache overhead. There is no optimal
-offline baseline. The shifted set changes every 3000 lookups for eight phases;
-the scan repeats 120 entries in order 20 times; the REPL interleaves repeated
-access to eight hot entries with a rotating set. All rates include cold starts.
-Half-life is 3000 for all three traces. One run on Linux, rustc 1.100.1, debug
-profile, produced:
+Run `cargo test -p ikigai-core --release --lib cost_policy_workload_measurement -- --nocapture`.
+This deterministic test uses the real cache, 800 possible keys, equal 16-byte
+entries, and capacities of 8 and 80 entries (1% and 10%). The shifting hot set
+changes every 3,000 requests across eight phases; 90% of requests select its 100
+keys and the rest select across all 800. The scan reads all 800 in order 30 times.
+The REPL trace interleaves eight hot keys with 792 rotating keys. Each has 24,000
+lookups including cold starts. A separate seeded sequence assigns 1 or 20 ms to
+each request independently of the key and popularity; a miss records its observed
+cost. Thus a later request for the same key can cost something different, and the
+stored observation is an imperfect predictor. Saved work sums the assigned cost of
+hits (81,152 ms total per trace), not measured elapsed time. It excludes cache
+overhead and assumes independent recomputations. No offline optimum was calculated.
 
-| Trace | Policy | Hits / lookups | Modeled ms saved / total |
-|---|---|---:|---:|
-| Shift | LRU | 6411 / 24000 | 24708 / 90766 |
-| Shift | CostAware | 972 / 24000 | 14215 / 90766 |
-| Shift | DecayingCostAware | 1522 / 24000 | 25424 / 90766 |
-| Scan | LRU | 0 / 2400 | 0 / 9240 |
-| Scan | CostAware | 342 / 2400 | 6840 / 9240 |
-| Scan | DecayingCostAware | 342 / 2400 | 6840 / 9240 |
-| REPL | LRU | 4792 / 6000 | 27554 / 31935 |
-| REPL | CostAware | 4946 / 6000 | 30634 / 31935 |
-| REPL | DecayingCostAware | 4946 / 6000 | 30634 / 31935 |
+One run on Linux x86_64, rustc 1.100.1 and cargo 1.100.1, release profile:
+each policy cell gives hit rate and modeled milliseconds saved. Half-life applies
+only to the decaying policy; the baseline results are repeated for comparison.
 
-The shift reproduces an advantage in modeled work saved over the existing
-cost-aware policy, but not the external simulation's ratios or a general win:
-LRU has many more hits and nearly the same modeled saving here. These are three
-synthetic traces, one capacity and one half-life, not a production forecast. The
-scan has equal costs and sizes by entry across passes, and the REPL has no nested
-requests; neither measures real resolution time. Tune and measure with host traces.
+| Trace | Capacity | Half-life | LRU: hits; ms saved | CostAware: hits; ms saved | Decaying: hits; ms saved |
+|---|---:|---:|---:|---:|---:|
+| Shift | 8 | 1000 | 6.85%; 5,425 | 0.99%; 731 | 3.44%; 2,536 |
+| Shift | 8 | 3000 | 6.85%; 5,425 | 0.99%; 731 | 1.60%; 1,124 |
+| Shift | 8 | 4096 | 6.85%; 5,425 | 0.99%; 731 | 1.78%; 1,510 |
+| Shift | 8 | 12000 | 6.85%; 5,425 | 0.99%; 731 | 0.99%; 731 |
+| Shift | 80 | 1000 | 67.75%; 54,242 | 9.62%; 7,440 | 31.48%; 25,263 |
+| Shift | 80 | 3000 | 67.75%; 54,242 | 9.62%; 7,440 | 15.38%; 12,203 |
+| Shift | 80 | 4096 | 67.75%; 54,242 | 9.62%; 7,440 | 14.87%; 11,643 |
+| Shift | 80 | 12000 | 67.75%; 54,242 | 9.62%; 7,440 | 10.17%; 7,988 |
+| Scan | 8 | 1000 | 0.00%; 0 | 0.00%; 0 | 0.00%; 0 |
+| Scan | 8 | 3000 | 0.00%; 0 | 0.00%; 0 | 0.00%; 0 |
+| Scan | 8 | 4096 | 0.00%; 0 | 0.00%; 0 | 0.00%; 0 |
+| Scan | 8 | 12000 | 0.00%; 0 | 0.00%; 0 | 0.00%; 0 |
+| Scan | 80 | 1000 | 0.00%; 0 | 0.69%; 565 | 0.69%; 565 |
+| Scan | 80 | 3000 | 0.00%; 0 | 0.69%; 565 | 0.69%; 565 |
+| Scan | 80 | 4096 | 0.00%; 0 | 0.69%; 565 | 0.69%; 565 |
+| Scan | 80 | 12000 | 0.00%; 0 | 0.69%; 565 | 0.69%; 565 |
+| Repl | 8 | 1000 | 53.33%; 43,143 | 79.80%; 65,133 | 79.75%; 65,083 |
+| Repl | 8 | 3000 | 53.33%; 43,143 | 79.80%; 65,133 | 79.80%; 65,133 |
+| Repl | 8 | 4096 | 53.33%; 43,143 | 79.80%; 65,133 | 79.80%; 65,133 |
+| Repl | 8 | 12000 | 53.33%; 43,143 | 79.80%; 65,133 | 79.80%; 65,133 |
+| Repl | 80 | 1000 | 79.97%; 65,286 | 79.97%; 65,286 | 79.97%; 65,286 |
+| Repl | 80 | 3000 | 79.97%; 65,286 | 79.97%; 65,286 | 79.97%; 65,286 |
+| Repl | 80 | 4096 | 79.97%; 65,286 | 79.97%; 65,286 | 79.97%; 65,286 |
+| Repl | 80 | 12000 | 79.97%; 65,286 | 79.97%; 65,286 | 79.97%; 65,286 |
+
+The narrower result holds here: decay saves at least as much modeled work as
+CostAware in every shifting cell, and the test asserts that ordering. The broader
+claim that it is the best online policy does **not** hold: LRU saves substantially
+more on this shifting trace at both capacities and all half-lives. Scan and REPL
+mostly tie the cost policies; decay saves slightly less than CostAware in the REPL
+at 8 entries and a 1,000-request half-life. The default 4,096 is included, but one
+seed and these synthetic workloads do not establish general rankings. Equal sizes,
+variable per-request costs, the absence of nested requests, and the lack of an
+optimal baseline limit comparison with the original sized-entry simulation. Measure
+host traces and real resolution costs before choosing a policy.
