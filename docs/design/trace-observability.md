@@ -279,12 +279,18 @@ Each span the kernel records carries a `verb` note with one of `source`, `sink`,
 It does not change which requests get spans.
 
 `Tracer::wants_dependencies` defaults to `false`. When it returns `true`, the
-kernel adds one `depends-on` note per recorded golden thread, using the same
-plain name as the text face of `urn:kernel:threads`. Computed answers use their
-effective set, cache hits use the set held by the entry, and failed invocations
-use their recorded failure dependencies. An empty set adds no dependency
-notes. A span lists at most 32 names, in no guaranteed order. If more exist,
-one `depends-on-more` note gives the number not shown.
+kernel adds one `depends-on` note per name in the answer's dependency set,
+using the same plain name as the text face of `urn:kernel:threads`. Computed
+answers use their effective set. Cache hits and newly cached failures use
+the stored set. Other failed invocations use their recorded failure
+dependencies. An empty set adds no dependency notes, and a resolution miss
+does not carry any.
+
+A span lists at most 32 names, followed by a `depends-on-more` note giving
+the number not shown if any were omitted. Today, representation sets are
+visited in intern order, which follows allocation and can differ across
+processes. Failure sets are visited in name order. Neither order is part
+of the trace contract.
 
 These notes add no argument values or representation bytes and change no
 `TraceEvent` fields or postcard layout. `Invocation::record_subtree` keeps

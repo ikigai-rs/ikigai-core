@@ -210,13 +210,21 @@ pub struct TraceEvent {
 
 /// The [`TraceEvent::notes`] key for the span's verb: `source`, `sink`,
 /// `exists`, `delete`, or `meta`. Every locally recorded span has one.
+///
+/// ```
+/// use ikigai_core::{DEPENDS_ON_MORE_NOTE, DEPENDS_ON_NOTE, VERB_NOTE};
+///
+/// assert_eq!(VERB_NOTE, "verb");
+/// assert_eq!(DEPENDS_ON_NOTE, "depends-on");
+/// assert_eq!(DEPENDS_ON_MORE_NOTE, "depends-on-more");
+/// ```
 pub const VERB_NOTE: &str = "verb";
 
-/// The [`TraceEvent::notes`] key for a recorded golden thread, using the same
-/// name as the text face of `urn:kernel:threads`. When the tracer
-/// [opts in](Tracer::wants_dependencies), a span has one note per recorded
-/// dependency, up to 32. A cache hit uses the stored set. An empty set
-/// produces no dependency notes. Order is not part of the contract.
+/// The [`TraceEvent::notes`] key for a name in the answer's dependency set.
+/// When the tracer [opts in](Tracer::wants_dependencies), a span has one note
+/// per name, up to 32, using the same spelling as the text face of
+/// `urn:kernel:threads`. A cache hit uses the stored set. An empty set produces
+/// no dependency notes. Order is not part of the contract.
 pub const DEPENDS_ON_NOTE: &str = "depends-on";
 
 /// The [`TraceEvent::notes`] key for the decimal number of dependencies omitted
@@ -3961,7 +3969,9 @@ impl Kernel {
 
     /// What a failed invocation depended on ([`Invocation::failure_dependencies`]),
     /// with the failure cached when its endpoint stated an expiry and `key` is given (a
-    /// cacheable verb): its expiry is then the time it is served until.
+    /// cacheable verb): its expiry is then the time it is served until. Return the
+    /// stored set separately for tracing, without changing the dependencies reported
+    /// to the issuing invocation.
     #[inline(never)]
     fn failed_dependencies(
         &self,
@@ -3970,14 +3980,14 @@ impl Kernel {
         error: &Error,
         taken: crate::cache::CutSnapshot,
         incoming: Option<&Provenance>,
-    ) -> Dependencies {
+    ) -> (Dependencies, Option<BTreeSet<Thread>>) {
         let request = invocation.request;
         let mut depended = invocation.failure_dependencies(&request.target);
-        if let Some((key, row)) = key {
+        let cached = if let Some((key, row)) = key {
             let stated = invocation
                 .stated_failure_expiry()
                 .map(|until| self.on_kernel_clock(until, invocation.scope().now()));
-            depended.failure_until = self.cache_failure(
+            self.cache_failure(
                 key,
                 request,
                 error,
@@ -3991,16 +4001,20 @@ impl Kernel {
                     clean: depended.clean,
                 },
                 row,
-            );
-        }
-        if let Some(until) = depended.failure_until {
+            )
+        } else {
+            None
+        };
+        let stored_threads = cached.map(|(until, threads)| {
+            depended.failure_until = Some(until);
             depended.expiry = Expiry::At(until);
-        }
-        depended
+            threads
+        });
+        (depended, stored_threads)
     }
 
     /// Store a failure its endpoint answered with a stated expiry (ledger #2657), and
-    /// say until when — `None` when it is not cached, which is every failure but one
+    /// return its deadline and stored set. Returns `None` for every failure but one
     /// that: stated an expiry; is not a denial or a miss; was answered on a kernel with
     /// a clock, before its expiry; depended on nothing volatile; and was not raced by a
     /// cut. The expiry is clamped to `now + failure_ceiling` and met with what the
@@ -4017,7 +4031,7 @@ impl Kernel {
         incoming: Option<&Provenance>,
         depth: crate::cache::DepthFacts,
         row: u32,
-    ) -> Option<Time> {
+    ) -> Option<(Time, BTreeSet<Thread>)> {
         let stated = stated?;
         // A denial has no thread to cut; a miss already hangs one; a depth refusal is
         // never cached (B.7): it is answered for the depth it was refused at, and a
@@ -4072,7 +4086,7 @@ impl Kernel {
                 row,
             )
             .ok()?;
-        Some(until)
+        Some((until, threads))
     }
 
     /// The cached failures (ledger #2657) as the `urn:kernel:cache` and
@@ -4460,7 +4474,8 @@ impl Kernel {
     /// or inside a non-empty chain (the name may well be bound in the root, and the
     /// chain is why it was not reached). Nothing ran, so — like a denial — no
     /// observer inside an endpoint can ever report it. A plain miss in the empty
-    /// chain records nothing, unchanged.
+    /// chain records nothing, unchanged. Miss spans omit dependency notes so a
+    /// concealed refusal and a miss have the same notes.
     #[allow(clippy::too_many_arguments)]
     fn trace_miss(
         &self,
@@ -4471,7 +4486,6 @@ impl Kernel {
         parent: Option<u64>,
         alias: Option<&AliasHop>,
         scope: &Scope,
-        missed: &[Thread],
     ) {
         let Some(trace_scope) = trace else {
             return;
@@ -4486,9 +4500,6 @@ impl Kernel {
         notes.extend(scope_notes(scope));
         if !scope.is_empty() {
             notes.push((SCOPE_MISS_NOTE.to_string(), target.as_str().to_string()));
-        }
-        if !missed.is_empty() && trace_scope.tracer.wants_dependencies() {
-            append_dependency_notes(&mut notes, missed.len(), missed.iter());
         }
         let event = TraceEvent {
             target: target.as_str().to_string(),
@@ -5962,7 +5973,6 @@ impl Kernel {
                     parent,
                     alias.as_ref(),
                     &scope,
-                    &missed,
                 );
                 // ★ A TOTAL MISS rests on every dynamic space the walk reached binding
                 // nothing here: the threads it recorded ride the failure to whatever
@@ -6133,7 +6143,6 @@ impl Kernel {
                 parent,
                 hop,
                 &scope,
-                &[],
             );
             return Err(Error::Unresolved(target.clone()));
         }
@@ -6569,7 +6578,7 @@ impl Kernel {
             &[String],
         ),
     ) -> Error {
-        let depended = self.failed_dependencies(
+        let (depended, stored_threads) = self.failed_dependencies(
             invocation,
             cacheable_verb.then_some((key, row)),
             &error,
@@ -6628,7 +6637,7 @@ impl Kernel {
                 false,
                 notes,
                 scope,
-                TraceDependencies::Failure(&depended.threads),
+                TraceDependencies::Failure(stored_threads.as_ref().unwrap_or(&depended.threads)),
             );
         }
         if let Some(failed) = failed {

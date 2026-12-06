@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use futures::executor::block_on;
 use ikigai_core::{
-    ArgRef, AsyncFnEndpoint, Capability, Description, EndpointSpace, Error, Exact, FixedClock,
-    FnEndpoint, Iri, Kernel, MetaRenderer, ReprType, Representation, Request, Time, TraceEvent,
-    Tracer, Verb, DEPENDS_ON_MORE_NOTE, DEPENDS_ON_NOTE, FAILED_NOTE, VERB_NOTE,
+    ArgRef, AsyncFnEndpoint, Capability, Description, EndpointSpace, Error, Exact, Expiry,
+    FixedClock, FnEndpoint, Iri, Kernel, MetaRenderer, Provenance, ReprType, Representation,
+    Request, Time, TraceEvent, Tracer, Verb, DEPENDS_ON_MORE_NOTE, DEPENDS_ON_NOTE, FAILED_NOTE,
+    VERB_NOTE,
 };
 
 #[derive(Default)]
@@ -214,10 +215,10 @@ fn dependency_notes_stop_at_32_and_report_the_remainder() {
     let kernel = Kernel::new(Arc::new(EndpointSpace::new().bind(
         Exact::new("urn:trace:many"),
         FnEndpoint::new("many", |inv| {
-            let count = if inv.request.verb == Verb::Source {
-                37
-            } else {
-                32
+            let count = match inv.request.verb {
+                Verb::Source => 37,
+                Verb::Sink => 33,
+                _ => 32,
             };
             Ok((0..count).fold(answer(), |r, n| {
                 r.depends_on(format!("urn:trace:thread:{n}"))
@@ -227,7 +228,11 @@ fn dependency_notes_stop_at_32_and_report_the_remainder() {
     // Exercise the globally installed tracer too.
     let tracer = Arc::new(Recorder::<true>::default());
     kernel.set_tracer(tracer.clone());
-    for (verb, remainder) in [(Verb::Source, &["5"][..]), (Verb::Exists, &[][..])] {
+    for (verb, remainder) in [
+        (Verb::Source, &["5"][..]),
+        (Verb::Sink, &["1"][..]),
+        (Verb::Exists, &[][..]),
+    ] {
         let repr =
             block_on(kernel.issue(request(verb, "urn:trace:many"), &Capability::root())).unwrap();
         let events = tracer.take();
@@ -292,5 +297,41 @@ fn a_failed_subrequest_keeps_its_verb_and_dependencies_even_on_a_hit() {
             .notes
             .iter()
             .all(|(_, value)| value != "private error detail"));
+    }
+}
+
+#[test]
+fn a_piped_failure_notes_the_same_set_on_compute_and_hit() {
+    let kernel = Kernel::new(Arc::new(EndpointSpace::new().bind(
+        Exact::new("urn:trace:piped"),
+        FnEndpoint::new("piped", |inv| {
+            inv.depends_on("urn:trace:failed-origin");
+            inv.failure_expires_at(Time::from_millis(2_000));
+            Err(Error::Endpoint("piped failure".into()))
+        }),
+    )))
+    .with_clock(Arc::new(FixedClock::at(1_000)));
+    let tracer = Arc::new(Recorder::<true>::default());
+    kernel.set_tracer(tracer.clone());
+    let incoming = Provenance::new(Expiry::Never, BTreeSet::from(["urn:up:stream".into()]));
+    for cache_hit in [false, true] {
+        let error = block_on(kernel.issue_with_incoming(
+            request(Verb::Source, "urn:trace:piped"),
+            &Capability::root(),
+            incoming.clone(),
+        ))
+        .unwrap_err();
+        assert!(matches!(error, Error::Endpoint(_)));
+        let events = tracer.take();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].cache_hit, cache_hit);
+        assert_eq!(
+            dependencies(&events[0]),
+            BTreeSet::from([
+                "urn:trace:piped",
+                "urn:trace:failed-origin",
+                "urn:up:stream"
+            ]),
+        );
     }
 }
