@@ -19,6 +19,10 @@
 
 ### Fixed
 
+- Requests made from a self-delegating mapper and directly from the same level now share
+  a cache entry when the mapper's found path differs only by consecutive copies of that
+  level (ledger #4766). This is a patch-level change.
+
 - **A debug build fits the default nesting budget on a 2 MiB thread again** (ledger #4672,
   follow-up of ledger #4670). `Kernel::issue_answer` keeps only its awaits in its async body: its
   synchronous head (`prepare`), the cache lookup (`cached_answer`), the invocation it builds

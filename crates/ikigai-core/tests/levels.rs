@@ -7,15 +7,15 @@
 //! keys and traces to the kernel before levels existed.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use futures::executor::block_on;
 use ikigai_core::testkit;
 use ikigai_core::{
     builtins, ArgRef, AsyncFnEndpoint, Capability, Confine, Description, EndpointSpace, Error,
     Exact, Fallback, FnEndpoint, Invocation, Iri, Kernel, Level, MetaRenderer, Mount, ReprType,
-    Representation, Request, Resolution, Scope, Space, TraceEvent, Tracer, Verb, LEVEL_NOTE,
-    SCOPE_NOTE,
+    Representation, Request, Resolution, Rewrite, Scope, Space, TraceEvent, Tracer, Verb,
+    LEVEL_NOTE, SCOPE_NOTE,
 };
 
 fn iri(s: &str) -> Iri {
@@ -488,6 +488,84 @@ fn an_injected_corridor_still_stands_in_for_a_name_inside_a_level() {
         seen.lock().unwrap()[1],
         "rules: urn:ctx:game:7 @urn:example:level:game root"
     );
+}
+
+#[test]
+fn a_self_delegating_mapper_shares_the_direct_levels_cache_entry() {
+    // The weak delegate lets the mapper reenter the very same Level without an
+    // ownership cycle. The rewrite leaves its family, so the second walk hits
+    // the reader directly.
+    struct Delegate(Weak<Level>);
+    impl Space for Delegate {
+        fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+            self.0.upgrade().unwrap().resolve(request, scope)
+        }
+    }
+
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let hits = Arc::new(AtomicU32::new(0));
+    let level = Arc::new_cyclic(|this| {
+        let reads = reads.clone();
+        let hits = hits.clone();
+        Level::new(
+            iri("urn:level:m"),
+            Arc::new(Fallback::new(vec![
+                Arc::new(Mount::new(
+                    "urn:m:alias",
+                    Arc::new(Rewrite::new(Arc::new(Delegate(this.clone())), |_| {
+                        Some(iri("urn:m:read"))
+                    })),
+                )),
+                Arc::new(
+                    EndpointSpace::new()
+                        .bind(
+                            Exact::new("urn:m:read"),
+                            AsyncFnEndpoint::new("reader", move |inv| {
+                                let reads = reads.clone();
+                                Box::pin(async move {
+                                    let answer = inv.source(&iri("urn:m:data")).await?;
+                                    reads.lock().unwrap().push(answer.threads().clone());
+                                    Ok(text(&answer.bytes))
+                                })
+                            }),
+                        )
+                        .bind(
+                            Exact::new("urn:m:data"),
+                            FnEndpoint::new("data", move |_| {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                Ok(text(b"data").cacheable().depends_on("urn:m:origin"))
+                            }),
+                        ),
+                ),
+            ])),
+        )
+    });
+    let Resolution::Hit(mapped) = level.resolve(&source("urn:m:alias"), &Scope::empty()) else {
+        panic!("the mapper did not resolve");
+    };
+    assert_eq!(mapped.levels().len(), 2);
+    let kernel = Kernel::new(level);
+    assert_eq!(get(&kernel, "urn:m:alias"), "data");
+    assert_eq!(get(&kernel, "urn:m:read"), "data");
+    let readout = get(&kernel, "urn:kernel:cache");
+    assert_eq!(
+        readout
+            .lines()
+            .filter(|line| line.split_whitespace().next() == Some("urn:m:data"))
+            .count(),
+        1,
+        "{readout}",
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Force a direct computation too, so the dependency comparison cannot pass
+    // just because both answers were served from the same entry.
+    kernel.cut("urn:m:origin");
+    assert_eq!(get(&kernel, "urn:m:read"), "data");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let reads = reads.lock().unwrap();
+    assert_eq!(reads[0], reads[1]);
+    assert_eq!(reads[0], reads[2]);
 }
 
 #[test]
