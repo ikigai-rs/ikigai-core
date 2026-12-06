@@ -40,6 +40,10 @@
   80 ns more (+6.5 to +7.1%, 1,145 to 1,226 ns not stored; the least steady point, its runs
   spread by about 3%).
 
+### Documentation
+
+- Measured [fixed and per-entry thread cut costs](docs/design/cut-cost.md) at depths 1, 3, and 6 with the cone off and on (ledger #4765).
+
 ## 0.5.10
 
 ### Added

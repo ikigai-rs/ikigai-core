@@ -213,6 +213,9 @@ The walk is still linear, and about 3 times cheaper: the stamps are an atomic in
 they were a `HashMap` insert per set. The cost that matters for the lock is gone, since it no
 longer holds it.
 
+For fixed and per-entry cut costs at shallow depths, see the
+[refill-before-cut measurements](cut-cost.md).
+
 ### Spreadsheet edit (40 × 26 grid, cut of one cell)
 
 | | cut | read after the cut |
