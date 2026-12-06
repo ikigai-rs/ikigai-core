@@ -17,7 +17,9 @@
   hears a cut only while a cache entry of its partition is resident, so a cut during the
   caller's re-read is not heard: re-read after every drain, a `cuts 0` deadline included.
   Delivery is at most once. Listeners do not survive a kernel restart. Ids use RFC 3986
-  unreserved characters, at most 128 (`is_listener_id`). At most 16 listeners per capability.
+  unreserved characters, at most 128 (`is_listener_id`). At most 16 listeners per scope set, 1024 in the kernel and 64 names per listener;
+  a revoked listener is reclaimed at the next create, and on a kernel with a `Clock` one not
+  drained for 600 seconds is reclaimed. `source urn:kernel:listener` lists the caller's own.
   A wait needs a host timer, `Kernel::with_timer` (the new `Timer` trait); without one a
   non-zero wait is refused. A wake is a hint, never proof: read again. This is a patch-level
   addition.
