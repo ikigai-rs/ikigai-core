@@ -1,0 +1,323 @@
+//! The listener resource, `urn:kernel:listener:id:{id}`, and its long-poll drain
+//! (ledger #4112; design note `docs/design/events-and-resources.md`, sections 8.3 and 9.1).
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::executor::block_on;
+use ikigai_core::{
+    is_listener_id, ArgRef, BoxFuture, Capability, EndpointSpace, Error, Exact, FnEndpoint, Iri,
+    Kernel, ReprType, Representation, Request, Timer, Verb, CAP_LISTEN, LISTENERS_PER_CAPABILITY,
+    LISTENER_ID_PREFIX, MAX_LISTENER_ID_LEN,
+};
+
+/// A timer that sleeps on a real thread: enough for a test, and what a host does.
+struct ThreadTimer;
+
+impl Timer for ThreadTimer {
+    fn sleep(&self, duration: Duration) -> BoxFuture<()> {
+        let (tx, rx) = futures::channel::oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            std::thread::sleep(duration);
+            let _ = tx.send(());
+        });
+        Box::pin(async move {
+            let _ = rx.await;
+        })
+    }
+}
+
+/// A timer whose every deadline has already passed.
+struct Elapsed;
+
+impl Timer for Elapsed {
+    fn sleep(&self, _: Duration) -> BoxFuture<()> {
+        Box::pin(async {})
+    }
+}
+
+const CELL: &str = "urn:example:cell";
+
+fn kernel_with(timer: Option<Arc<dyn Timer>>, reads: Arc<AtomicUsize>) -> Arc<Kernel> {
+    let value = Arc::new(Mutex::new(0u32));
+    let cell = FnEndpoint::new("cell", move |inv| match inv.request.verb {
+        Verb::Sink => {
+            *value.lock().unwrap() += 1;
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                b"ok".to_vec(),
+            ))
+        }
+        _ => {
+            reads.fetch_add(1, Ordering::SeqCst);
+            let v = *value.lock().unwrap();
+            Ok(
+                Representation::new(ReprType::new("text/plain"), v.to_string().into_bytes())
+                    .cacheable(),
+            )
+        }
+    });
+    let kernel = Kernel::new(Arc::new(EndpointSpace::new().bind(Exact::new(CELL), cell)));
+    Arc::new(match timer {
+        Some(timer) => kernel.with_timer(timer),
+        None => kernel,
+    })
+}
+
+fn kernel() -> Arc<Kernel> {
+    kernel_with(Some(Arc::new(ThreadTimer)), Arc::default())
+}
+
+fn iri(s: &str) -> Iri {
+    Iri::parse(s).unwrap()
+}
+
+fn issue(kernel: &Kernel, request: Request, cap: &Capability) -> Result<String, Error> {
+    block_on(kernel.issue(request, cap)).map(|r| String::from_utf8(r.bytes).unwrap())
+}
+
+fn create(kernel: &Kernel, cap: &Capability) -> Result<String, Error> {
+    let request = Request::new(Verb::Sink, iri("urn:kernel:listener"))
+        .with_arg("exact", ArgRef::Inline(CELL.as_bytes().to_vec()));
+    issue(kernel, request, cap).map(|body| body.trim().to_string())
+}
+
+fn drain(kernel: &Kernel, listener: &str, wait: u64, cap: &Capability) -> Result<String, Error> {
+    let request = Request::new(Verb::Source, iri(listener))
+        .with_arg("wait", ArgRef::Inline(wait.to_string().into_bytes()));
+    issue(kernel, request, cap)
+}
+
+fn read(kernel: &Kernel, cap: &Capability) -> String {
+    issue(kernel, Request::new(Verb::Source, iri(CELL)), cap).unwrap()
+}
+
+fn write(kernel: &Kernel, cap: &Capability) {
+    let request =
+        Request::new(Verb::Sink, iri(CELL)).with_arg("content", ArgRef::Inline(b"x".to_vec()));
+    issue(kernel, request, cap).unwrap();
+}
+
+/// A reader that may listen and may read the cell (non-root: it hears only what its
+/// own cached reads rest on).
+fn reader() -> Capability {
+    Capability::scoped([CAP_LISTEN, "urn:cap:example:reader"])
+}
+
+#[test]
+fn a_created_listener_is_named_inside_the_events_alphabet_and_drains_a_cut() {
+    let kernel = kernel();
+    let root = Capability::root();
+    let listener = create(&kernel, &root).unwrap();
+    let id = listener
+        .strip_prefix(LISTENER_ID_PREFIX)
+        .expect("{listener}");
+    assert!(is_listener_id(id), "{id}");
+    assert!(id.len() <= MAX_LISTENER_ID_LEN);
+    assert_eq!(
+        drain(&kernel, &listener, 0, &root).unwrap(),
+        "cuts 0\ndropped 0\n"
+    );
+    kernel.cut(CELL);
+    let body = drain(&kernel, &listener, 0, &root).unwrap();
+    assert!(body.starts_with("cuts 1\ndropped 0\ncut "), "{body}");
+    assert!(body.ends_with(&format!(" {CELL}\n")), "{body}");
+    // Deleted, then gone.
+    issue(&kernel, Request::new(Verb::Delete, iri(&listener)), &root).unwrap();
+    assert!(matches!(
+        drain(&kernel, &listener, 0, &root),
+        Err(Error::Denied(_))
+    ));
+}
+
+#[test]
+fn the_id_alphabet_is_rfc_3986_unreserved_and_at_most_128() {
+    assert!(is_listener_id("aZ09-._~"));
+    assert!(is_listener_id(&"a".repeat(128)));
+    assert!(!is_listener_id(&"a".repeat(129)));
+    for bad in ["", "a/b", "a:b", "a%20", "a b", "é"] {
+        assert!(!is_listener_id(bad), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_wait_wakes_on_a_cut_and_answers_it() {
+    let kernel = kernel();
+    let root = Capability::root();
+    let listener = create(&kernel, &root).unwrap();
+    let cutter = {
+        let kernel = kernel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            kernel.cut(CELL);
+        })
+    };
+    let started = std::time::Instant::now();
+    let body = drain(&kernel, &listener, 30, &root).unwrap();
+    cutter.join().unwrap();
+    assert!(body.starts_with("cuts 1\n"), "{body}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "woke on the cut, not the deadline"
+    );
+}
+
+#[test]
+fn a_wait_ends_on_its_deadline_with_no_cuts() {
+    let kernel = kernel_with(Some(Arc::new(Elapsed)), Arc::default());
+    let root = Capability::root();
+    let listener = create(&kernel, &root).unwrap();
+    assert_eq!(
+        drain(&kernel, &listener, 5, &root).unwrap(),
+        "cuts 0\ndropped 0\n"
+    );
+}
+
+#[test]
+fn a_kernel_with_no_timer_refuses_a_wait_rather_than_block() {
+    let kernel = kernel_with(None, Arc::default());
+    let root = Capability::root();
+    let listener = create(&kernel, &root).unwrap();
+    let error = drain(&kernel, &listener, 5, &root).unwrap_err();
+    assert!(matches!(error, Error::Unsupported { .. }), "{error}");
+    assert!(error.to_string().contains("no timer"), "{error}");
+    // A drain without a wait still answers.
+    assert_eq!(
+        drain(&kernel, &listener, 0, &root).unwrap(),
+        "cuts 0\ndropped 0\n"
+    );
+}
+
+#[test]
+fn the_id_is_not_a_bearer_token() {
+    let kernel = kernel();
+    let mine = reader();
+    let theirs = Capability::scoped([CAP_LISTEN, "urn:cap:example:other"]);
+    let listener = create(&kernel, &mine).unwrap();
+    for error in [
+        drain(&kernel, &listener, 0, &theirs).unwrap_err(),
+        issue(&kernel, Request::new(Verb::Delete, iri(&listener)), &theirs).unwrap_err(),
+        // The root authority does not get someone else's listener by its id either.
+        drain(&kernel, &listener, 0, &Capability::root()).unwrap_err(),
+    ] {
+        assert!(matches!(error, Error::Denied(_)), "{error}");
+        assert!(error.to_string().contains("not a bearer token"), "{error}");
+    }
+    // An unknown id is refused in the same words: an id cannot be probed.
+    let unknown = format!("{LISTENER_ID_PREFIX}0-0000000000000000");
+    let error = drain(&kernel, &unknown, 0, &mine).unwrap_err();
+    assert!(error.to_string().contains("not a bearer token"), "{error}");
+    // Still the creator's.
+    assert!(drain(&kernel, &listener, 0, &mine).is_ok());
+    // And without the listen scope, nothing at all.
+    let no_listen = Capability::scoped(["urn:cap:example:reader"]);
+    assert!(matches!(create(&kernel, &no_listen), Err(Error::Denied(_))));
+}
+
+#[test]
+fn revoking_mid_wait_refuses_that_drain_and_the_next() {
+    let kernel = kernel();
+    let mine = reader();
+    read(&kernel, &mine); // the reader hears only threads its own reads rest on
+    let listener = create(&kernel, &mine).unwrap();
+    let waiter = {
+        let (kernel, listener, mine) = (kernel.clone(), listener.clone(), mine.clone());
+        std::thread::spawn(move || drain(&kernel, &listener, 30, &mine))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(kernel.revoke_listeners(&mine), 1);
+    let started = std::time::Instant::now();
+    let error = waiter.join().unwrap().unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the wait woke on the revocation"
+    );
+    assert!(matches!(error, Error::Denied(_)), "{error}");
+    assert!(error.to_string().contains("revoked"), "{error}");
+    // A cut after revocation is not heard, and the next drain is refused too.
+    kernel.cut(CELL);
+    let error = drain(&kernel, &listener, 0, &mine).unwrap_err();
+    assert!(error.to_string().contains("revoked"), "{error}");
+}
+
+#[test]
+fn listeners_and_waits_are_bounded_and_the_refusal_names_the_bound() {
+    let kernel = kernel();
+    let root = Capability::root();
+    let mut made = Vec::new();
+    for _ in 0..LISTENERS_PER_CAPABILITY {
+        made.push(create(&kernel, &root).unwrap());
+    }
+    let error = create(&kernel, &root).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("({LISTENERS_PER_CAPABILITY})")),
+        "{error}"
+    );
+    // Another capability has its own bound.
+    assert!(create(&kernel, &reader()).is_ok());
+    let error = drain(&kernel, &made[0], 61, &root).unwrap_err();
+    assert!(error.to_string().contains("(60 seconds)"), "{error}");
+    // Deleting one frees a place.
+    issue(&kernel, Request::new(Verb::Delete, iri(&made[0])), &root).unwrap();
+    assert!(create(&kernel, &root).is_ok());
+}
+
+#[test]
+fn one_wait_at_a_time_per_listener() {
+    let kernel = kernel();
+    let root = Capability::root();
+    let listener = create(&kernel, &root).unwrap();
+    let first = {
+        let (kernel, listener) = (kernel.clone(), listener.clone());
+        std::thread::spawn(move || drain(&kernel, &listener, 30, &Capability::root()))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    let error = drain(&kernel, &listener, 5, &root).unwrap_err();
+    assert!(matches!(error, Error::Conflict(_)), "{error}");
+    kernel.cut(CELL);
+    assert!(first.join().unwrap().unwrap().starts_with("cuts 1\n"));
+}
+
+/// The acceptance test (section 8.3): a worker that reads, waits and reads again on a
+/// wake makes one read per change, not one per poll interval. Three writes, spread out;
+/// the worker's reads are the first one and one per change.
+#[test]
+fn a_worker_makes_one_request_per_change() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let kernel = kernel_with(Some(Arc::new(ThreadTimer)), reads.clone());
+    let mine = reader();
+    let writer = Capability::root();
+
+    assert_eq!(read(&kernel, &mine), "0");
+    let listener = create(&kernel, &mine).unwrap();
+    let writes = {
+        let kernel = kernel.clone();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                std::thread::sleep(Duration::from_millis(150));
+                write(&kernel, &writer);
+            }
+        })
+    };
+    let mut seen = Vec::new();
+    let mut drains = 0;
+    while seen.len() < 3 {
+        let body = drain(&kernel, &listener, 30, &mine).unwrap();
+        drains += 1;
+        // A wake is a hint: read again to learn what changed.
+        if !body.starts_with("cuts 0\n") {
+            seen.push(read(&kernel, &mine));
+        }
+    }
+    writes.join().unwrap();
+    assert_eq!(seen, ["1", "2", "3"]);
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        4,
+        "one read first, then one per change"
+    );
+    assert_eq!(drains, 3, "one drain per change: no wake without a cut");
+}

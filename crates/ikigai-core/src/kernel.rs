@@ -922,6 +922,11 @@ pub struct Kernel {
     /// The registered cut listeners ([`listen`](Self::listen)). With none registered
     /// a cut pays one atomic load for them.
     listeners: Listeners,
+    /// The listener resources, `urn:kernel:listener:id:{id}` ([`crate::listener`]).
+    listener_registry: crate::listener::ListenerRegistry,
+    /// The host's timer, which a listener drain's `wait=` needs
+    /// ([`with_timer`](Self::with_timer)). Absent ⇒ a non-zero wait is refused.
+    timer: Option<Arc<dyn crate::listener::Timer>>,
 }
 
 /// How many scope names [`Kernel::remember_scope`] keeps beyond twice the cache's
@@ -2276,6 +2281,8 @@ impl Kernel {
             seals,
             grants: crate::grant::Grants::default(),
             listeners: Listeners::default(),
+            listener_registry: Default::default(),
+            timer: None,
         }
     }
 
@@ -3038,6 +3045,22 @@ impl Kernel {
             kernel.self_ref = Some(weak.clone());
             kernel
         })
+    }
+
+    /// Inject the [`Timer`](crate::Timer) a listener drain's `wait=` sleeps on
+    /// (builder). Without one, `source urn:kernel:listener:id:{id} wait={s}` with a
+    /// non-zero wait is refused, rather than block with no deadline.
+    pub fn with_timer(mut self, timer: Arc<dyn crate::listener::Timer>) -> Self {
+        self.timer = Some(timer);
+        self
+    }
+
+    pub(crate) fn timer(&self) -> Option<Arc<dyn crate::listener::Timer>> {
+        self.timer.clone()
+    }
+
+    pub(crate) fn listener_registry(&self) -> &crate::listener::ListenerRegistry {
+        &self.listener_registry
     }
 
     /// Inject the [`Clock`] the kernel uses for operational time, including
@@ -5327,6 +5350,25 @@ impl Kernel {
         capability: &Capability,
         ctx: IssueCtx<'_>,
     ) -> Result<Answer> {
+        let listener_op = kernel_op(request.target.as_str())
+            .filter(|op| *op == "listener" || op.starts_with("listener:"))
+            .filter(|_| request.verb != Verb::Meta)
+            .map(str::to_owned);
+        if let Some(op) = listener_op {
+            // A listener resource WAITS, so it is answered here, on the async path,
+            // ahead of the synchronous head, and never stored (`crate::listener`).
+            for scope in crate::kernel_ops::required_scopes(&op, request.verb) {
+                if !capability.allows(&scope) {
+                    return Err(Error::Denied(
+                        format!("capability does not grant `{scope}`").into(),
+                    ));
+                }
+            }
+            refuse_attached_to_kernel_op(&request, &ctx.run)?;
+            return Box::pin(self.answer_listener(&op, &request, capability))
+                .await
+                .map(|repr| Answer::Body(repr.into_body()));
+        }
         let Prepared {
             mut request,
             parent,

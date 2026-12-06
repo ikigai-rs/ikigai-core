@@ -4,6 +4,19 @@
 
 ### Added
 
+- **Wait for a change instead of polling: listener resources** (ledger #4112, design note
+  `docs/design/events-and-resources.md` sections 8.3 and 9.1). `sink urn:kernel:listener
+  exact=… prefix=…` creates a cut listener under the caller's capability and answers its IRI,
+  `urn:kernel:listener:id:{id}`; `source` on that IRI drains it, and `wait={s}` (at most 60)
+  waits for a cut and answers `cuts 0` at the deadline; `delete` removes it. Every verb needs `urn:cap:kernel:listen`. The id
+  is not a bearer token: only the creating capability may drain or delete it, and its grant is
+  checked again at every drain, on each wake and each re-arm. `Kernel::revoke_listeners` stops
+  a revoked capability's listeners and wakes their waits, which are refused. Ids use RFC 3986
+  unreserved characters, at most 128 (`is_listener_id`). At most 16 listeners per capability.
+  A wait needs a host timer, `Kernel::with_timer` (the new `Timer` trait); without one a
+  non-zero wait is refused. A wake is a hint, never proof: read again. This is a patch-level
+  addition.
+
 - The `decaying-cost-aware` cache policy is opt-in; `half_life_requests` is
   positive, defaults to 4096, and can be set per partition. All defaults remain
   unchanged (ledger #4764). This is a patch-level addition.

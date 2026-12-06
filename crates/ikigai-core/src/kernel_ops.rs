@@ -64,6 +64,7 @@ pub(crate) const OPS: &[&str] = &[
     "cut",
     "dependents",
     "explain",
+    "listener",
     "scheduler",
     "threads",
     "topology",
@@ -96,6 +97,8 @@ pub(crate) fn description(op: &str) -> Option<Description> {
         "cut" => cut(),
         "dependents" => dependents(),
         "explain" => explain(),
+        "listener" => listener(),
+        op if op.starts_with("listener:id:") => listener_id(),
         "scheduler" => scheduler(),
         "threads" => threads(),
         "topology" => topology(),
@@ -231,6 +234,66 @@ fn catalog() -> Description {
         .requires(CAP_INSPECT)
         .input(single_face("text/turtle"))
         .output(TEXT_TURTLE)
+}
+
+/// The description of `urn:kernel:listener` — create and list listener resources.
+fn listener() -> Description {
+    Description::new("kernel-listener")
+        .title("Listeners")
+        .summary(
+            "Wait for a change instead of polling. Sink creates a listener for the threads named \
+             by exact= and prefix= (comma- or space-separated) and answers its IRI, \
+             urn:kernel:listener:id:{id}. A listener hears what its creator's capability may hear: root every matching cut, \
+             any other capability only cuts of threads its own cached reads rest on. At most \
+             16 listeners per capability.",
+        )
+        .verb(Verb::Sink)
+        .verb(Verb::Meta)
+        .requires(crate::listen::CAP_LISTEN)
+        .input(
+            ArgSpec::new("exact")
+                .summary("thread names to hear exactly, comma- or space-separated")
+                .optional()
+                .list(ListSeparator::CommaOrWhitespace),
+        )
+        .input(
+            ArgSpec::new("prefix")
+                .summary("thread-name prefixes to hear, comma- or space-separated")
+                .optional()
+                .list(ListSeparator::CommaOrWhitespace),
+        )
+        .input(
+            ArgSpec::new("content")
+                .summary("ignored when blank")
+                .optional(),
+        )
+        .group(InputGroup::at_least_one(["exact", "prefix"]))
+        .output(TEXT_PLAIN_UTF8)
+}
+
+/// The description of `urn:kernel:listener:id:{id}` — drain or delete one listener.
+fn listener_id() -> Description {
+    Description::new("kernel-listener-id")
+        .title("One listener")
+        .summary(
+            "Source drains the listener: a `cuts N` line, a `dropped N` line, then one \
+             `cut {sequence} {thread}` line per cut. With wait={s} (at most 60) it waits up \
+             to s seconds for a cut, and answers `cuts 0` on the deadline. A cut is a hint, \
+             never proof: read again to learn what changed, and re-read everything when \
+             dropped is not 0. Delete removes the listener. The id is not a bearer token: \
+             only the capability that created the listener may drain or delete it, and its \
+             grant is checked again at every drain.",
+        )
+        .verb(Verb::Source)
+        .verb(Verb::Delete)
+        .verb(Verb::Meta)
+        .requires(crate::listen::CAP_LISTEN)
+        .input(
+            ArgSpec::new("wait")
+                .summary("seconds to wait for a cut, 0 to 60; 0 drains at once")
+                .optional(),
+        )
+        .output(TEXT_PLAIN_UTF8)
 }
 
 /// The description of `urn:kernel:dependents` — what a cut would recompute.

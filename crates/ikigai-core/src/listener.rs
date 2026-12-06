@@ -1,0 +1,381 @@
+//! **Listener resources**: a [`CutListener`] a client can create, drain and delete by
+//! name, `urn:kernel:listener:id:{id}`, so a caller on any door can wait for a change
+//! instead of polling (design note `docs/design/events-and-resources.md`, section 8.3
+//! and section 9 item 1; `docs/design/push.md`, "Named resources and authority").
+//!
+//! | verb | target | does |
+//! |---|---|---|
+//! | `sink` | `urn:kernel:listener` with `exact=` and/or `prefix=` | creates one, answers its IRI |
+//! | `source` | `urn:kernel:listener:id:{id}`, optional `wait={s}` | drains it, waiting up to `s` seconds for a cut |
+//! | `delete` | `urn:kernel:listener:id:{id}` | removes it |
+//!
+//! # Authority
+//!
+//! Every verb requires [`CAP_LISTEN`]. A listener hears what [`Kernel::listen`] would
+//! hear under its creator's capability: root hears every matching cut, any other
+//! capability only cuts of threads its own cached reads rest on.
+//!
+//! **The id is not a bearer token.** Holding it grants nothing: every drain and delete
+//! is checked against the caller's own capability, and refused unless the caller holds
+//! `urn:cap:kernel:listen` and is the listener's creator (the same capability partition
+//! the cache keys by). A listener that does not exist and one that belongs to someone
+//! else are refused with the same sentence, so an id cannot be probed.
+//!
+//! **The grant is rechecked at every drain**, each wake and each re-arm, never only at
+//! creation. A host that revokes a grant calls [`Kernel::revoke_listeners`]: every
+//! listener that capability created stops hearing at once, a wait in progress wakes and
+//! is refused, and so is every later drain, until the caller deletes the listener.
+//!
+//! # A wake is a hint, never proof
+//!
+//! A drain says which threads were cut and how many cuts were dropped, nothing more.
+//! The caller reads again to learn what changed, and must not treat a cut as proof
+//! that anything did. A non-zero `dropped` means the history is incomplete: re-read
+//! everything the listener covers.
+//!
+//! # Bounds
+//!
+//! At most [`LISTENERS_PER_CAPABILITY`] listeners per capability, and a wait of at most
+//! [`MAX_LISTENER_WAIT_SECS`] seconds; past either the request is refused with a
+//! sentence naming the bound. Each listener's queue is bounded as every
+//! [`CutListener`]'s is. A wait needs a host timer ([`Kernel::with_timer`]): a kernel
+//! with none refuses a non-zero `wait=` rather than block without a deadline.
+
+use std::collections::hash_map::RandomState;
+use std::collections::BTreeMap;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::arg::ArgRef;
+use crate::capability::Capability;
+use crate::endpoint::BoxFuture;
+use crate::error::{Error, Result};
+use crate::kernel::{capability_key, Kernel};
+use crate::listen::{CutBatch, CutListener, ListenSpec, CAP_LISTEN};
+use crate::repr::{ReprType, Representation};
+use crate::request::Request;
+use crate::verb::Verb;
+
+/// The collection: `sink` creates a listener.
+pub const LISTENER_NS: &str = "urn:kernel:listener";
+
+/// The prefix of one listener's IRI; the id follows it.
+pub const LISTENER_ID_PREFIX: &str = "urn:kernel:listener:id:";
+
+/// How many listeners one capability may hold at once.
+pub const LISTENERS_PER_CAPABILITY: usize = 16;
+
+/// The longest `wait=` a drain accepts, in seconds.
+pub const MAX_LISTENER_WAIT_SECS: u64 = 60;
+
+/// The longest id a listener IRI carries: the ikigai-events crate's `ListenerId` bound.
+pub const MAX_LISTENER_ID_LEN: usize = 128;
+
+/// A host-supplied timer, so a wait can end on a deadline. Runtime-free: the host
+/// returns a future that resolves after `duration`, on whatever executor it runs.
+pub trait Timer: Send + Sync {
+    /// A future that resolves once `duration` has elapsed.
+    fn sleep(&self, duration: Duration) -> BoxFuture<()>;
+}
+
+struct Entry {
+    creator: u64,
+    /// `None` once revoked: it hears nothing more, and every drain is refused.
+    listener: Option<Arc<CutListener>>,
+    /// Whether a wait is in progress; one at a time.
+    waiting: bool,
+}
+
+/// The kernel's listener resources, by id.
+#[derive(Default)]
+pub(crate) struct ListenerRegistry {
+    entries: Mutex<BTreeMap<String, Entry>>,
+    minted: AtomicU64,
+    hasher: RandomState,
+}
+
+/// Whether `id` is a well-formed listener id: 1 to [`MAX_LISTENER_ID_LEN`] RFC 3986
+/// unreserved characters (`A-Z a-z 0-9 - . _ ~`).
+pub fn is_listener_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_LISTENER_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+const NOT_YOURS: &str = "this capability holds no listener with that id; a listener id is not a \
+                         bearer token, and only the capability that created it may drain or \
+                         delete it";
+const REVOKED: &str = "this listener's grant was revoked; delete it, then create a new one under \
+                       the current capability and re-read what it covered";
+
+impl ListenerRegistry {
+    /// A fresh id: a sequence number and 64 bits from this process's random hasher
+    /// keys, lowercase hex joined by `-`, all unreserved characters, well under 128.
+    fn mint(&self) -> String {
+        let n = self.minted.fetch_add(1, Ordering::Relaxed);
+        format!("{n:x}-{:016x}", self.hasher.hash_one(n))
+    }
+
+    fn create(&self, listener: CutListener, creator: u64) -> Result<String> {
+        let mut entries = self.entries.lock().expect("listener registry");
+        let held = entries.values().filter(|e| e.creator == creator).count();
+        if held >= LISTENERS_PER_CAPABILITY {
+            return Err(Error::Refused(format!(
+                "this capability already holds {held} listeners, the most one capability may \
+                 hold ({LISTENERS_PER_CAPABILITY}); delete one before creating another"
+            )));
+        }
+        let id = self.mint();
+        debug_assert!(is_listener_id(&id));
+        entries.insert(
+            id.clone(),
+            Entry {
+                creator,
+                listener: Some(Arc::new(listener)),
+                waiting: false,
+            },
+        );
+        Ok(id)
+    }
+
+    /// The caller's live listener, rechecked: refused when the id is unknown, another
+    /// capability's, or revoked.
+    fn check(&self, id: &str, caller: u64) -> Result<Arc<CutListener>> {
+        let entries = self.entries.lock().expect("listener registry");
+        match entries.get(id) {
+            Some(entry) if entry.creator == caller => match &entry.listener {
+                Some(listener) => Ok(listener.clone()),
+                None => Err(Error::Denied(REVOKED.into())),
+            },
+            _ => Err(Error::Denied(NOT_YOURS.into())),
+        }
+    }
+
+    fn set_waiting(&self, id: &str, waiting: bool) -> bool {
+        let mut entries = self.entries.lock().expect("listener registry");
+        match entries.get_mut(id) {
+            Some(entry) if waiting && entry.waiting => false,
+            Some(entry) => {
+                entry.waiting = waiting;
+                true
+            }
+            None => !waiting,
+        }
+    }
+
+    fn delete(&self, id: &str, caller: u64) -> Result<()> {
+        let mut entries = self.entries.lock().expect("listener registry");
+        match entries.get(id) {
+            Some(entry) if entry.creator == caller => {
+                if let Some(listener) = entries.remove(id).and_then(|e| e.listener) {
+                    listener.close();
+                }
+                Ok(())
+            }
+            _ => Err(Error::Denied(NOT_YOURS.into())),
+        }
+    }
+
+    fn revoke(&self, creator: u64) -> usize {
+        let closed: Vec<Arc<CutListener>> = {
+            let mut entries = self.entries.lock().expect("listener registry");
+            entries
+                .values_mut()
+                .filter(|e| e.creator == creator)
+                .filter_map(|e| e.listener.take())
+                .collect()
+        };
+        // Woken only after the registry lock is released.
+        for listener in &closed {
+            listener.close();
+        }
+        closed.len()
+    }
+}
+
+/// Clears an entry's `waiting` flag however the wait ends, a drop included.
+struct WaitGuard<'a> {
+    registry: &'a ListenerRegistry,
+    id: &'a str,
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.set_waiting(self.id, false);
+    }
+}
+
+fn text(body: String) -> Representation {
+    Representation::new(
+        ReprType::new("text/plain").with_param("charset", "utf-8"),
+        body.into_bytes(),
+    )
+}
+
+fn arg<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    match request.args.get(name) {
+        Some(ArgRef::Inline(bytes)) => std::str::from_utf8(bytes)
+            .ok()
+            .filter(|v| !v.trim().is_empty()),
+        _ => None,
+    }
+}
+
+fn names(value: Option<&str>) -> impl Iterator<Item = &str> {
+    value
+        .unwrap_or("")
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+}
+
+/// The drained batch as text: a count line, a dropped line, then one `cut {sequence}
+/// {thread}` line per cut, oldest first. Plain lines so a shell script can read it.
+fn render(batch: &CutBatch) -> Representation {
+    let mut body = format!("cuts {}\ndropped {}\n", batch.events.len(), batch.dropped);
+    for event in &batch.events {
+        body.push_str(&format!(
+            "cut {} {}\n",
+            event.sequence,
+            event.thread.as_str()
+        ));
+    }
+    text(body)
+}
+
+fn wait_secs(request: &Request) -> Result<u64> {
+    let Some(value) = arg(request, "wait") else {
+        return Ok(0);
+    };
+    let secs: u64 = value.trim().parse().map_err(|_| Error::InvalidArgument {
+        name: "wait".to_string(),
+        detail: format!("`{value}` is not a whole number of seconds"),
+    })?;
+    if secs > MAX_LISTENER_WAIT_SECS {
+        return Err(Error::InvalidArgument {
+            name: "wait".to_string(),
+            detail: format!(
+                "a wait of {secs} seconds is longer than the longest a drain waits \
+                 ({MAX_LISTENER_WAIT_SECS} seconds); wait again after it answers"
+            ),
+        });
+    }
+    Ok(secs)
+}
+
+impl Kernel {
+    /// Stop every listener resource `capability` created: each stops hearing at once,
+    /// a wait in progress wakes and is refused, and every later drain is refused until
+    /// the caller deletes it. The host calls this when it revokes the grant behind
+    /// `capability`; the kernel has no other way to learn that a capability value is no
+    /// longer good. Answers how many listeners were stopped.
+    pub fn revoke_listeners(&self, capability: &Capability) -> usize {
+        self.listener_registry().revoke(capability_key(capability))
+    }
+
+    /// The `urn:kernel:listener` arm of the kernel namespace. `op` is the suffix after
+    /// `urn:kernel:`. The declared scope (`urn:cap:kernel:listen`) was already checked
+    /// by the caller; it is checked again here, at every drain, as the module requires.
+    pub(crate) async fn answer_listener(
+        &self,
+        op: &str,
+        request: &Request,
+        capability: &Capability,
+    ) -> Result<Representation> {
+        if !capability.allows(CAP_LISTEN) {
+            return Err(Error::Denied(
+                format!("capability does not grant `{CAP_LISTEN}`").into(),
+            ));
+        }
+        let caller = capability_key(capability);
+        let registry = self.listener_registry();
+        let id = match op.strip_prefix("listener:id:") {
+            Some(id) if is_listener_id(id) => Some(id),
+            Some(_) => {
+                return Err(Error::InvalidArgument {
+                    name: "id".to_string(),
+                    detail: format!(
+                        "a listener id is 1 to {MAX_LISTENER_ID_LEN} unreserved characters \
+                         (letters, digits, `-`, `.`, `_`, `~`)"
+                    ),
+                })
+            }
+            None if op == "listener" => None,
+            None => return Err(Error::Unresolved(request.target.clone())),
+        };
+        match (id, request.verb) {
+            (None, Verb::Sink) => {
+                let (exact, prefix) = (arg(request, "exact"), arg(request, "prefix"));
+                let mut spec = ListenSpec::new();
+                let mut any = false;
+                for name in names(exact) {
+                    spec = spec.exact(name);
+                    any = true;
+                }
+                for name in names(prefix) {
+                    spec = spec.prefix(name);
+                    any = true;
+                }
+                if !any {
+                    return Err(Error::MissingArgument(
+                        "exact or prefix: the threads the listener hears".to_string(),
+                    ));
+                }
+                let listener = self.listen(spec, capability)?;
+                let id = registry.create(listener, caller)?;
+                Ok(text(format!("{LISTENER_ID_PREFIX}{id}\n")))
+            }
+            (Some(id), Verb::Delete) => {
+                registry.delete(id, caller)?;
+                Ok(text(format!("deleted {LISTENER_ID_PREFIX}{id}\n")))
+            }
+            (Some(id), Verb::Source) => {
+                let secs = wait_secs(request)?;
+                // Re-arm: the grant is checked before anything is taken.
+                let listener = registry.check(id, caller)?;
+                let batch = listener.drain();
+                if !batch.is_empty() || secs == 0 {
+                    return Ok(render(&batch));
+                }
+                let Some(timer) = self.timer() else {
+                    return Err(Error::Unsupported {
+                        verb: None,
+                        detail: "this kernel has no timer, so a drain cannot wait with a \
+                                 deadline; drain without wait=, or run a host that installs \
+                                 one (Kernel::with_timer)"
+                            .to_string(),
+                    });
+                };
+                if !registry.set_waiting(id, true) {
+                    return Err(Error::Conflict(
+                        "another wait on this listener is in progress; one wait at a time"
+                            .to_string(),
+                    ));
+                }
+                let _guard = WaitGuard { registry, id };
+                let woke = {
+                    let wait = Box::pin(listener.wait());
+                    let sleep = timer.sleep(Duration::from_secs(secs));
+                    match futures_util::future::select(wait, sleep).await {
+                        futures_util::future::Either::Left((batch, _)) => batch,
+                        futures_util::future::Either::Right(((), _)) => CutBatch::default(),
+                    }
+                };
+                // Wake: the grant is checked again before anything is disclosed.
+                let listener = registry.check(id, caller)?;
+                let mut batch = woke;
+                let more = listener.drain();
+                batch.events.extend(more.events);
+                batch.dropped += more.dropped;
+                Ok(render(&batch))
+            }
+            (_, verb) => Err(Error::Unsupported {
+                verb: Some(verb),
+                detail: format!("{} does not answer this verb", request.target),
+            }),
+        }
+    }
+}
