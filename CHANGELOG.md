@@ -8,7 +8,12 @@
   `docs/design/events-and-resources.md` sections 8.3 and 9.1). `sink urn:kernel:listener
   exact=… prefix=…` creates a cut listener under the caller's capability and answers its IRI,
   `urn:kernel:listener:id:{id}`; `source` on that IRI drains it, and `wait={s}` (at most 60)
-  waits for a cut and answers `cuts 0` at the deadline; `delete` removes it. Every verb needs `urn:cap:kernel:listen`. The id
+  waits for a cut and answers `cuts 0` if the wait elapses. Use decimal seconds without
+  a sign or leading zeroes, with optional surrounding whitespace. If the run's own deadline
+  ends the wait, the drain answers a `timeout:` error and keeps the cuts. `delete` removes
+  the listener. Create and delete accept blank `content` and `as=text/plain`. The listener
+  refuses undeclared arguments, unsupported faces, and by-reference values. The catalog
+  describes the keyed operations under `kernel-listener-id`. Every verb needs `urn:cap:kernel:listen`. The id
   is not a bearer token: a drain or delete is allowed only to a caller whose scope set equals the
   creator's, so every caller with an equal scope set (every root caller, two sessions of one
   role) shares the listener, the per-capability bound and its revocation. The grant is checked

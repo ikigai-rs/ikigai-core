@@ -23,6 +23,10 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   `DeclarationError` in `declare.rs`, `TemplateError` in `grammar.rs`, `CacheConfigError`,
   `ContentIdError`, `PrincipalError`, `DynamicRefusal`, and `IdempotencyKeyError` and
   `ReplayDecodeError` in `idempotency.rs`).
+- **Listener refusals**: `src/listener.rs` names undeclared arguments, values that must be
+  inline, nonblank bodies, unsupported faces, and the bounds on listener requests. When a
+  run deadline ends a waiting drain, the message is `timeout: the listener run's deadline passed`;
+  an ordinary elapsed wait with no cuts answers `cuts 0` instead.
 - **Validation messages**: each `Violation` of `urn:kernel:validate` (`src/check.rs`) carries a
   message that names the inputs it is about (for example, which of a group is required, and what
   was given).

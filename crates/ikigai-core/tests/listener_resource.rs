@@ -162,24 +162,33 @@ fn the_id_alphabet_is_rfc_3986_unreserved_and_at_most_128() {
 
 #[test]
 fn a_wait_wakes_on_a_cut_and_answers_it() {
-    let kernel = kernel();
+    let (timer, armed) = manual_timer();
+    let kernel = kernel_with(Some(timer), Arc::default());
     let root = Capability::root();
     let listener = create(&kernel, &root).unwrap();
-    let cutter = {
-        let kernel = kernel.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            kernel.cut(CELL);
-        })
+    let request =
+        Request::new(Verb::Source, iri(&listener)).with_arg("wait", ArgRef::Inline(b"30".to_vec()));
+    let mut wait = Box::pin(kernel.issue(request, &root));
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl futures::task::ArcWake for WakeCount {
+        fn wake_by_ref(this: &Arc<Self>) {
+            this.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let wakes = Arc::new(WakeCount::default());
+    let waker = futures::task::waker(wakes.clone());
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(std::future::Future::poll(wait.as_mut(), &mut cx).is_pending());
+    let _deadline = armed.try_recv().expect("wait did not arm");
+    let before = wakes.0.load(Ordering::SeqCst);
+    kernel.cut(CELL);
+    assert!(wakes.0.load(Ordering::SeqCst) > before, "no wake on cut");
+    let std::task::Poll::Ready(body) = std::future::Future::poll(wait.as_mut(), &mut cx) else {
+        panic!("cut did not wake the drain");
     };
-    let started = std::time::Instant::now();
-    let body = drain(&kernel, &listener, 30, &root).unwrap();
-    cutter.join().unwrap();
+    let body = String::from_utf8(body.unwrap().bytes).unwrap();
     assert!(body.starts_with("cuts 1\n"), "{body}");
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "woke on the cut, not the deadline"
-    );
 }
 
 #[test]
@@ -333,12 +342,14 @@ fn a_worker_makes_one_request_per_change() {
         let (kernel, listener, mine) = (kernel.clone(), listener.clone(), mine.clone());
         std::thread::spawn(move || {
             let mut seen = Vec::new();
+            let mut drains = 0;
             for _ in 0..3 {
                 let body = drain(&kernel, &listener, 30, &mine).unwrap();
-                assert!(!body.starts_with("cuts 0\n"));
+                drains += 1;
+                assert!(body.starts_with("cuts 1\n"), "{body}");
                 seen.push(read(&kernel, &mine));
             }
-            done_tx.send(seen).unwrap();
+            done_tx.send((drains, seen)).unwrap();
         })
     };
     let mut deadlines = Vec::new();
@@ -350,10 +361,11 @@ fn a_worker_makes_one_request_per_change() {
         // Keep the timer alive until the next wait confirms the wake was consumed.
         deadlines.push(deadline);
     }
-    let seen = done_rx
+    let (drains, seen) = done_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("worker did not finish");
     worker.join().unwrap();
+    assert_eq!(drains, 3, "one drain per change");
     assert_eq!(seen, ["1", "2", "3"]);
     assert_eq!(
         reads.load(Ordering::SeqCst),
@@ -592,10 +604,11 @@ fn long_thread_names_are_refused_and_name_the_supplied_argument() {
 fn parked_wait_survives_idle_reclamation() {
     use std::future::Future;
     use std::task::{Context, Poll};
+    let (timer, armed) = manual_timer();
     let clock = Arc::new(TestClock(1_000_000.into()));
     let kernel = Kernel::new(Arc::new(EndpointSpace::new()))
         .with_clock(clock.clone())
-        .with_timer(Arc::new(ThreadTimer));
+        .with_timer(timer);
     let root = Capability::root();
     let listener = create(&kernel, &root).unwrap();
     let request =
@@ -604,12 +617,16 @@ fn parked_wait_survives_idle_reclamation() {
     let waker = futures::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
     assert!(matches!(wait.as_mut().poll(&mut cx), Poll::Pending));
+    let _deadline = armed.try_recv().expect("wait did not arm");
     clock
         .0
         .fetch_add(ikigai_core::LISTENER_IDLE_SECS * 1000, Ordering::SeqCst);
     create(&kernel, &root).unwrap();
     kernel.cut(CELL);
-    let result = block_on(wait).unwrap();
+    let Poll::Ready(result) = wait.as_mut().poll(&mut cx) else {
+        panic!("cut did not wake the drain");
+    };
+    let result = result.unwrap();
     assert!(String::from_utf8(result.bytes)
         .unwrap()
         .starts_with("cuts 1\n"));
@@ -757,10 +774,28 @@ fn listener_wait_respects_run_deadline() {
     let request =
         Request::new(Verb::Source, iri(&listener)).with_arg("wait", ArgRef::Inline(b"60".to_vec()));
     let run = ikigai_core::IssueContext::new().with_not_after(ikigai_core::Time::from_millis(1000));
-    assert!(matches!(
-        block_on(kernel.issue_with_context(request, &Capability::root(), run)),
-        Err(Error::Timeout(_))
-    ));
+    kernel.cut(CELL);
+    let error = block_on(kernel.issue_with_context(request, &Capability::root(), run)).unwrap_err();
+    assert!(matches!(error, Error::Timeout(_)), "{error}");
+    assert_eq!(
+        error.to_string(),
+        "timeout: the listener run's deadline passed"
+    );
+    assert!(drain(&kernel, &listener, 0, &Capability::root())
+        .unwrap()
+        .starts_with("cuts 1\n"));
+}
+
+#[test]
+fn a_listener_run_deadline_needs_a_clock_even_with_a_timer() {
+    let kernel = kernel_with(Some(Arc::new(Elapsed)), Arc::default());
+    let listener = create(&kernel, &Capability::root()).unwrap();
+    let request =
+        Request::new(Verb::Source, iri(&listener)).with_arg("wait", ArgRef::Inline(b"60".to_vec()));
+    let run = ikigai_core::IssueContext::new().with_not_after(ikigai_core::Time::from_millis(1000));
+    let error = block_on(kernel.issue_with_context(request, &Capability::root(), run)).unwrap_err();
+    assert!(matches!(error, Error::Unsupported { .. }), "{error}");
+    assert!(error.to_string().contains("no clock"), "{error}");
 }
 
 #[test]
@@ -1013,7 +1048,7 @@ fn run_deadline_cancels_a_parked_listener_wait() {
 }
 
 #[test]
-fn idle_minute_requires_one_drain_and_one_reread() {
+fn an_idle_drain_arms_one_sixty_second_sleep_and_reports_no_cuts() {
     struct RecordTimer(Arc<Mutex<Vec<Duration>>>);
     impl Timer for RecordTimer {
         fn sleep(&self, duration: Duration) -> BoxFuture<()> {
@@ -1029,14 +1064,150 @@ fn idle_minute_requires_one_drain_and_one_reread() {
     let mine = reader();
     read(&kernel, &mine);
     let listener = create(&kernel, &mine).unwrap();
-    let mut requests = 0;
-    requests += 1;
     assert_eq!(
         drain(&kernel, &listener, 60, &mine).unwrap(),
         "cuts 0\ndropped 0\n"
     );
-    requests += 1;
-    read(&kernel, &mine);
-    assert_eq!(requests, 2, "one drain and one re-read per idle minute");
     assert_eq!(*durations.lock().unwrap(), [Duration::from_secs(60)]);
+}
+
+#[test]
+fn listener_delete_accepts_empty_command_line_content() {
+    let kernel = kernel();
+    let root = Capability::root();
+    let listener = create(&kernel, &root).unwrap();
+    let delete = |content: &[u8]| {
+        issue(
+            &kernel,
+            Request::new(Verb::Delete, iri(&listener))
+                .with_arg("content", ArgRef::Inline(content.to_vec())),
+            &root,
+        )
+    };
+    let error = delete(b"unexpected body").unwrap_err();
+    assert!(error.to_string().contains("content"), "{error}");
+    assert!(
+        error.to_string().contains("delete accepts only blank"),
+        "{error}"
+    );
+    delete(b"").unwrap();
+    let listener = create(&kernel, &root).unwrap();
+    issue(
+        &kernel,
+        Request::new(Verb::Delete, iri(&listener))
+            .with_arg("content", ArgRef::Inline(b" \t".to_vec()))
+            .with_arg("as", ArgRef::Inline(b"text/plain".to_vec())),
+        &root,
+    )
+    .unwrap();
+}
+
+#[test]
+fn unsupported_listener_verbs_are_not_argument_errors() {
+    let kernel = kernel();
+    let root = Capability::root();
+    let listener = create(&kernel, &root).unwrap();
+    for target in ["urn:kernel:listener", &listener] {
+        for request in [
+            Request::new(Verb::Exists, iri(target)),
+            Request::new(Verb::Exists, iri(target))
+                .with_arg("nonsense", ArgRef::Inline(b"1".to_vec())),
+        ] {
+            let error = issue(&kernel, request, &root).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    Error::Unsupported {
+                        verb: Some(Verb::Exists),
+                        ..
+                    }
+                ),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn validate_and_listener_operations_agree_on_wait_and_create_content() {
+    let kernel = kernel_with(Some(Arc::new(Elapsed)), Arc::default());
+    let root = Capability::root();
+    let listener = create(&kernel, &root).unwrap();
+    let validate = |target: &str, verb: &str, args: &str| {
+        let request = Request::new(Verb::Source, iri("urn:kernel:validate"))
+            .with_arg("endpoint", ArgRef::Inline(target.as_bytes().to_vec()))
+            .with_arg("verb", ArgRef::Inline(verb.as_bytes().to_vec()))
+            .with_arg("args", ArgRef::Inline(args.as_bytes().to_vec()));
+        issue(&kernel, request, &root).unwrap()
+    };
+    for (value, conforms) in [
+        ("0", true),
+        ("5", true),
+        ("60", true),
+        ("05", false),
+        ("+5", false),
+        ("00", false),
+        (" 5", true),
+        ("5 ", true),
+        ("61", false),
+        ("", false),
+        (" ", false),
+    ] {
+        let report = validate(&listener, "source", &format!("wait={value}"));
+        assert!(
+            report.contains(&format!("sh:conforms {conforms}")),
+            "{value:?}: {report}"
+        );
+        let request = Request::new(Verb::Source, iri(&listener))
+            .with_arg("wait", ArgRef::Inline(value.as_bytes().to_vec()));
+        let result = issue(&kernel, request, &root);
+        assert_eq!(result.is_ok(), conforms, "{value:?}: {result:?}");
+        if ["+5", "05", "00"].contains(&value) {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("without a sign or leading zeroes"),
+                "{error}"
+            );
+        }
+    }
+    let target = "urn:kernel:listener";
+    // The validate args field is plain key=value text, not URL-encoded.
+    for (value, conforms) in [("", true), (" ", true), ("%20", false), ("body", false)] {
+        let report = validate(target, "sink", &format!("exact={CELL}&content={value}"));
+        assert!(
+            report.contains(&format!("sh:conforms {conforms}")),
+            "{value:?}: {report}"
+        );
+        let request = Request::new(Verb::Sink, iri(target))
+            .with_arg("exact", ArgRef::Inline(CELL.as_bytes().to_vec()))
+            .with_arg("content", ArgRef::Inline(value.as_bytes().to_vec()))
+            .with_arg("as", ArgRef::Inline(b"text/plain".to_vec()));
+        let result = issue(&kernel, request, &root);
+        assert_eq!(result.is_ok(), conforms, "{value:?}: {result:?}");
+    }
+}
+
+#[test]
+fn listener_faces_use_standard_refusals_including_empty_as() {
+    let kernel = kernel();
+    let root = Capability::root();
+    let listener = create(&kernel, &root).unwrap();
+    for (target, verb) in [
+        ("urn:kernel:listener", Verb::Source),
+        ("urn:kernel:listener", Verb::Sink),
+        (&listener, Verb::Source),
+        (&listener, Verb::Delete),
+    ] {
+        for face in ["", "text/turtle"] {
+            let request = Request::new(verb, iri(target))
+                .with_arg("as", ArgRef::Inline(face.as_bytes().to_vec()));
+            let error = issue(&kernel, request, &root).unwrap_err();
+            assert!(
+                error.to_string().contains(&format!(
+                    "`{face}` is not a face of `{target}` (text/plain)"
+                )),
+                "{error}"
+            );
+        }
+    }
 }

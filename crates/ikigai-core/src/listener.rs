@@ -98,6 +98,9 @@
 //! sentence naming the bound. Each listener's queue is bounded as every
 //! [`CutListener`]'s is. A wait needs a host timer ([`Kernel::with_timer`]): a kernel
 //! with none refuses a non-zero `wait=` rather than block without a deadline.
+//! An elapsed `wait=` answers `cuts 0` when there are no cuts. If the run's own
+//! deadline ends the wait, the drain answers a `timeout:` error and keeps the cuts.
+//! A kernel with a timer but no clock refuses a waiting drain with a run deadline.
 
 use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
@@ -363,19 +366,23 @@ fn render(batch: &CutBatch) -> Representation {
 }
 
 fn wait_secs(request: &Request) -> Result<u64> {
-    let Some(value) = arg(request, "wait") else {
+    let Some(ArgRef::Inline(bytes)) = request.args.get("wait") else {
         return Ok(0);
     };
-    let secs: u64 = value.trim().parse().map_err(|_| Error::InvalidArgument {
-        name: "wait".to_string(),
-        detail: format!("`{value}` is not a whole number of seconds"),
-    })?;
-    if secs.to_string() != value.trim() {
-        return Err(Error::InvalidArgument {
+    // The argument loop has already checked UTF-8. Trim as validate's args parser does.
+    let value = std::str::from_utf8(bytes)
+        .expect("checked wait argument")
+        .trim();
+    let secs = value
+        .parse::<u64>()
+        .ok()
+        .filter(|secs| secs.to_string() == value)
+        .ok_or_else(|| Error::InvalidArgument {
             name: "wait".to_string(),
-            detail: "use a whole number of seconds without leading zeroes".to_string(),
-        });
-    }
+            detail: format!(
+                "use decimal seconds from 0 to {MAX_LISTENER_WAIT_SECS}, without a sign or leading zeroes; surrounding whitespace is ignored"
+            ),
+        })?;
     if secs > MAX_LISTENER_WAIT_SECS {
         return Err(Error::InvalidArgument {
             name: "wait".to_string(),
@@ -432,19 +439,25 @@ impl Kernel {
             None => return Err(Error::Unresolved(request.target.clone())),
         };
         let allowed: &[&str] = match (id, request.verb) {
-            (None, Verb::Sink) => &["exact", "prefix", "content"],
+            (None, Verb::Sink) => &["exact", "prefix", "content", "as"],
             (None, Verb::Source) => &["as"],
             (Some(_), Verb::Source) => &["wait", "as"],
-            (Some(_), Verb::Delete) => &[],
-            _ => &[],
+            (Some(_), Verb::Delete) => &["content", "as"],
+            (_, verb) => {
+                return Err(Error::Unsupported {
+                    verb: Some(verb),
+                    detail: format!("{} does not answer this verb", request.target),
+                });
+            }
         };
         for (name, value) in &request.args {
             if !allowed.contains(&name.as_str()) {
                 return Err(Error::InvalidArgument {
                     name: name.clone(),
                     detail: format!(
-                        "`{name}` is not accepted by {:?} on {}",
-                        request.verb, request.target
+                        "`{name}` is not accepted by {} on {}",
+                        crate::contract::verb_segment(request.verb),
+                        request.target
                     ),
                 });
             }
@@ -458,21 +471,24 @@ impl Kernel {
                 name: name.clone(),
                 detail: "value must be UTF-8".into(),
             })?;
-            if name == "as" && !text.trim().is_empty() && text.trim() != "text/plain" {
+            if name == "as" && text.trim() != "text/plain" {
                 return Err(Error::InvalidArgument {
                     name: name.clone(),
                     detail: format!(
-                        "{:?} on {} serves text/plain, not `{text}`",
-                        request.verb, request.target
+                        "`{}` is not a face of `{}` (text/plain)",
+                        text.trim(),
+                        request.target
                     ),
                 });
             }
             if name == "content" && !text.trim().is_empty() {
                 return Err(Error::InvalidArgument {
                     name: name.clone(),
-                    detail:
-                        "listener creation accepts only blank `content`; use `exact` or `prefix`"
-                            .into(),
+                    detail: if request.verb == Verb::Sink {
+                        "sink accepts only blank `content`; use `exact` or `prefix`".into()
+                    } else {
+                        "delete accepts only blank `content`; omit the body".into()
+                    },
                 });
             }
         }
@@ -567,10 +583,7 @@ impl Kernel {
                 batch.dropped += more.dropped;
                 Ok(render(&batch))
             }
-            (_, verb) => Err(Error::Unsupported {
-                verb: Some(verb),
-                detail: format!("{} does not answer this verb", request.target),
-            }),
+            _ => unreachable!("unsupported listener verb refused before checking arguments"),
         }
     }
 }

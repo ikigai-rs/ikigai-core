@@ -277,17 +277,20 @@ fn listener() -> Description {
                         .optional()
                         .list(ListSeparator::CommaOrWhitespace),
                 )
-                .input(
-                    ArgSpec::new("content")
-                        .summary("ignored when blank")
-                        .one_of([""])
-                        .optional(),
-                )
+                .input(listener_blank_content())
+                .input(single_face("text/plain"))
                 .group(InputGroup::at_least_one(["exact", "prefix"]))
                 .output(TEXT_PLAIN_UTF8),
         )
         .verb(Verb::Meta)
         .requires(crate::listen::CAP_LISTEN)
+}
+
+fn listener_blank_content() -> ArgSpec {
+    ArgSpec::new("content")
+        .summary("ignored when blank")
+        .one_of([""])
+        .optional()
 }
 
 /// The description of `urn:kernel:listener:id:{id}` — drain or delete one listener.
@@ -297,7 +300,8 @@ fn listener_id() -> Description {
         .summary(
             "Source drains the listener: a `cuts N` line, a `dropped N` line, then one \
              `cut {sequence} {thread}` line per cut. With wait={s} (at most 60) it waits up \
-             to s seconds for a cut, and answers `cuts 0` on the deadline. A cut is a hint, \
+             to s seconds for a cut, and answers `cuts 0` if that wait elapses. If the run's \
+             deadline ends the wait, it answers a `timeout:` error without draining cuts. A cut is a hint, \
              never proof: read again after every drain, a `cuts 0` deadline included, because \
              a cut that lands while a re-read computes is not heard; re-read everything \
              when dropped is not 0. Delivery is at most once: a drain whose answer is lost \
@@ -317,7 +321,7 @@ fn listener_id() -> Description {
                 )
                 .input(
                     ArgSpec::new("wait")
-                        .summary("seconds to wait for a cut, 0 to 60; 0 drains at once")
+                        .summary("decimal seconds from 0 to 60, without a sign or leading zeroes; surrounding whitespace is ignored and 0 drains at once")
                         .class("http://www.w3.org/2001/XMLSchema#integer")
                         .one_of(
                             (0..=crate::listener::MAX_LISTENER_WAIT_SECS).map(|n| n.to_string()),
@@ -335,6 +339,8 @@ fn listener_id() -> Description {
                         .class("http://www.w3.org/2001/XMLSchema#string")
                         .binding(),
                 )
+                .input(listener_blank_content())
+                .input(single_face("text/plain"))
                 .output(TEXT_PLAIN_UTF8),
         )
         .verb(Verb::Meta)
@@ -712,6 +718,34 @@ impl Space for KernelOps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_inputs_declare_classes_and_wait_default() {
+        let create = listener()
+            .action_specs()
+            .into_iter()
+            .find(|a| a.verb == Verb::Sink)
+            .unwrap();
+        let drain = listener_id()
+            .action_specs()
+            .into_iter()
+            .find(|a| a.verb == Verb::Source)
+            .unwrap();
+        for name in ["exact", "prefix"] {
+            let input = create.inputs.iter().find(|i| i.name == name).unwrap();
+            assert_eq!(
+                input.class.as_deref(),
+                Some("http://www.w3.org/2001/XMLSchema#string"),
+                "{name}"
+            );
+        }
+        let wait = drain.inputs.iter().find(|i| i.name == "wait").unwrap();
+        assert_eq!(
+            wait.class.as_deref(),
+            Some("http://www.w3.org/2001/XMLSchema#integer")
+        );
+        assert_eq!(wait.default.as_deref(), Some("0"));
+    }
 
     #[test]
     fn every_listed_op_describes_itself_with_a_safe_id() {
