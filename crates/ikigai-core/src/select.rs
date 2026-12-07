@@ -588,10 +588,11 @@ impl ActionMatch {
 }
 
 /// A selection query — every axis optional, so the degenerate query lists the caller's
-/// whole capability-scoped action manifold ("what can I do at all?").
+/// whole capability-scoped action manifold ("what can I do at all?"). Set
+/// [`fitted_only`](Self::fitted_only) to ask only what fits the classes in `present`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ActionQuery<'a> {
-    /// RDF classes present in the context (entities you hold). Empty = no type filter.
+    /// RDF classes present in the context. Empty = no type filter unless `fitted_only`.
     pub present: &'a [&'a str],
     /// Only actions with this verb.
     pub verb: Option<Verb>,
@@ -607,6 +608,9 @@ pub struct ActionQuery<'a> {
     /// substitute — so an attenuated agent's manifold simply lacks what it may not do.
     /// `None` = no capability filter (equivalent to root).
     pub capability: Option<&'a crate::Capability>,
+    /// Only actions fitted to the present classes. Defaults to false. When true, omit
+    /// input-free actions and return no matches if `present` is empty.
+    pub fitted_only: bool,
 }
 
 /// Find endpoints in `root` whose required inputs are *fully typed and satisfiable* by
@@ -692,7 +696,34 @@ pub fn select_action(root: &dyn Space, present: &[&str]) -> Vec<ActionMatch> {
 /// filter removed does not count, so it cannot unlock the input-free actions. With no
 /// fitted match the answer is empty. When `present` is empty there is no type filter and
 /// no such rule: every action the other filters keep is offered, best-fitted-first.
-/// [`select_action`] shows both shapes.
+/// With [`ActionQuery::fitted_only`], input-free actions are never offered. An empty
+/// `present` then returns nothing because no action can fit without a class.
+///
+/// ```
+/// use std::sync::Arc;
+/// use ikigai_core::{ActionQuery, ArgSpec, Description, EndpointSpace, Exact,
+///     FnEndpoint, Kernel, ReprType, Representation, Verb};
+///
+/// let endpoint = |id, description| {
+///     FnEndpoint::new(id, |_| Ok(Representation::new(ReprType::new("text/plain"), vec![])))
+///         .with_description(description)
+/// };
+/// let person = "https://schema.org/Person";
+/// let space = EndpointSpace::new()
+///     .bind(Exact::new("urn:demo:greet"), endpoint("greet",
+///         Description::new("greet").verb(Verb::Source)
+///             .input(ArgSpec::new("who").class(person))))
+///     .bind(Exact::new("urn:demo:help"), endpoint("help",
+///         Description::new("help").verb(Verb::Source)));
+/// let kernel = Kernel::new(Arc::new(space));
+/// let matches = kernel.select_actions(&ActionQuery {
+///     present: &[person],
+///     fitted_only: true,
+///     ..Default::default()
+/// });
+/// assert_eq!(matches.len(), 1);
+/// assert_eq!(matches[0].endpoint, "urn:demo:greet");
+/// ```
 pub fn select_actions(root: &dyn Space, query: &ActionQuery) -> Vec<ActionMatch> {
     select_actions_bounded(root, query).0
 }
@@ -716,6 +747,9 @@ pub(crate) fn select_actions_bounded(
         };
         let description = described.description;
         caching = caching.most_restrictive(description.contract_caching);
+        if query.fitted_only && query.present.is_empty() {
+            continue;
+        }
         for action in description.action_specs() {
             if let Some(vars) = &described.template_vars {
                 if !template_drivable(&action, vars) {
@@ -741,6 +775,10 @@ pub(crate) fn select_actions_bounded(
                     continue;
                 }
             }
+            let argless = !query.present.is_empty() && action.inputs.is_empty();
+            if query.fitted_only && argless {
+                continue;
+            }
             if !query.present.is_empty() && !spec_satisfiable(&action, query.present) {
                 continue;
             }
@@ -765,7 +803,6 @@ pub(crate) fn select_actions_bounded(
             if !seen.insert((entry.pattern.clone(), action.verb as u8)) {
                 continue;
             }
-            let argless = !query.present.is_empty() && action.inputs.is_empty();
             matches.push((
                 argless,
                 ActionMatch {
@@ -838,7 +875,7 @@ fn output_fits_want(declared: &str, want: &str) -> bool {
 /// at least one required input (a FITTED action) — or whether `action` declares no inputs
 /// at all, which needs nothing and so is satisfiable by any `present` (ledger #271). The
 /// second kind is satisfiable but not offered on its own: [`select_actions`] drops it
-/// unless a fitted match survives beside it (see [`select_action`]). An action with only
+/// unless a fitted match survives beside it and the query allows input-free actions. An action with only
 /// OPTIONAL inputs is still not inferable.
 ///
 /// An [`ExactlyOne`](crate::GroupKind::ExactlyOne) or
@@ -1490,6 +1527,12 @@ mod tests {
         };
         assert!(select_actions(&space, &query).is_empty());
         assert!(select_action(&space, &["urn:no:Such"]).is_empty());
+        let fitted = |query| ActionQuery {
+            fitted_only: true,
+            ..query
+        };
+        assert!(select_actions(&space, &fitted(query)).is_empty());
+        assert!(select_actions(&space, &fitted(ActionQuery::default())).is_empty());
 
         // One fitted match brings them back, after it (the 0.1.102 ranking), whatever
         // else the present set holds.
@@ -1509,6 +1552,10 @@ mod tests {
                 "urn:iki:store:graph-list",
                 "urn:iki:store:info"
             ]
+        );
+        assert_eq!(
+            endpoints(&select_actions(&space, &fitted(query))),
+            ["urn:demo:greet"]
         );
         let per_endpoint: Vec<String> = select_action(&space, &[PERSON, "urn:no:Such"])
             .into_iter()
@@ -1545,6 +1592,11 @@ mod tests {
                 .collect()
         };
 
+        let fitted = |query| ActionQuery {
+            fitted_only: true,
+            ..query
+        };
+
         // The capability removes greet: info, which the caller MAY invoke, stays out.
         let reader = crate::Capability::scoped(["urn:cap:store:read"]);
         let query = ActionQuery {
@@ -1553,6 +1605,7 @@ mod tests {
             ..Default::default()
         };
         assert!(offered(&query).is_empty(), "{:?}", offered(&query));
+        assert!(offered(&fitted(query)).is_empty());
 
         // Holding both: the fit counts, and info follows it.
         let both = crate::Capability::scoped(["urn:cap:store:read", "urn:cap:greet"]);
@@ -1562,6 +1615,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(offered(&query), ["urn:demo:greet", "urn:iki:store:info"]);
+        assert_eq!(offered(&fitted(query)), ["urn:demo:greet"]);
 
         // The verb filter removes greet: nothing.
         let query = ActionQuery {
@@ -1571,6 +1625,7 @@ mod tests {
             ..Default::default()
         };
         assert!(offered(&query).is_empty());
+        assert!(offered(&fitted(query)).is_empty());
 
         // The want= filter removes greet (it makes Turtle) while info makes text: nothing.
         let query = ActionQuery {
@@ -1580,6 +1635,7 @@ mod tests {
             ..Default::default()
         };
         assert!(offered(&query).is_empty());
+        assert!(offered(&fitted(query)).is_empty());
 
         // With NO present types there is no type filter and no fit to ride on: every
         // action the capability keeps is offered (unchanged by ledger #271).
@@ -1596,6 +1652,25 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(offered(&query), ["urn:iki:store:info"]);
+    }
+
+    #[test]
+    fn fitted_only_still_observes_the_caching_bound_of_an_excluded_contract() {
+        let mut description = Description::new("volatile-info").verb(Verb::Source);
+        description.contract_caching = crate::ContractCaching::Volatile;
+        let info = FnEndpoint::new("volatile-info", |_| {
+            Ok(Representation::new(ReprType::new("text/plain"), Vec::new()))
+        })
+        .with_description(description);
+        let space = action_space().bind(Exact::new("urn:demo:info"), info);
+        let query = ActionQuery {
+            present: &[PERSON],
+            fitted_only: true,
+            ..Default::default()
+        };
+        let (matches, caching) = select_actions_bounded(&space, &query);
+        assert_eq!(endpoints(&matches), ["urn:demo:greet"]);
+        assert_eq!(caching, crate::ContractCaching::Volatile);
     }
 
     // --- template grammars in the manifold ---

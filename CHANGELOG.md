@@ -4,6 +4,14 @@
 
 ### Added
 
+- **Fitted-only action selection** (ledger #4808). Pass `match=fitted` to
+  `urn:kernel:actions` with at least one class in `types` to omit actions
+  that take no inputs, on both the plain-text and Turtle faces. In Rust,
+  set `ActionQuery::fitted_only`; with no present classes it returns no
+  matches. The default keeps the existing selection behavior. Nothing is
+  persisted or needs migration. When an older kernel's engine routes
+  `match=fitted`, it refuses with its ordinary “declares no argument” message.
+
 - The `decaying-cost-aware` cache policy is opt-in; `half_life_requests` is
   positive, defaults to 4096, and can be set per partition. All defaults remain
   unchanged (ledger #4764). This is a patch-level addition.

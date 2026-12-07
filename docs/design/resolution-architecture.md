@@ -15,7 +15,10 @@ the newer design notes are the spec. Where each part landed (checked 2026-10-14)
 - §4 transreption: in core — `Description::transreptor`, `select_transreptor`, and the
   lossless/lossy declaration.
 - §5 typed argument pull: `ArgSpec` classes and the action manifold
-  (`urn:kernel:actions`), with `urn:kernel:validate` as the pre-flight.
+  (`urn:kernel:actions`), with `urn:kernel:validate` as the pre-flight. With `types`,
+  selection defaults to fitted matches first, then actions that need no inputs. If nothing
+  fits, it returns neither. Add `match=fitted` to return only fitted matches in either plain
+  text or Turtle. This mode requires at least one class in `types`.
 - §7 interception: interception overlays, spaces wrapping spaces, in
   [`ikigai-throttle`](https://github.com/ikigai-rs/ikigai-throttle).
 - §8 debuggability: tracing (`TraceEvent`, `Kernel::issue_traced`) and
