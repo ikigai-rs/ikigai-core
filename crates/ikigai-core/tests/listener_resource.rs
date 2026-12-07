@@ -343,7 +343,7 @@ fn a_worker_makes_one_request_per_change() {
         std::thread::spawn(move || {
             let mut seen = Vec::new();
             let mut drains = 0;
-            for _ in 0..3 {
+            while seen.last().map(String::as_str) != Some("3") {
                 let body = drain(&kernel, &listener, 30, &mine).unwrap();
                 drains += 1;
                 assert!(body.starts_with("cuts 1\n"), "{body}");
@@ -922,6 +922,12 @@ fn listener_rejects_unsupported_arguments_and_faces() {
         }
         let error = issue(&kernel, request.with_arg(name, arg), &root).unwrap_err();
         assert!(error.to_string().contains(name), "{name}: {error}");
+        if name == "nonsense" {
+            assert!(
+                error.to_string().contains("not accepted by source"),
+                "{error}"
+            );
+        }
     }
 }
 
