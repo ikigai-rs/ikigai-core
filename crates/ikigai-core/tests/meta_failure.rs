@@ -281,10 +281,9 @@ fn describe_the_catalog_and_the_manifold_still_read_describe() {
 
     // The default the item named: the manifold keeps the row too.
     let offered = kernel.select_actions(&ActionQuery {
-        present: &[],
         verb: Some(Verb::Source),
-        want: None,
         capability: Some(&root),
+        ..Default::default()
     });
     assert!(
         offered.iter().any(|m| m.id == "pending"),

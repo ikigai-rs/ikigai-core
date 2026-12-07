@@ -276,7 +276,9 @@ scoped form is the existing form when the chain is empty (tested byte-identical,
    (`ChainView`), first hit wins, a pattern bound twice listed once as the innermost binds it
    (a shadowed door is not reachable, so it is not offered). `Invocation::select_*` pass the
    invocation's own chain, so an endpoint gets an honest manifold without knowing it is
-   confined; the `Meta` arm plans `transrept_meta` over the chain and runs the steps in it
+   confined. `Kernel::select_actions_in` accepts the same `ActionQuery::fitted_only`
+   option as root selection. It omits input-free actions and returns no matches when
+   no classes are present. The `Meta` arm plans `transrept_meta` over the chain and runs the steps in it
    as sub-requests of the Meta resolution (they were plain root `issue`s before, outside the
    trace and the depth budget). `Issuer::select_*_in` are defaulted: the empty chain
    delegates, a non-empty one offers **nothing** — the fail-closed twin of
