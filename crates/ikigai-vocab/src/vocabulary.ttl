@@ -47,7 +47,7 @@
 <https://ikigai-rs.dev/ns#> a owl:Ontology ;
     rdfs:label "ikigai endpoint vocabulary" ;
     rdfs:comment "Self-description vocabulary for ikigai resource-oriented endpoints, and the process vocabulary that makes a plan (a DAG of requests) a resource in the same graph." ;
-    owl:versionInfo "0.5.10" .
+    owl:versionInfo "0.5.11" .
 
 #
 # Classes
@@ -491,6 +491,11 @@ ik:Level a rdfs:Class ;
     rdfs:subClassOf ik:Space ;
     rdfs:label "Level" ;
     rdfs:comment "A level: where an endpoint found inside it runs. Always named. An endpoint found under it resolves its sub-requests in its resolved scope — the host's injected corridors, then this level's ik:space (its own doors, without the guard it was entered through), then each enclosing ik:Level, then the root — so a module reaches its siblings by short name and its internals stay behind the ik:Mount that guards the way in. The one construct in the tree that pushes: reachability over a tree with levels follows those pushes. In an ik:Chain's layers a level is a member of the resolved scope's level stack." .
+
+ik:SwappableSpace a rdfs:Class ;
+    rdfs:subClassOf ik:Space ;
+    rdfs:label "SwappableSpace" ;
+    rdfs:comment "A named space whose running host can replace its inner space. Its ik:space is the arrangement in force. Each swap cuts its thread and reports changed bindings. A declaration cannot build one." .
 
 ik:DynamicSpace a rdfs:Class ;
     rdfs:subClassOf ik:Space ;

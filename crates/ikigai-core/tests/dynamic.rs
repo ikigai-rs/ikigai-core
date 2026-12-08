@@ -32,8 +32,8 @@ use futures::executor::block_on;
 use ikigai_core::{
     ArgRef, AsyncFnEndpoint, Capability, Confine, DeclarationError, Description, DynamicRefusal,
     DynamicSpace, EndpointSpace, Error, Exact, Fallback, FnEndpoint, Iri, Kernel, Level, Limit,
-    MetaRenderer, Mount, Registry, ReprType, Representation, Request, Resolution, Scope, Space,
-    SpaceCheck, Threaded, Topology, Verb, CAP_LISTEN,
+    MetaRenderer, Mount, Registry, ReprType, Representation, Request, Scope, Space, SpaceCheck,
+    Swappable, Threaded, Topology, Verb, CAP_LISTEN,
 };
 
 const DECL: &str = "urn:test:decl";
@@ -425,36 +425,26 @@ fn a_session_name_is_escaped_and_is_its_thread() {
     assert_eq!(space.thread().as_str(), "urn:iki:space:session:a%20b");
 }
 
-// A host-managed mount swaps its doors and cuts the Threaded wrapper's thread.
-
-const ROOTS_THREAD: &str = "urn:t:roots";
+// A host-managed mount swaps its doors through the shared space.
 const NEW_README: &str = "urn:repo:new:readme";
 
-#[derive(Default)]
-struct SwappableMount(Mutex<EndpointSpace>);
-
-impl Space for SwappableMount {
-    fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
-        self.0.lock().unwrap().resolve(request, scope)
-    }
-}
-
-fn mounted_before(later: EndpointSpace) -> (Kernel, Arc<SwappableMount>) {
-    let mount = Arc::new(SwappableMount::default());
+fn mounted_before(later: EndpointSpace) -> (Kernel, Arc<Swappable>) {
+    let mount = Arc::new(Swappable::new("roots"));
     let kernel = Kernel::new(Arc::new(Fallback::new(vec![
-        Arc::new(Threaded::new(mount.clone(), ROOTS_THREAD)),
+        mount.clone(),
         Arc::new(later),
     ])));
     (kernel, mount)
 }
 
-fn bind_readme(kernel: &Kernel, mount: &SwappableMount) {
-    *mount.0.lock().unwrap() = EndpointSpace::new().bind_arc(
-        Exact::new(NEW_README),
-        door("hello", Arc::new(AtomicU32::new(0))),
+fn bind_readme(kernel: &Kernel, mount: &Swappable) {
+    mount.swap(
+        kernel,
+        Arc::new(EndpointSpace::new().bind_arc(
+            Exact::new(NEW_README),
+            door("hello", Arc::new(AtomicU32::new(0))),
+        )),
     );
-    kernel.cut(ROOTS_THREAD);
-    kernel.bindings_changed();
 }
 
 #[test]
@@ -1190,4 +1180,64 @@ fn a_composites_two_sub_requests_straddle_a_bind() {
     assert_eq!(running.join().unwrap(), b"ab");
     assert!(!w.cached("urn:test:e"));
     assert_eq!(w.get("urn:test:e").unwrap(), b"bb");
+}
+
+#[test]
+fn swappable_a_swap_that_keeps_a_level_name_but_changes_its_door_drops_the_inner_answer() {
+    let mount = Arc::new(Swappable::new("frame"));
+    let kernel = Kernel::new(mount.clone());
+    let composite = helper_composite(Arc::new(AtomicU32::new(0)));
+    let level = |helper: Arc<FnEndpoint>| -> Arc<dyn Space> {
+        let module = EndpointSpace::new()
+            .bind_arc(Exact::new("urn:mod:public"), composite.clone())
+            .bind_arc(Exact::new("urn:internal:helper"), helper);
+        Arc::new(Mount::new(
+            "urn:mod:",
+            Arc::new(Level::new(
+                iri("urn:test:level:mod"),
+                mount.frame(Arc::new(module)),
+            )),
+        ))
+    };
+    let cap = Capability::root();
+    let get = || {
+        block_on(kernel.issue(source("urn:mod:public"), &cap))
+            .unwrap()
+            .bytes
+    };
+    mount.swap(
+        &kernel,
+        level(door("helper-v1", Arc::new(AtomicU32::new(0)))),
+    );
+    assert_eq!(get(), b"helper-v1");
+    mount.swap(
+        &kernel,
+        level(door("helper-v2", Arc::new(AtomicU32::new(0)))),
+    );
+    assert_eq!(get(), b"helper-v2");
+}
+
+#[test]
+fn observer_sees_successful_dynamic_binds_but_not_refusals() {
+    let w = world(None, |_| {});
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = events.clone();
+    w.kernel
+        .set_swap_observer(Arc::new(move |event| captured.lock().unwrap().push(event)));
+    w.edit(&declare(&[("urn:test:a", &w.a)])).unwrap();
+    assert!(w.edit("not turtle").is_err());
+    let refused = block_on(
+        w.dynamic
+            .install_topology(&w.kernel, &Swappable::new("refused").topology()),
+    )
+    .unwrap_err();
+    assert_eq!(refused.node(), Some("urn:iki:space:swappable:refused"));
+    w.edit(&declare(&[])).unwrap();
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].status.space, w.dynamic.status().space);
+    assert_eq!(events[0].status.swaps, 1);
+    assert_eq!(events[1].status.swaps, 2);
+    assert_eq!(events[1].declaration_digest, w.dynamic.status().in_force);
+    assert!(events[0].declaration_digest.is_some());
 }

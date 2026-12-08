@@ -4,6 +4,11 @@
 
 ### Added
 
+- `Swappable` installs host-built spaces with a cut and binding report, and a kernel
+  observer reports each swap. `DynamicSpace` uses the same mechanism. Topology adds
+  `SpaceKind::Swappable`; consumers matching `SpaceKind` receive the new kind through
+  their wildcard arm. Nothing persisted changes (ledger #4813; patch 0.5.11).
+
 - The `decaying-cost-aware` cache policy is opt-in; `half_life_requests` is
   positive, defaults to 4096, and can be set per partition. All defaults remain
   unchanged (ledger #4764). This is a patch-level addition.
