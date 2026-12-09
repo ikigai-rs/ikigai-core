@@ -4,6 +4,29 @@
 
 ### Added
 
+- **An opt-in leaf key: an answer computed without a sub-request is shared across scopes and
+  survives a route cut** (ledger #4844, design `docs/design/leaf-cache-across-arrangements.md`).
+  `Kernel::with_leaf_key(true)`, off by default; off, no answer, entry, count, trace note or
+  readout line changes. On, a successful cacheable `Source` answer whose run issued no
+  sub-request is keyed by the settled request, the capability, the endpoint INSTANCE (a token
+  the kernel assigns, never reused, and a generation `Kernel::endpoint_reloaded` rotates), its
+  grammar bindings and the innermost temporal corridor (or live), and nothing else of the
+  chain. Leafness is observed per request, never declared: an endpoint can be a leaf for one
+  argument and a composite for another. The route's threads (a `Threaded` space's, a missed
+  space's, a frame's) hang from each delivery, never from the stored entry, so a composite
+  over a leaf is still cut when its route changes while the leaf's answer survives. A run
+  that issued a sub-request is stored under the chain's key as before. Readouts:
+  `urn:kernel:cache` marks leaf entries (`ik:leafEndpoint`, `ik:leafToken`,
+  `ik:leafGeneration` in the Turtle face, which omits `ik:chain` for them), counts leaf hits
+  and stores apart (`CacheCounts::leaf_hits`, `leaf_stores`, read by the new
+  `Kernel::cache_counts`), and a traced leaf step carries `LEAF_NOTE`. Measured
+  (`--example leaf_key`): every eligible read pays about 110 to 160 ns with the switch on.
+
+  **Upgrade:** nothing persisted changes: the cache is in memory. `CacheCounts` and
+  `CacheRow` gained fields and are `#[non_exhaustive]`, so no consumer can have built one
+  with a literal. The vocabulary gained three properties, so the published vocabulary and
+  the namespace deploy move with the release (a patch).
+
 - Trace spans record their verb in a `verb` note (ledger #4773).
   With `Tracer::wants_dependencies`, a tracer opts in to one `depends-on` note
   per name in the answer's dependency set, up to 32, plus a `depends-on-more`

@@ -1,9 +1,11 @@
 # Reusing a leaf answer across arrangement changes
 
-Status: design spike for ledger #4767, not implemented. **Recommendation: do not build yet.** The
-opportunity is real for threaded routes, but core cannot currently establish the
-contract needed to discard route dependencies safely. Measure a real host first and
-specify the endpoint and wrapper contracts before committing to a second cache key.
+Status: **built behind a switch** (ledger #4844), off by default:
+`Kernel::with_leaf_key(true)`. Designed in ledger #4767; this note's original caution
+stands, and the switch exists so a host can measure its own workload before anyone turns
+it on by default. What was built, and where it departs from the design below, is in
+[As built](#as-built) at the end. The sections before it are the design as written; the
+largest departure is that leafness is observed per request, not declared per verb.
 
 ## Observation and boundary
 
@@ -154,3 +156,109 @@ on binding changes; it is parked. This proposal still resolves first to identify
 actual endpoint and enforce its floor. A future path-cache hit would need its own
 validity predicate before it could supply that identity; neither design substitutes
 for the other's invalidation.
+
+## As built
+
+Ledger #4844 built the contract above behind `Kernel::with_leaf_key`, off by default.
+With the switch off nothing observable changes: no entry, count, trace note or readout
+line differs (`tests/leaf_key.rs` runs one workload on a default kernel and on one with
+the switch set off and compares answers, counts, both faces of `urn:kernel:cache` and
+every trace note; the existing suite runs unchanged).
+
+**Both halves shipped**: an answer is shared across scopes, and it survives a route cut
+that does not reach it.
+
+- **Leafness is per REQUEST, observed, never declared** (Brian, 2026-12-09, replacing the
+  per-verb declaration this note asked for). A run that issued no sub-request, and did not
+  read its chain through `select_transreptor*` or `select_action`, is a leaf for that
+  request identity, whatever the endpoint does for other arguments: its answer cannot
+  depend on its scope through anything the kernel routes, and the one part of the scope
+  an endpoint can read directly, the pinned clock, is in the key. A run that did reach
+  out is stored under the chain's key with its route, as without the switch. The trust is
+  the one the cache already places in an answer marked cacheable: that it depends only on
+  its request, its capability and the dependencies the kernel recorded. A declaration
+  added no evidence beyond that. This departs from "not inferred merely because one
+  execution happened to issue no requests" above: nothing is inferred about OTHER runs;
+  each answer is keyed by what its own run did.
+- **Eligibility.** A successful, cacheable, buffered `Source` answer, after resolution,
+  the capability floor and declared defaults. Not eligible: `Meta`, `Exists`, writes, a
+  forwarder, a request with a by-reference or content-id argument (it reads through the
+  chain or the run), an answer that is a replayable stream (stored under the chain's key,
+  with its route), a stale offer (an offer under the chain's key turns the request back
+  into an ordinary one), and every failure (cached under the chain's key, with the route
+  among its dependencies). Off when cone validity is on (ledger #4681), whose sets are
+  built for the chain's key.
+- **Lookup.** Resolve first, then the leaf key, then the chain's key. The two lookups
+  count the request once, as one hit, one leaf hit or one miss by one cause, and advance
+  the request tick once (`cache::Pass`).
+- **Identity.** A token per endpoint INSTANCE, assigned by the kernel from a counter and
+  never reused, held in a registry keyed by the instance's address with a `Weak` that
+  reserves it (the floor memo's pattern), bounded at 4,096 instances with a sweep of dead
+  ones first. A generation per instance, rotated by `Kernel::endpoint_reloaded`. The
+  identity is captured before the endpoint runs and checked again before the store, so an
+  answer computed across a reload is not stored.
+- **Seeing through wrappers.** Only core's own route hop, the wrapper a `Threaded` space,
+  a missed space or a frame puts around an endpoint (`ThreadedEndpoint`), is seen
+  through, by a sealed `Endpoint::route_hop` that no endpoint outside core can answer.
+  Every other wrapper is opaque and IS the identity, so a behavior-changing wrapper is
+  part of the key by construction.
+- **Key.** The settled request id, the capability fingerprint, and in place of the
+  chain's fingerprint a partition of: the token and generation, the grammar bindings,
+  and the innermost temporal corridor's name, pinned instant and clock kind (fixed or
+  ticking), or live. Nothing else of the chain, and no depth. The entry is also TAGGED
+  with its identity, and a leaf lookup serves only an entry with its tag (an ordinary
+  lookup only an untagged one), so the two kinds of key are told apart by tag, not only
+  by hash. Pinned-clock reads are not recorded; the corridor is in every leaf key instead.
+- **Dependencies, by provenance.** The kernel invokes the endpoint under the route hops,
+  so the entry holds exactly what the invocation recorded: its own target, its declared
+  threads, everything it added. A thread both a hop and the endpoint add is recorded by
+  the endpoint and stays. The hops' threads (the route, misses included) are attached to
+  each DELIVERY, hit or computed, so a composite that reads the leaf still hangs from the
+  route it reached it by and is cut when the route changes. A run that reached out gets
+  its route recorded on it, and is stored under the chain's key with it.
+- **Readouts.** `urn:kernel:cache` marks a leaf entry with its identity (text:
+  `leaf {endpoint} #{token}.{generation}` in the chain column; Turtle: `ik:leafEndpoint`,
+  `ik:leafToken`, `ik:leafGeneration` and no `ik:chain`, the IRI still skolemized from the
+  whole key), and counts leaf hits and stores apart (`CacheCounts::leaf_hits`,
+  `leaf_stores`; a `leaf` line in the text face, printed only with the switch on). A leaf
+  hit, and a run stored or meant to be stored under the leaf key, carries the `LEAF_NOTE`
+  trace note. `Kernel::cache_counts` reads the counts without parsing.
+
+**Other departures from the design above, each on the side of caution:**
+
+1. Streams are not leaf answers (the design left them unspecified): a replayable stream is
+   stored under the chain's key, its route in the entry.
+2. A request carrying a reference or a content id is not eligible, though the design's
+   "settled body" would allow an inline-settled one; settlement reads under the chain.
+3. The grammar bindings are in the key (the design allowed either including them or
+   refusing reuse when they differ).
+4. `is_cached` and `is_cached_in` resolve nothing, so they cannot name an instance: they
+   answer for the chain's key only, and do not see leaf entries.
+5. A route hop is recognized only for core's own `ThreadedEndpoint`. A host wrapper that
+   is in fact transparent (a throttle overlay, say) stays opaque, which is sound and
+   forgoes reuse across its allocations.
+
+**Measured** (`cargo run --release -p ikigai-core --example leaf_key`, median of 21 runs,
+one machine, 2026-12-09), switch on against off on the same workload:
+
+| read | on | off |
+|---|---|---|
+| leaf hit, root | 621 ns | 486 ns |
+| leaf hit, named corridor | 785 ns | 655 ns |
+| composite hit, root | 618 ns | 501 ns |
+| composite hit, named corridor | 828 ns | 672 ns |
+| miss (never cacheable), root | 880 ns | 755 ns |
+| miss, named corridor | 1.0 µs | 938 ns |
+| route cut + re-read, leaf costs nothing | 3.8 µs | 4.2 µs |
+| route cut + re-read, leaf costs 2,000 hash rounds | 3.8 µs | 105.5 µs |
+
+So every eligible read pays about 110 to 160 ns with the switch on: the identity lookup,
+the partition hash, and on anything but a leaf hit a second lookup. What it buys is the
+computation a shared or surviving leaf does not repeat: the last row, per composite,
+after a route cut over 1,000 of them.
+
+PENDING rows touched: row 25 (a space-reported canonical is adopted unverified) is upstream
+of the key: the settled request id is whatever resolution settled, as for the chain's
+key, and the leaf key adds no trust to it. Row 26 (the grant is not in the cache key)
+does not reach a leaf answer: a grant is used only by sub-requests, and a run that issued
+one is not stored under the leaf key.

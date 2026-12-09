@@ -578,6 +578,10 @@ struct Recorded {
     unclean: AtomicBool,
     /// World time was read from a clock not fixed at the keyed corridor instant.
     live_clock: AtomicBool,
+    /// It issued a sub-request, or read the resolution chain through selection (ledger
+    /// #4844): what makes a run not a leaf. Set on every recorded sub-request,
+    /// whatever its outcome, and by `select_transreptor*` and `select_action`.
+    reached_out: AtomicBool,
 }
 
 /// What a resolution depended on before it FAILED: the meet of its sub-requests'
@@ -739,6 +743,7 @@ impl Recorded {
         carried: Dependencies,
         at: u32,
     ) {
+        self.reached_out.store(true, Ordering::Relaxed);
         self.reach
             .fetch_max(carried.reach.max(at), Ordering::Relaxed);
         if !carried.clean || matches!(result, Err(Error::DepthExceeded { .. })) {
@@ -2515,6 +2520,12 @@ impl<'a> Invocation<'a> {
         self.recorded.note_own(std::iter::once(thread));
     }
 
+    /// Whether this invocation issued a sub-request or read its resolution chain through
+    /// selection (ledger #4844): false makes this run's answer a leaf answer. Kernel use.
+    pub(crate) fn reached_out(&self) -> bool {
+        self.recorded.reached_out.load(Ordering::Relaxed)
+    }
+
     /// Record the cone's parts from here on (ledger #4681): kernel use, when its cone
     /// validity is on.
     pub(crate) fn recording_cones(&self, on: bool) {
@@ -2567,6 +2578,7 @@ impl<'a> Invocation<'a> {
     /// severed chain reaches, and under a host-injected corridor a transreptor the
     /// corridor shadows is the one named — exactly what the step would resolve to.
     pub fn select_transreptor(&self, from: &str, to: &str) -> Option<Vec<TransreptionStep>> {
+        self.recorded.reached_out.store(true, Ordering::Relaxed);
         self.issuer?.select_transreptor_in(from, to, &self.scope)
     }
 
@@ -2580,6 +2592,7 @@ impl<'a> Invocation<'a> {
         to: &str,
         policy: &TransreptionPolicy,
     ) -> Option<Vec<TransreptionStep>> {
+        self.recorded.reached_out.store(true, Ordering::Relaxed);
         self.issuer?
             .select_transreptor_in_with(from, to, &self.scope, policy)
     }
@@ -2593,6 +2606,7 @@ impl<'a> Invocation<'a> {
     /// one — and inside a [`confine`](Self::confine) the list never names a root-only
     /// action the confined sub-request could not then resolve.
     pub fn select_action(&self, present: &[&str]) -> Vec<ActionMatch> {
+        self.recorded.reached_out.store(true, Ordering::Relaxed);
         match self.issuer {
             Some(issuer) => issuer.select_action_in(present, &self.scope),
             None => Vec::new(),
@@ -3286,6 +3300,16 @@ pub trait Endpoint: Send + Sync {
     /// [`describe`](Self::describe); one that does not reports its door as
     /// unconfined, which is the answer it gives about everything else too.
     fn confinement(&self) -> Option<crate::topology::Topology> {
+        None
+    }
+
+    /// Kernel use only (ledger #4844): the route hop a core space wrapped around the
+    /// endpoint it resolved, which adds one route dependency and changes nothing else.
+    /// Only core can answer it: its return type cannot be named outside the crate, so an
+    /// endpoint written anywhere else answers `None` and is, to the leaf key, the endpoint
+    /// it is. Not an extension point.
+    #[doc(hidden)]
+    fn route_hop(&self) -> Option<crate::leaf::RouteHop<'_>> {
         None
     }
 }

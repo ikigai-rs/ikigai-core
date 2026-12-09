@@ -434,6 +434,15 @@
     },
     "layerModel": "ik:layerModel",
     "layers": "ik:layers",
+    "leafEndpoint": "ik:leafEndpoint",
+    "leafGeneration": {
+      "@id": "ik:leafGeneration",
+      "@type": "xsd:nonNegativeInteger"
+    },
+    "leafToken": {
+      "@id": "ik:leafToken",
+      "@type": "xsd:nonNegativeInteger"
+    },
     "listSeparator": "ik:listSeparator",
     "logical": "ik:logical",
     "lossless": {

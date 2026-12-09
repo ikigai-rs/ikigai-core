@@ -468,6 +468,16 @@ impl Endpoint for ThreadedEndpoint {
     fn confinement(&self) -> Option<Topology> {
         self.inner.confinement()
     }
+
+    /// The one wrapper the leaf key sees through (ledger #4844): it adds a route
+    /// dependency and nothing else, so its thread is attached to each delivery instead
+    /// of to a leaf's stored answer.
+    fn route_hop(&self) -> Option<crate::leaf::RouteHop<'_>> {
+        Some(crate::leaf::RouteHop {
+            inner: &self.inner,
+            thread: &self.thread,
+        })
+    }
 }
 
 /// A host's own rule a candidate arrangement must pass before it binds — for
