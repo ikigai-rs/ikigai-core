@@ -24,6 +24,9 @@
   identified instance computes, under either key, hangs from the instance's own thread,
   which `endpoint_reloaded` cuts, so a reload reaches first sightings, runs that reached out
   and composites over them; off, nothing records it and `endpoint_reloaded` does nothing.
+  The instance registry is bounded at 4,096; a sweep that drops a LIVE instance cuts its
+  thread too, so nothing it computed outlives its identity (a recompute, paid only past
+  about 3,000 live instances).
   One request counts once across its two lookups. Readouts: `urn:kernel:cache`
   marks leaf entries (`ik:leafEndpoint`, `ik:leafToken`, `ik:leafGeneration` in the Turtle
   face, which omits `ik:chain` for them), counts leaf hits and stores apart

@@ -218,8 +218,11 @@ pub(crate) fn partition(
 
 /// How many endpoint instances the registry holds before it sweeps: dead ones first, then
 /// live ones down to [`IDENTITIES_LOW`]. A live instance swept out gets a NEW token the
-/// next time it is seen, so its old entries are never reached again: a cost, never a
-/// wrong answer.
+/// next time it is seen, so its old leaf entries are never reached again, and its old
+/// token's [`instance_thread`] is cut (`Registry::retired`), so what it computed under a
+/// chain's key, and every composite over it, recomputes too: a reload, which reaches only
+/// the current token, would otherwise miss them. A cost, never a wrong answer, and one paid
+/// only past about 3,000 live instances.
 const IDENTITIES_BOUND: usize = 4096;
 const IDENTITIES_LOW: usize = IDENTITIES_BOUND - IDENTITIES_BOUND / 4;
 
@@ -240,6 +243,13 @@ pub(crate) struct LeafIdentities {
 struct Registry {
     next: u64,
     entries: HashMap<usize, Registered>,
+    /// Tokens of LIVE instances the sweep evicted, not yet cut: an identity is never
+    /// forgotten while answers that hang from it are still cached, so the kernel takes
+    /// these ([`LeafIdentities::take_retired`]) and cuts each one's [`instance_thread`]
+    /// once this lock is released. Otherwise a reload after the instance is re-identified
+    /// under a new token would cut only the new token's thread, and the answers stored
+    /// under the old one would go on being served.
+    retired: Vec<u64>,
 }
 
 struct Registered {
@@ -297,6 +307,31 @@ impl LeafIdentities {
         (identity, false)
     }
 
+    /// The tokens of live instances the sweep evicted since the last call, whose
+    /// [`instance_thread`]s the caller cuts (outside this registry's lock).
+    pub(crate) fn take_retired(&self) -> Vec<u64> {
+        if self
+            .state
+            .read()
+            .expect("leaf identities lock")
+            .retired
+            .is_empty()
+        {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.state.write().expect("leaf identities lock").retired)
+    }
+
+    /// Whether the instance is registered now.
+    #[cfg(test)]
+    pub(crate) fn knows(&self, endpoint: &Arc<dyn Endpoint>) -> bool {
+        self.state
+            .read()
+            .expect("leaf identities lock")
+            .entries
+            .contains_key(&address(endpoint))
+    }
+
     #[cfg(test)]
     fn identify(&self, endpoint: &Arc<dyn Endpoint>) -> LeafIdentity {
         self.identify_once(endpoint).0
@@ -346,14 +381,17 @@ impl Registry {
         if self.entries.len() < IDENTITIES_BOUND {
             return;
         }
+        // A dead instance can never be reloaded, so what hangs from it needs no cut.
         self.entries
             .retain(|_, entry| entry.endpoint.strong_count() > 0);
         let mut excess = self.entries.len().saturating_sub(IDENTITIES_LOW);
-        self.entries.retain(|_, _| {
+        let retired = &mut self.retired;
+        self.entries.retain(|_, entry| {
             if excess == 0 {
                 return true;
             }
             excess -= 1;
+            retired.push(entry.token);
             false
         });
     }

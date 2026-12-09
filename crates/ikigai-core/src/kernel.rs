@@ -3612,6 +3612,12 @@ impl Kernel {
     /// [`LEAF_NOTE`]. ⚠ [`is_cached`](Self::is_cached) and [`is_cached_in`](Self::is_cached_in)
     /// resolve nothing, so they cannot name an instance and answer for the chain's key only.
     ///
+    /// **The registry is bounded** at 4,096 instances. A sweep drops dead instances first,
+    /// then live ones down to 3,072; an identity is never forgotten while answers that hang
+    /// from it are still cached, so each live instance it drops has its thread cut, and
+    /// everything it computed (under either key, and every composite over it) recomputes
+    /// under its next identity. That cost is paid only past about 3,000 live instances.
+    ///
     /// ```
     /// use std::sync::atomic::{AtomicUsize, Ordering};
     /// use std::sync::Arc;
@@ -3666,7 +3672,18 @@ impl Kernel {
     /// this call for the instance inside it does nothing. Pass the wrapper, or cut a thread
     /// the answer depends on.
     pub fn endpoint_reloaded(&self, endpoint: &Arc<dyn Endpoint>) {
+        self.cut_retired_instances();
         if let Some(token) = self.leaf_ids.reloaded(endpoint) {
+            self.cut_thread(crate::leaf::instance_thread(token));
+        }
+    }
+
+    /// Cut the thread of every live instance the leaf registry's sweep evicted (ledger
+    /// #4844): its answers drop and recompute under its next identity, so a later reload,
+    /// which reaches only the new token, misses none of them. Called after the registry's
+    /// lock is released, so no cache lock is taken inside it.
+    fn cut_retired_instances(&self) {
+        for token in self.leaf_ids.take_retired() {
             self.cut_thread(crate::leaf::instance_thread(token));
         }
     }
@@ -6703,6 +6720,10 @@ impl Kernel {
             return (None, None);
         }
         let (identity, earlier) = self.leaf_ids.identify_once(&peeled.endpoint);
+        // Only a new registration sweeps, so only then can there be tokens to cut.
+        if !earlier {
+            self.cut_retired_instances();
+        }
         let thread = crate::leaf::instance_thread(identity.token);
         // A `Source` only; never with the cone deciding validity (its sets are built for the
         // chain's key, ledger #4681). A reference or an interned body is read through the
@@ -16829,6 +16850,169 @@ mod leaf_registry_tests {
                 .resolve(request, scope)
                 .map_endpoint(|e| Arc::new(Wrap(e)) as Arc<dyn Endpoint>)
         }
+    }
+
+    const CELLS: usize = 200;
+
+    /// A cell's changeable answer.
+    type Value = Arc<std::sync::Mutex<&'static str>>;
+
+    /// `CELLS` instances at `urn:leaf:{i}`, each answering its own changeable value, and
+    /// `urn:filler:{i}` made once each and kept live. The sweep evicts whichever entries
+    /// come first in the registry's map order, so a test watches many cells and acts on
+    /// those the sweep forgot (at a quarter of the registry per sweep, some always are).
+    struct Cells {
+        cells: Vec<(Arc<dyn Endpoint>, Value)>,
+        made: std::sync::Mutex<std::collections::HashMap<String, Arc<dyn Endpoint>>>,
+    }
+
+    impl Cells {
+        fn new() -> Arc<Self> {
+            let cells = (0..CELLS)
+                .map(|_| {
+                    let value = Arc::new(std::sync::Mutex::new("v1"));
+                    let v = Arc::clone(&value);
+                    let cell: Arc<dyn Endpoint> =
+                        Arc::new(crate::FnEndpoint::new("cell", move |_| {
+                            Ok(Representation::new(
+                                crate::ReprType::new("text/plain"),
+                                v.lock().unwrap().as_bytes().to_vec(),
+                            )
+                            .cacheable())
+                        }));
+                    (cell, value)
+                })
+                .collect();
+            Arc::new(Cells {
+                cells,
+                made: Default::default(),
+            })
+        }
+    }
+
+    impl Space for Cells {
+        fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+            let target = request.target.as_str();
+            let endpoint = match target.strip_prefix("urn:leaf:") {
+                Some(i) => Arc::clone(&self.cells[i.parse::<usize>().unwrap()].0),
+                None => Arc::clone(
+                    self.made
+                        .lock()
+                        .unwrap()
+                        .entry(target.to_string())
+                        .or_insert_with(|| {
+                            // Uncacheable, so the fillers fill the leaf registry and
+                            // never push the cells' entries out of the cache.
+                            Arc::new(crate::FnEndpoint::new("filler", |_| {
+                                Ok(Representation::new(
+                                    crate::ReprType::new("text/plain"),
+                                    b"f".to_vec(),
+                                ))
+                            }))
+                        }),
+                ),
+            };
+            crate::EndpointSpace::new()
+                .bind_arc(crate::Exact::new(target), endpoint)
+                .resolve(request, scope)
+        }
+    }
+
+    fn read(kernel: &Kernel, target: &str) -> Vec<u8> {
+        futures::executor::block_on(kernel.issue(
+            Request::new(Verb::Source, Iri::parse(target).unwrap()),
+            &Capability::root(),
+        ))
+        .unwrap()
+        .bytes
+    }
+
+    #[test]
+    fn a_sweep_that_evicts_a_live_instance_cuts_what_hangs_from_its_old_token() {
+        // An identity is never forgotten while answers that hang from it are still cached:
+        // a reload after the instance is re-identified under a new token reaches only the
+        // new token's thread, so the sweep's evictions are cut too (`Registry::retired`).
+        // Here the registry is filled directly, so the cut waits for the reload.
+        let cells = Cells::new();
+        let kernel = Kernel::new(Arc::clone(&cells) as Arc<dyn Space>).with_leaf_key(true);
+        for i in 0..CELLS {
+            // The first sighting: a chain key, hanging from the cell's first token.
+            assert_eq!(read(&kernel, &format!("urn:leaf:{i}")), b"v1");
+        }
+        let mut fillers: Vec<Arc<dyn Endpoint>> = Vec::new();
+        while cells
+            .cells
+            .iter()
+            .all(|(cell, _)| kernel.leaf_ids.knows(cell))
+        {
+            for _ in 0..1100 {
+                let f: Arc<dyn Endpoint> = Arc::new(crate::builtins::echo());
+                kernel.leaf_ids.identify_once(&f);
+                fillers.push(f);
+            }
+            assert!(fillers.len() < 20 * 1100, "never evicted");
+        }
+        let mut evicted = 0;
+        for (i, (cell, value)) in cells.cells.iter().enumerate() {
+            if kernel.leaf_ids.knows(cell) {
+                continue;
+            }
+            evicted += 1;
+            kernel.leaf_ids.identify_once(cell); // re-identified under a new token
+            *value.lock().unwrap() = "v2";
+            kernel.endpoint_reloaded(cell);
+            assert!(
+                kernel.leaf_ids.take_retired().is_empty(),
+                "the reload cut them"
+            );
+            assert_eq!(
+                read(&kernel, &format!("urn:leaf:{i}")),
+                b"v2",
+                "what the instance computed before the sweep is not served after a reload"
+            );
+        }
+        assert!(evicted > 0);
+    }
+
+    #[test]
+    fn a_sweep_that_evicts_a_live_instance_cuts_its_old_token_through_the_kernel() {
+        // The same, with every identification made by the kernel's own reads: the cut
+        // happens when the sweep does, so an evicted instance changed in place recomputes
+        // even before any reload says so.
+        let cells = Cells::new();
+        let kernel = Kernel::new(Arc::clone(&cells) as Arc<dyn Space>).with_leaf_key(true);
+        for i in 0..CELLS {
+            assert_eq!(read(&kernel, &format!("urn:leaf:{i}")), b"v1");
+        }
+        let mut filler = 0;
+        while cells
+            .cells
+            .iter()
+            .all(|(cell, _)| kernel.leaf_ids.knows(cell))
+        {
+            for _ in 0..1100 {
+                read(&kernel, &format!("urn:filler:{filler}"));
+                filler += 1;
+            }
+            assert!(filler < 20 * 1100, "never evicted");
+        }
+        assert!(
+            kernel.leaf_ids.take_retired().is_empty(),
+            "the kernel took and cut them"
+        );
+        let mut evicted = 0;
+        for (i, (cell, value)) in cells.cells.iter().enumerate() {
+            if kernel.leaf_ids.knows(cell) {
+                // Not forgotten, so not cut: still served from the cache.
+                *value.lock().unwrap() = "v2";
+                assert_eq!(read(&kernel, &format!("urn:leaf:{i}")), b"v1");
+                continue;
+            }
+            evicted += 1;
+            *value.lock().unwrap() = "v2";
+            assert_eq!(read(&kernel, &format!("urn:leaf:{i}")), b"v2");
+        }
+        assert!(evicted > 0);
     }
 
     #[test]

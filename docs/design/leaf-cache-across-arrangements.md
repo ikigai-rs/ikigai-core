@@ -210,7 +210,16 @@ that does not reach it.
 - **Identity.** A token per endpoint INSTANCE, assigned by the kernel from a counter and
   never reused, held in a registry keyed by the instance's address with a `Weak` that
   reserves it (the floor memo's pattern), bounded at 4,096 instances with a sweep of dead
-  ones first. A generation per instance, rotated by `Kernel::endpoint_reloaded`. The
+  ones first, then live ones down to 3,072. An identity is never forgotten while answers
+  that hang from it are still cached: the sweep collects the tokens of the LIVE instances
+  it drops, and the kernel cuts each one's thread once the registry's lock is released
+  (right after the identification that swept, and at the start of every
+  `endpoint_reloaded`), so no cache lock is taken inside it. Everything such an instance
+  computed recomputes under its next identity: a cost paid only past about 3,000 live
+  instances. Without the cut a reload after re-identification would reach only the new
+  token's thread. A dead instance needs no cut, since it can never be reloaded, and nothing
+  else drops a registry entry (a rebinding, `bindings_changed` and the cache's own eviction
+  leave the registry alone). A generation per instance, rotated by `Kernel::endpoint_reloaded`. The
   identity is captured before the endpoint runs and checked again before the store, so an
   answer computed across a reload is not stored. Every answer an identified instance
   computes (a leaf answer, a first sighting's, a run that reached out) also records the
