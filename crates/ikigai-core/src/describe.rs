@@ -115,6 +115,13 @@ pub struct ArgSpec {
     /// contracts are unchanged; `ik:fixed "…"` in Turtle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed: Option<String>,
+    /// The capability scopes this input ADDS to its action's `requires` when it is given
+    /// (ledger #4814; design: `docs/design/argument-capabilities.md`). Enforced by the
+    /// kernel's floor before dispatch, exactly as the action's own are. Omitted from
+    /// serialized output when empty, so existing JSON contracts are unchanged; `ik:requires`
+    /// on the input node in Turtle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
 }
 
 /// [`ArgSpec`]'s JSON form: the same fields, with `one_of` written whenever the input is
@@ -144,6 +151,8 @@ struct ArgSpecWire {
     reads_body: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fixed: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    requires: Vec<String>,
 }
 
 impl From<ArgSpecWire> for ArgSpec {
@@ -163,6 +172,7 @@ impl From<ArgSpecWire> for ArgSpec {
             values: wire.values,
             reads_body: wire.reads_body,
             fixed: wire.fixed,
+            requires: wire.requires,
         }
     }
 }
@@ -183,6 +193,7 @@ impl From<ArgSpec> for ArgSpecWire {
             values: spec.values,
             reads_body: spec.reads_body,
             fixed: spec.fixed,
+            requires: spec.requires,
         }
     }
 }
@@ -207,6 +218,7 @@ impl PartialEq for ArgSpec {
             values,
             reads_body,
             fixed,
+            requires,
         } = self;
         *name == other.name
             && *summary == other.summary
@@ -222,6 +234,7 @@ impl PartialEq for ArgSpec {
             && *values == other.values
             && *reads_body == other.reads_body
             && *fixed == other.fixed
+            && *requires == other.requires
     }
 }
 
@@ -611,6 +624,93 @@ impl ArgSpec {
             values: BTreeMap::new(),
             reads_body: false,
             fixed: None,
+            requires: Vec::new(),
+        }
+    }
+
+    /// Declare a capability scope this input ADDS to its action's `requires` when it is
+    /// given (builder). Callable several times.
+    ///
+    /// The kernel's floor enforces it before dispatch, as it does the action's own scopes:
+    /// a caller that gives the input without the scope is `Denied`, the endpoint is never
+    /// entered, and the refusal's [`lacking`](crate::Error::lacking) names it.
+    /// `urn:kernel:validate` refuses the same call, and `urn:kernel:actions` shows the input
+    /// as unavailable to a caller that lacks the scope. A family scope (`urn:cap:fs:read:*`)
+    /// is a presence test, as for an action.
+    ///
+    /// **Given** means present in the request's arguments, after a named request's `fixed`
+    /// values and before declared defaults are injected; a `list` input is given once
+    /// however many items it carries. So an input that is `required`, has a `default` or is
+    /// [fixed](ArgSpec::fixed_to) is always given, and declaring `requires` on it is refused
+    /// when the description is first read: put the scope on the action. The same holds for
+    /// a [`binding`](ArgSpec::binding): it is present whenever the IRI template matches, so
+    /// `requires` on a binding is refused too. (A named request that fixes a gated input,
+    /// or declares one it always gives, lifts the input's scopes into its own action's
+    /// `requires`.)
+    ///
+    /// A refused declaration refuses every request to the endpoint for the verb concerned,
+    /// and for every verb the description does not declare (those need "every scope declared
+    /// anywhere", which the malformed input's scope would otherwise fall out of), as
+    /// malformed: never run. `Meta` is still answered.
+    ///
+    /// ```
+    /// use ikigai_core::{ArgSpec, ActionSpec, Capability, Description, Verb};
+    ///
+    /// let send = Description::new("urn:email:send").action(
+    ///     ActionSpec::new(Verb::Sink)
+    ///         .requires("urn:cap:email:send")
+    ///         .input(ArgSpec::new("to").summary("recipient"))
+    ///         .input(
+    ///             ArgSpec::new("attach")
+    ///                 .summary("a file to attach")
+    ///                 .optional()
+    ///                 .requires("urn:cap:email:attach"),
+    ///         ),
+    /// );
+    /// let sender = Capability::scoped(["urn:cap:email:send"]);
+    /// // Without `attach` the action's scope is enough; with it, the input's is needed too.
+    /// assert!(send.unsatisfied_scopes_for(Verb::Sink, &["to"], &sender).is_empty());
+    /// assert_eq!(
+    ///     send.unsatisfied_scopes_for(Verb::Sink, &["to", "attach"], &sender),
+    ///     ["urn:cap:email:attach"]
+    /// );
+    /// ```
+    pub fn requires(mut self, capability: impl Into<String>) -> Self {
+        self.requires.push(capability.into());
+        self
+    }
+
+    /// Why this input's `requires` cannot be honored, if it cannot: a binding, or an input
+    /// that is `required`, fixed or has a `default`, is present on every call, so a scope on
+    /// it is the action's own. The rule as a clause that follows "the input `name`"
+    /// ([`Description::validate`] and the kernel's floor both refuse it).
+    pub(crate) fn requires_conflict(&self) -> Option<&'static str> {
+        if self.requires.is_empty() {
+            return None;
+        }
+        if self.source == InputSource::Binding {
+            Some(
+                "is a binding and declares `requires`; a binding is present whenever the \
+                 template matches, so its authority is the action's: declare the scope on the \
+                 action",
+            )
+        } else if self.fixed.is_some() {
+            Some(
+                "declares `requires` and is fixed; a fixed input is given on every call, so \
+                 its authority is the action's: declare the scope on the action",
+            )
+        } else if self.default.is_some() {
+            Some(
+                "declares `requires` and a `default`; a default makes it given on every call, \
+                 so its authority is the action's: declare the scope on the action",
+            )
+        } else if self.required {
+            Some(
+                "declares `requires` and is `required`; a required input is given on every \
+                 call, so its authority is the action's: declare the scope on the action",
+            )
+        } else {
+            None
         }
     }
 
@@ -827,6 +927,7 @@ impl ArgSpec {
     fn iri_positions(&self) -> impl Iterator<Item = (&'static str, &str)> {
         std::iter::once(("input name", self.name.as_str()))
             .chain(self.class.as_deref().map(|c| ("input class", c)))
+            .chain(self.requires.iter().map(|c| ("input requires", c.as_str())))
     }
 }
 
@@ -2122,7 +2223,31 @@ impl Description {
     /// assert_eq!(calendar.required_scopes(Verb::Delete).len(), 2);
     /// ```
     pub fn required_scopes(&self, verb: Verb) -> Vec<String> {
-        crate::kernel::Floor::of(self).requirements(verb).to_vec()
+        self.required_scopes_for(verb, &[])
+    }
+
+    /// [`required_scopes`](Self::required_scopes) for a call that GIVES the inputs `given`
+    /// (ledger #4814): the action's scopes, then each given input's
+    /// ([`ArgSpec::requires`]), deduplicated, in declaration order. An input that is not
+    /// given adds nothing; an undeclared verb that needs every scope declared anywhere
+    /// needs every input's too.
+    ///
+    /// ```
+    /// use ikigai_core::{ActionSpec, ArgSpec, Description, Verb};
+    ///
+    /// let send = Description::new("send").action(
+    ///     ActionSpec::new(Verb::Sink)
+    ///         .requires("urn:cap:email:send")
+    ///         .input(ArgSpec::new("attach").optional().requires("urn:cap:email:attach")),
+    /// );
+    /// assert_eq!(send.required_scopes(Verb::Sink), ["urn:cap:email:send"]);
+    /// assert_eq!(
+    ///     send.required_scopes_for(Verb::Sink, &["attach"]),
+    ///     ["urn:cap:email:send", "urn:cap:email:attach"]
+    /// );
+    /// ```
+    pub fn required_scopes_for(&self, verb: Verb, given: &[&str]) -> Vec<String> {
+        crate::kernel::Floor::of(self).requirements_for(verb, &|name| given.contains(&name))
     }
 
     /// The scopes in [`required_scopes`](Self::required_scopes) that `capability` does
@@ -2146,11 +2271,22 @@ impl Description {
     /// assert!(fetch.unsatisfied_scopes(Verb::Source, &Capability::root()).is_empty());
     /// ```
     pub fn unsatisfied_scopes(&self, verb: Verb, capability: &crate::Capability) -> Vec<String> {
-        crate::kernel::Floor::of(self)
-            .requirements(verb)
-            .iter()
+        self.unsatisfied_scopes_for(verb, &[], capability)
+    }
+
+    /// [`unsatisfied_scopes`](Self::unsatisfied_scopes) for a call that GIVES the inputs
+    /// `given`: the scopes in [`required_scopes_for`](Self::required_scopes_for) that
+    /// `capability` does not satisfy (ledger #4814), so a module's self-check keeps one
+    /// predicate.
+    pub fn unsatisfied_scopes_for(
+        &self,
+        verb: Verb,
+        given: &[&str],
+        capability: &crate::Capability,
+    ) -> Vec<String> {
+        self.required_scopes_for(verb, given)
+            .into_iter()
             .filter(|scope| !crate::select::cap_satisfies(capability, scope))
-            .cloned()
             .collect()
     }
 
@@ -2455,6 +2591,15 @@ fn validate_relations(id: &str, verb: Option<Verb>, spec: &ActionSpec) -> crate:
         })
     };
     let input = |name: &str| spec.inputs.iter().find(|i| i.name == name);
+    // An input that adds authority when given cannot be one that is always given.
+    for arg in &spec.inputs {
+        if let Some(rule) = arg.requires_conflict() {
+            return refuse(
+                "requires",
+                format!("the input `{}` {rule}", arg.name.escape_debug()),
+            );
+        }
+    }
     for group in &spec.groups {
         let what = format!(
             "{} group of {}",

@@ -8,6 +8,34 @@
   computation log and its cached failure footer (ledger #4782). The text face
   is unchanged. This is a patch-level addition.
 
+- **`ArgSpec::requires`: the capabilities an argument adds** (ledger #4814, steps 1 to 5 of
+  `docs/design/argument-capabilities.md`). An input that needs more authority than its action
+  declares it: `ArgSpec::new("attach").optional().requires("urn:cap:email:attach")`. The floor
+  adds the scopes of each GIVEN input to the action's, before the cache and before dispatch, so
+  a holder of the action's scope alone is `Denied` for the input and the endpoint is never
+  entered. The sentence is ``denied: capability does not grant `urn:cap:email:attach` (declared
+  by `urn:email:send` for the input `attach`)``; `Error::lacking` lists the action's scopes,
+  then the inputs'. The action-level sentence is unchanged. `urn:kernel:validate` refuses the
+  same call at the input's `sh:resultPath`; `urn:kernel:actions` still offers the action and
+  says `ik:unavailableInput` (with `ik:lacks`) for an input the caller cannot use. `ActionMatch`
+  gains `unavailable: Vec<(String, Vec<String>)>`; `Description::required_scopes_for` and
+  `unsatisfied_scopes_for` take the given inputs.
+  An input present on every call cannot add authority, so `requires` is refused on one that
+  has a `default`, is `required`, is fixed, or is a binding: every request for that verb, and
+  for every verb the description does not declare, fails with `InvalidArgument` naming the
+  endpoint, the input and the rule (`Meta` is still answered), and `Description::validate`
+  refuses it. Declare such a scope on the action. A named request that fixes a gated input, or
+  declares one it always gives (`required`, a `default`), lifts its scopes onto its own action;
+  a name that declares an input the target gates keeps the target's scopes on it.
+  New term `ik:unavailableInput`; `ik:requires` and `ik:lacks` gain input-node readings. A
+  contract with no input `requires` keeps its JSON, Turtle and contract IRI. A patch (0.5.11).
+  **Upgrade:** nothing persisted changes shape. An endpoint that adopts the field keeps its own
+  run-time check for one release, because an older kernel ignores the field and would admit the
+  call; its contract IRI changes once, because the input node gains `ik:requires`, so a host that
+  pins contract IRIs re-reads them. `ArgSpecWire` does not deny unknown fields, so an older
+  kernel still deserializes a newer peer's JSON and drops `requires`: the limit is old kernel,
+  new peer. A host that builds `ActionMatch` by literal adds `unavailable: Vec::new()`.
+
 - **A swappable space for host-built doors, with every swap reported** (ledger #4813).
   `Swappable` holds a space a host builds in Rust while it runs (gonk's browse roots, a
   reloaded module, a discovered peer), which `DynamicSpace` cannot, since it builds from a

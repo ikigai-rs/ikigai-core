@@ -793,6 +793,10 @@
     "traceState": "ik:traceState",
     "transreptsFrom": "ik:transreptsFrom",
     "transreptsTo": "ik:transreptsTo",
+    "unavailableInput": {
+      "@id": "ik:unavailableInput",
+      "@type": "@id"
+    },
     "uncachedCallCount": {
       "@id": "ik:uncachedCallCount",
       "@type": "xsd:nonNegativeInteger"
