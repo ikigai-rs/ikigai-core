@@ -8,10 +8,11 @@
 //! arrangement change that cuts the route above it drops an answer that did not change.
 //! **Leafness is observed per request, never declared**: a run that issued no
 //! sub-request (and did not read its chain through selection) could not have reached its
-//! chain through anything the kernel routes, so its answer is a function of the settled
-//! request, the capability, the endpoint instance and the innermost temporal corridor
-//! alone, as far as the cache already trusts any answer marked cacheable. The kernel keys
-//! it by those:
+//! chain through anything the kernel routes. The rest of what a run can read of its
+//! context is either in the key below or marks the run as reaching out
+//! ([`Invocation::grant`](crate::Invocation::grant) does; the design note's "As built"
+//! classifies every method). So its answer is a function of the key, as far as the cache
+//! already trusts any answer marked cacheable. The kernel keys it by:
 //!
 //! - the settled request identity (canonical target, verb, every argument by content);
 //! - the capability fingerprint;
@@ -21,9 +22,17 @@
 //! - the grammar bindings the endpoint reads (a function of the target in one binding,
 //!   but two bindings of one instance can capture differently);
 //! - the innermost temporal corridor's name, pinned instant and clock kind, or live
-//!   ([`Scope::temporal`](crate::Scope)), the one part of its chain an endpoint can read
-//!   without a sub-request;
+//!   ([`Scope::temporal`](crate::Scope)), what [`Invocation::pinned_now`](crate::Invocation::pinned_now),
+//!   [`clock_pinned`](crate::Invocation::clock_pinned) and a cacheable
+//!   [`now`](crate::Invocation::now) read of the chain;
+//! - the threads of the session spaces on its route (`Peeled::held`), so nothing is shared
+//!   across sessions;
 //! - and nothing else of the chain, and no depth.
+//!
+//! Two kinds of instance never take the leaf key, so the switch is never worse than off
+//! for them: one only its own resolution holds (a wrapper built per resolution), and one
+//! seen for the first time (`LeafIdentities::seen`; one built afresh per request never
+//! returns). Both are served and stored under the chain's key.
 //!
 //! **Route and resource dependencies are told apart by provenance.** The only wrapper the
 //! kernel sees through is core's own route hop ([`RouteHop`]: a dynamic space's thread,
@@ -33,7 +42,9 @@
 //! target, its declared threads, what it added), and attaches the route to each delivery,
 //! so a composite that reads the leaf still hangs from the route it was reached by. A
 //! thread both a hop and the endpoint add is recorded by the endpoint, so it stays.
-//! Any other wrapper is opaque: it IS the endpoint, its allocation the identity. A run that
+//! Any other wrapper is opaque: it IS the endpoint, its allocation the identity (so
+//! [`Kernel::endpoint_reloaded`](crate::Kernel::endpoint_reloaded) for an endpoint behind
+//! a stable opaque wrapper does nothing: name the wrapper). A run that
 //! did issue a sub-request is stored under the chain's key with the route recorded on it,
 //! as the hops would have recorded it.
 
@@ -85,24 +96,60 @@ pub(crate) struct LeafPlan {
     pub(crate) endpoint: Arc<dyn Endpoint>,
     /// The route hops' threads, outermost first: attached to each delivery, never stored.
     pub(crate) route: Vec<Thread>,
+    /// The route threads that are ALSO the resource's: a session's
+    /// ([`Threaded::session`](crate::Threaded::session)), which promises that nothing is
+    /// shared across sessions and that ending the session drops what it served. In the
+    /// partition, so a leaf computed in a session is not served outside it, and recorded
+    /// on the invocation, so the session's end-cut drops the entry.
+    pub(crate) held: Vec<Thread>,
     /// The identity the entry is marked with.
     pub(crate) identity: LeafIdentity,
 }
 
-/// Peel core's route hops off a resolved endpoint: the endpoint under them, and the
-/// threads they add, outermost first.
-pub(crate) fn peel(endpoint: &Arc<dyn Endpoint>) -> (Arc<dyn Endpoint>, Vec<Thread>) {
+/// A resolved endpoint with core's route hops peeled off.
+pub(crate) struct Peeled {
+    /// The endpoint under the hops.
+    pub(crate) endpoint: Arc<dyn Endpoint>,
+    /// The threads the hops add, outermost first.
+    pub(crate) route: Vec<Thread>,
+    /// Those of them that are a session's ([`crate::SESSION_PREFIX`]).
+    pub(crate) held: Vec<Thread>,
+}
+
+impl Peeled {
+    /// Whether something besides this resolution holds the instance. The resolution
+    /// holds it once (the resolved endpoint, or the innermost hop's field) and this value
+    /// once: a strong count of two means a space built it for this resolution alone (a
+    /// wrapper made per resolution, as an access log does), so it is dropped when the
+    /// resolution ends and no later request can reach an entry keyed by it.
+    pub(crate) fn is_held_elsewhere(&self) -> bool {
+        Arc::strong_count(&self.endpoint) > 2
+    }
+}
+
+/// Peel core's route hops off a resolved endpoint.
+pub(crate) fn peel(endpoint: &Arc<dyn Endpoint>) -> Peeled {
     let mut current = Arc::clone(endpoint);
     let mut route = Vec::new();
+    let mut held = Vec::new();
     loop {
         let next = match current.route_hop() {
             Some(hop) => {
                 if !route.contains(hop.thread) {
                     route.push(hop.thread.clone());
+                    if hop.thread.as_str().starts_with(crate::SESSION_PREFIX) {
+                        held.push(hop.thread.clone());
+                    }
                 }
                 Arc::clone(hop.inner)
             }
-            None => return (current, route),
+            None => {
+                return Peeled {
+                    endpoint: current,
+                    route,
+                    held,
+                }
+            }
         };
         current = next;
     }
@@ -118,12 +165,21 @@ pub(crate) fn peel(endpoint: &Arc<dyn Endpoint>) -> (Arc<dyn Endpoint>, Vec<Thre
 /// fingerprint is. So it is a fixed-key SipHash, not a digest: a leaf lookup pays for it
 /// on every read. `str`'s `Hash` writes a terminator, so adjacent strings cannot run
 /// together.
-pub(crate) fn partition(identity: &LeafIdentity, bindings: &Bindings, scope: &Scope) -> u64 {
+pub(crate) fn partition(
+    identity: &LeafIdentity,
+    held: &[Thread],
+    bindings: &Bindings,
+    scope: &Scope,
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
     "ikigai.leaf.key.v0".hash(&mut hasher);
     identity.token.hash(&mut hasher);
     identity.generation.hash(&mut hasher);
+    held.len().hash(&mut hasher);
+    for thread in held {
+        thread.as_str().hash(&mut hasher);
+    }
     let mut captured = 0u64;
     for (name, value) in bindings.iter() {
         name.hash(&mut hasher);
@@ -185,8 +241,19 @@ fn address(endpoint: &Arc<dyn Endpoint>) -> usize {
 }
 
 impl LeafIdentities {
-    /// The instance's identity, assigning a token the first time it is seen.
-    pub(crate) fn identify(&self, endpoint: &Arc<dyn Endpoint>) -> LeafIdentity {
+    /// The instance's identity if an EARLIER request already saw it; the first time it
+    /// is seen, it is registered (a token assigned) and `None` comes back. The leaf key is
+    /// worth an instance only if it is reached again: one a corridor or a space builds
+    /// afresh for each request never is, and keyed by its instance it would miss where
+    /// the chain's key, keyed by names, hits. So a first sight takes the chain's key,
+    /// exactly as with the switch off, and only a returning instance takes the leaf key.
+    pub(crate) fn seen(&self, endpoint: &Arc<dyn Endpoint>) -> Option<LeafIdentity> {
+        let (identity, earlier) = self.identify_once(endpoint);
+        earlier.then_some(identity)
+    }
+
+    /// The instance's identity, and whether it was registered before this call.
+    fn identify_once(&self, endpoint: &Arc<dyn Endpoint>) -> (LeafIdentity, bool) {
         let key = address(endpoint);
         let named = |entry: &Registered| LeafIdentity {
             endpoint: Arc::clone(&entry.name),
@@ -200,11 +267,11 @@ impl LeafIdentities {
             .entries
             .get(&key)
         {
-            return named(entry);
+            return (named(entry), true);
         }
         let mut state = self.state.write().expect("leaf identities lock");
         if let Some(entry) = state.entries.get(&key) {
-            return named(entry);
+            return (named(entry), true);
         }
         state.sweep();
         state.next += 1;
@@ -216,7 +283,12 @@ impl LeafIdentities {
         };
         let identity = named(&entry);
         state.entries.insert(key, entry);
-        identity
+        (identity, false)
+    }
+
+    #[cfg(test)]
+    fn identify(&self, endpoint: &Arc<dyn Endpoint>) -> LeafIdentity {
+        self.identify_once(endpoint).0
     }
 
     /// Rotate the instance's generation, so nothing stored under the previous one is
@@ -301,6 +373,14 @@ mod tests {
         assert_eq!(after.generation, before.generation + 1);
         assert!(!ids.is_current(&a, &before));
         assert!(ids.is_current(&a, &after));
+    }
+
+    #[test]
+    fn an_instance_is_seen_only_from_its_second_sighting() {
+        let ids = LeafIdentities::default();
+        let a: Arc<dyn Endpoint> = Arc::new(builtins::echo());
+        assert_eq!(ids.seen(&a), None);
+        assert_eq!(ids.seen(&a), Some(ids.identify(&a)));
     }
 
     #[test]

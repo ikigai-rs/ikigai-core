@@ -3570,12 +3570,30 @@ impl Kernel {
     /// [`endpoint_reloaded`](Self::endpoint_reloaded)), the bindings it reads and the
     /// innermost temporal corridor's name and pinned instant (or live), and nothing else of
     /// the chain. Nothing is declared: one endpoint can be a leaf for one argument and a
-    /// composite for another. An answer that did issue a sub-request is stored under the
-    /// chain's key, as without the switch. The trust is the one the cache already places in
-    /// an answer marked cacheable: it depends only on its request, its capability and the
-    /// dependencies the kernel recorded.
+    /// composite for another. An answer that did issue a sub-request, or read chain context
+    /// the key does not hold ([`Invocation::grant`](crate::Invocation::grant)), is stored
+    /// under the chain's key, as without the switch. A session's thread on the route
+    /// ([`Threaded::session`](crate::Threaded::session)) is in the key and recorded on the
+    /// entry, so a leaf computed in a session is not served outside it and the session's
+    /// end-cut drops it. The trust is the one the cache already places in an answer marked
+    /// cacheable: it depends only on its request, its capability and the dependencies the
+    /// kernel recorded.
     ///
-    /// So one instance reached from two chains is computed once, and an arrangement change
+    /// **Two kinds of instance keep the chain's key**, so the switch is never worse than
+    /// off for them:
+    ///
+    /// - one ONLY ITS RESOLUTION HOLDS: a space that wraps every endpoint it resolves in a
+    ///   fresh opaque wrapper (an access log's timer, say) yields an instance no later
+    ///   request can reach, so it never enters the leaf key or its registry. Such a space
+    ///   gains nothing from the switch; it pays only the check.
+    /// - one SEEN FOR THE FIRST TIME: its first request is served and stored under the
+    ///   chain's key, and only a returning instance takes the leaf key. One a corridor
+    ///   builds afresh for each request never returns, and the chain's key, keyed by
+    ///   names, still hits for it. The cost is one computation per instance: sharing
+    ///   starts at its second sighting.
+    ///
+    /// So one instance reached from several chains is computed once from its second
+    /// sighting, and an arrangement change
     /// that cuts the route above it keeps its answer: the route's threads hang from each
     /// DELIVERY, never from the stored answer, so a composite that reads the leaf is still
     /// cut when the route changes, and a rebinding that selects another endpoint never
@@ -3613,14 +3631,16 @@ impl Kernel {
     ///     .with_leaf_key(true);
     /// let cap = Capability::root();
     /// let up = || Request::new(Verb::Source, Iri::parse("urn:up").unwrap());
-    /// // Two chains reach the same instance, which issued no sub-request: one computation.
-    /// let named = Scope::empty().with_named(
-    ///     Iri::parse("urn:ctx:a").unwrap(),
-    ///     Arc::new(EndpointSpace::new()),
-    /// );
+    /// let named = |name: &str| {
+    ///     Scope::empty().with_named(Iri::parse(name).unwrap(), Arc::new(EndpointSpace::new()))
+    /// };
+    /// // The first sighting takes the chain's key, as with the switch off.
     /// block_on(kernel.issue(up(), &cap)).unwrap();
-    /// block_on(kernel.issue_in(up(), &cap, named)).unwrap();
-    /// assert_eq!(runs.load(Ordering::SeqCst), 1);
+    /// // Then two more chains reach the same instance, which issued no sub-request: one
+    /// // computation between them.
+    /// block_on(kernel.issue_in(up(), &cap, named("urn:ctx:a"))).unwrap();
+    /// block_on(kernel.issue_in(up(), &cap, named("urn:ctx:b"))).unwrap();
+    /// assert_eq!(runs.load(Ordering::SeqCst), 2);
     /// assert_eq!(kernel.cache_counts().leaf_hits, 1);
     /// ```
     pub fn with_leaf_key(mut self, on: bool) -> Self {
@@ -3634,6 +3654,11 @@ impl Kernel {
     /// computed across the call is not stored. A NEW instance needs no call: it gets its
     /// own token. Pass the instance the host bound, not a wrapper a space put around it.
     /// A no-op with the leaf key off, and for an instance the kernel has not seen.
+    ///
+    /// ⚠ The identity is the instance under core's own route hops only: behind any other
+    /// wrapper that a space keeps (a stable opaque wrapper), the WRAPPER is the identity, and
+    /// this call for the instance inside it does nothing. Pass the wrapper, or cut a thread
+    /// the answer depends on.
     pub fn endpoint_reloaded(&self, endpoint: &Arc<dyn Endpoint>) {
         self.leaf_ids.reloaded(endpoint);
     }
@@ -4208,10 +4233,9 @@ impl Kernel {
                     });
                     (cached, consumed, row, clean, true)
                 }
-                other => {
-                    let absent = matches!(other, crate::cache::LeafLookup::Absent);
+                crate::cache::LeafLookup::Miss(cause) => {
                     let (cached, consumed, row, clean) = self.cache.get_or_offer_after_leaf(
-                        key, absent, started, buffer, incoming, miss, admit,
+                        key, cause, started, buffer, incoming, miss, admit,
                     )?;
                     (cached, consumed, row, clean, false)
                 }
@@ -5965,7 +5989,14 @@ impl Kernel {
             // are attached to the delivery instead (`crate::leaf`); such a request takes no
             // reference and no offer.
             let endpoint = match leaf.as_deref() {
-                Some(plan) => Arc::clone(&plan.endpoint),
+                Some(plan) => {
+                    // A session's thread is the resource's too: recorded, so its end-cut
+                    // drops the entry (`LeafPlan::held`).
+                    for thread in &plan.held {
+                        invocation.depends_on(thread.clone());
+                    }
+                    Arc::clone(&plan.endpoint)
+                }
                 None => settle_references(
                     &resolved.endpoint,
                     &request,
@@ -6664,16 +6695,19 @@ impl Kernel {
         {
             return None;
         }
-        let (endpoint, route) = crate::leaf::peel(resolved);
-        if endpoint.forwards().is_some() {
+        let peeled = crate::leaf::peel(resolved);
+        // An instance only this resolution holds is never reached again, and one seen for
+        // the first time may never be (`LeafIdentities::seen`): the chain's key, as off.
+        if peeled.endpoint.forwards().is_some() || !peeled.is_held_elsewhere() {
             return None;
         }
-        let identity = self.leaf_ids.identify(&endpoint);
-        let partition = crate::leaf::partition(&identity, bindings, scope);
+        let identity = self.leaf_ids.seen(&peeled.endpoint)?;
+        let partition = crate::leaf::partition(&identity, &peeled.held, bindings, scope);
         Some(Box::new(crate::leaf::LeafPlan {
             key: CacheKey::new(id, capability_key(capability)).in_scope(partition),
-            endpoint,
-            route,
+            endpoint: peeled.endpoint,
+            route: peeled.route,
+            held: peeled.held,
             identity,
         }))
     }
@@ -16748,5 +16782,69 @@ mod overlapping_miss_tests {
         assert_eq!(kernel.cache.counts().miss_overlapping, 0);
         second_gate.send(()).unwrap();
         block_on(second).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod leaf_registry_tests {
+    use super::*;
+
+    /// An opaque wrapper, built afresh for every resolution (an access log's shape).
+    struct Wrap(Arc<dyn Endpoint>);
+
+    #[async_trait::async_trait]
+    impl Endpoint for Wrap {
+        async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+            self.0.invoke(inv).await
+        }
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+    }
+
+    struct Fresh(Arc<dyn Space>);
+
+    impl Space for Fresh {
+        fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+            self.0
+                .resolve(request, scope)
+                .map_endpoint(|e| Arc::new(Wrap(e)) as Arc<dyn Endpoint>)
+        }
+    }
+
+    #[test]
+    fn an_instance_only_its_resolution_holds_never_enters_the_leaf_registry() {
+        // Ledger #4844: such an instance is gone when the resolution ends, so registering
+        // it would only grow the registry (and take its write lock) once per request.
+        let leaf = crate::FnEndpoint::new("leaf", |_| {
+            Ok(Representation::new(crate::ReprType::new("text/plain"), b"v".to_vec()).cacheable())
+        });
+        let doors: Arc<dyn Space> =
+            Arc::new(crate::EndpointSpace::new().bind(crate::Exact::new("urn:leaf"), leaf));
+        for root in [
+            Arc::new(Fresh(Arc::clone(&doors))) as Arc<dyn Space>,
+            Arc::new(crate::Threaded::new(
+                Arc::new(Fresh(Arc::clone(&doors))),
+                "urn:route",
+            )),
+        ] {
+            let kernel = Kernel::new(root).with_leaf_key(true);
+            for _ in 0..3 {
+                futures::executor::block_on(kernel.issue(
+                    Request::new(Verb::Source, Iri::parse("urn:leaf").unwrap()),
+                    &Capability::root(),
+                ))
+                .unwrap();
+            }
+            assert_eq!(kernel.leaf_ids.len(), 0);
+        }
+        // A bound instance does enter it.
+        let kernel = Kernel::new(doors).with_leaf_key(true);
+        futures::executor::block_on(kernel.issue(
+            Request::new(Verb::Source, Iri::parse("urn:leaf").unwrap()),
+            &Capability::root(),
+        ))
+        .unwrap();
+        assert_eq!(kernel.leaf_ids.len(), 1);
     }
 }

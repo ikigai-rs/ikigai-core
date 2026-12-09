@@ -15,18 +15,25 @@
 //!
 //! And the two the per-request rule adds: an endpoint is a leaf for the argument that issued
 //! no sub-request and a composite for the one that did; and the same request identity
-//! resolving to different endpoints in two scopes never crosses. Plus the switch's two
-//! promises: on, one instance reached from two chains is computed once; off, nothing of it
-//! is visible.
+//! resolving to different endpoints in two scopes never crosses. The review of PR 433
+//! added four: reading the grant is chain context; an instance built per resolution, or
+//! per request, is never worse off than with the switch off; one request counts once;
+//! a session's leaf is the session's. Plus the switch's two promises: on, one instance
+//! reached from several chains is computed once from its second sighting; off, nothing of
+//! it is visible.
+//!
+//! ⚠ A first sighting takes the chain's key, as with the switch off (`LeafIdentities::seen`):
+//! most tests below call [`first_sight`] first, so what they count is the leaf key's.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::executor::block_on;
 use ikigai_core::{
-    ActionSpec, ArgRef, AsyncFnEndpoint, Capability, Description, Endpoint, EndpointSpace, Exact,
-    FixedClock, FnEndpoint, Iri, Kernel, ReprType, Representation, Request, Resolution, Scope,
-    Space, Threaded, TraceEvent, Tracer, UriTemplate, Verb, LEAF_NOTE,
+    ActionSpec, ArgRef, AsyncFnEndpoint, CacheCounts, Capability, Clock, Description, Endpoint,
+    EndpointSpace, Exact, FixedClock, FnEndpoint, Invocation, Iri, Kernel, OriginValidator,
+    Provenance, ReprType, Representation, Request, Resolution, Scope, Space, Threaded, Time,
+    TraceEvent, Tracer, UriTemplate, Verb, LEAF_NOTE,
 };
 
 fn iri(s: &str) -> Iri {
@@ -70,6 +77,24 @@ fn elsewhere(name: &str) -> Scope {
     Scope::empty().with_named(iri(name), Arc::new(EndpointSpace::new()))
 }
 
+/// The first sighting of whatever `target` resolves to in the root, read in a corridor of
+/// its own: it registers the instance and stores under that corridor's chain key, so the
+/// test's own reads see a RETURNING instance, the one the leaf key is for.
+fn first_sight(kernel: &Kernel, target: &str) {
+    read_in(kernel, target, elsewhere("urn:ctx:first-sight"));
+}
+
+/// Every lookup the cache counted: one per request that looked.
+fn looked(counts: &CacheCounts) -> u64 {
+    counts.hits
+        + counts.leaf_hits
+        + counts.miss_never
+        + counts.miss_expired
+        + counts.miss_cut
+        + counts.miss_evicted
+        + counts.miss_unusable
+}
+
 /// A cacheable leaf counting its runs, answering `body`.
 fn counted(name: &str, body: &'static str, runs: &Arc<AtomicUsize>) -> FnEndpoint {
     let runs = Arc::clone(runs);
@@ -103,24 +128,33 @@ impl Tracer for Collect {
 // The switch.
 
 #[test]
-fn on_one_instance_reached_from_two_chains_is_computed_once() {
+fn on_one_instance_reached_from_several_chains_is_computed_once_from_its_second_sighting() {
     let runs = Arc::new(AtomicUsize::new(0));
     let kernel = Kernel::new(Arc::new(
         EndpointSpace::new().bind(Exact::new("urn:leaf"), counted("leaf", "v", &runs)),
     ))
     .with_leaf_key(true);
 
+    // The first sighting is chain-keyed, as off.
+    first_sight(&kernel, "urn:leaf");
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(kernel.cache_counts().leaf_stores, 0);
+
     assert_eq!(read(&kernel, "urn:leaf"), "v");
     assert_eq!(read_in(&kernel, "urn:leaf", elsewhere("urn:ctx:a")), "v");
     assert_eq!(read_in(&kernel, "urn:leaf", elsewhere("urn:ctx:b")), "v");
     assert_eq!(
         runs.load(Ordering::SeqCst),
-        1,
-        "one instance, one computation"
+        2,
+        "three chains, one computation"
     );
     let counts = kernel.cache_counts();
     assert_eq!((counts.leaf_stores, counts.leaf_hits), (1, 2));
-    assert_eq!(kernel.cache_len(), 1, "one entry, not one per chain");
+    assert_eq!(
+        kernel.cache_len(),
+        2,
+        "the first sighting's entry and one leaf entry, not one per chain"
+    );
 }
 
 #[test]
@@ -203,6 +237,9 @@ fn a_pinned_answer_is_never_shared_across_corridors_or_with_the_live_scope() {
     ))
     .with_clock(Arc::new(FixedClock::at(2_000)))
     .with_leaf_key(true);
+    // Live there: computed, never stored.
+    first_sight(&kernel, "urn:stamp");
+    runs.store(0, Ordering::SeqCst);
 
     assert_eq!(
         read_in(&kernel, "urn:stamp", as_of("urn:ctx:time:then", 1_000)),
@@ -269,6 +306,8 @@ fn a_capability_specific_answer_is_never_shared() {
     };
     let a = Capability::scoped(["urn:cap:test:a"]);
     let b = Capability::scoped(["urn:cap:test:b"]);
+    first_sight(&kernel, "urn:whoami");
+    runs.store(0, Ordering::SeqCst);
     assert_eq!(ask(&a), "urn:cap:test:a");
     assert_eq!(ask(&b), "urn:cap:test:b");
     assert_eq!(ask(&Capability::root()), "root");
@@ -309,6 +348,8 @@ fn a_write_to_the_leaf_cuts_it_and_its_readers() {
             .bind(Exact::new("urn:reader"), reader(&reader_runs)),
     ))
     .with_leaf_key(true);
+    first_sight(&kernel, "urn:leaf");
+    leaf_runs.store(0, Ordering::SeqCst);
 
     assert_eq!(read(&kernel, "urn:reader"), "read one");
     assert_eq!(
@@ -356,6 +397,8 @@ fn a_rebinding_to_another_endpoint_never_reaches_the_old_value() {
     *mount.0.lock().unwrap() =
         EndpointSpace::new().bind(Exact::new("urn:leaf"), counted("leaf", "old", &a_runs));
     let kernel = Kernel::new(Arc::new(Threaded::new(mount.clone(), ROUTE))).with_leaf_key(true);
+    first_sight(&kernel, "urn:leaf");
+    a_runs.store(0, Ordering::SeqCst);
 
     assert_eq!(read(&kernel, "urn:leaf"), "old");
     assert_eq!(read(&kernel, "urn:leaf"), "old");
@@ -364,12 +407,17 @@ fn a_rebinding_to_another_endpoint_never_reaches_the_old_value() {
     *mount.0.lock().unwrap() =
         EndpointSpace::new().bind(Exact::new("urn:leaf"), counted("leaf", "new", &b_runs));
     kernel.cut(ROUTE);
+    first_sight(&kernel, "urn:leaf");
+    b_runs.store(0, Ordering::SeqCst);
     assert_eq!(read(&kernel, "urn:leaf"), "new");
     assert_eq!(read_in(&kernel, "urn:leaf", elsewhere("urn:ctx:a")), "new");
     assert_eq!(b_runs.load(Ordering::SeqCst), 1);
 
-    // Even uncut, the old instance's entry is never what the new one's key names: the
-    // identity is the instance, so a host that forgot the cut still reads the new value.
+    // Even uncut, the old instance's LEAF entry is never what the new one's key names: the
+    // identity is the instance, so a host that forgot the cut still reads the new value
+    // here, where the old value sits under the leaf key. (Under a chain's key, a first
+    // sighting's or one the switch never touched, a forgotten cut serves the old value,
+    // as it does with the switch off.)
     let c_runs = Arc::new(AtomicUsize::new(0));
     *mount.0.lock().unwrap() =
         EndpointSpace::new().bind(Exact::new("urn:leaf"), counted("leaf", "newer", &c_runs));
@@ -386,6 +434,8 @@ fn a_reload_gets_a_new_identity() {
         EndpointSpace::new().bind_arc(Exact::new("urn:leaf"), Arc::clone(&leaf)),
     ))
     .with_leaf_key(true);
+    first_sight(&kernel, "urn:leaf");
+    runs.store(0, Ordering::SeqCst);
 
     assert_eq!(read(&kernel, "urn:leaf"), "v1");
     let before = readout(&kernel, "cache", &[]);
@@ -433,6 +483,9 @@ fn an_endpoint_is_a_leaf_only_for_the_argument_that_issued_nothing() {
             ),
     ))
     .with_leaf_key(true);
+    first_sight(&kernel, "urn:branch:plain");
+    first_sight(&kernel, "urn:other");
+    runs.store(0, Ordering::SeqCst);
     kernel.set_tracer(Arc::clone(&tracer) as Arc<dyn Tracer>);
 
     for scope in [
@@ -486,6 +539,14 @@ fn one_request_resolving_to_two_endpoints_in_two_scopes_never_crosses() {
             counted("x", "corridor", &corridor_runs),
         )),
     );
+    first_sight(&kernel, "urn:x");
+    read_in(
+        &kernel,
+        "urn:x",
+        corridor.clone().stack(&elsewhere("urn:ctx:first-sight")),
+    );
+    root_runs.store(0, Ordering::SeqCst);
+    corridor_runs.store(0, Ordering::SeqCst);
     for _ in 0..2 {
         assert_eq!(read(&kernel, "urn:x"), "root");
         assert_eq!(read_in(&kernel, "urn:x", corridor.clone()), "corridor");
@@ -512,7 +573,8 @@ fn a_cut_racing_the_computation_never_publishes_stale_data() {
     let racing = FnEndpoint::new("racing", move |_| {
         let n = r.fetch_add(1, Ordering::SeqCst);
         let seen = v.lock().unwrap().clone();
-        if n == 0 {
+        // The first run is the first sighting's; the race is on the second.
+        if n == 1 {
             *v.lock().unwrap() = "new".to_string();
             if let Some(kernel) = k.get().and_then(std::sync::Weak::upgrade) {
                 kernel.cut("urn:leaf");
@@ -527,6 +589,7 @@ fn a_cut_racing_the_computation_never_publishes_stale_data() {
         .with_leaf_key(true),
     );
     kernel_cell.set(Arc::downgrade(&kernel)).ok().unwrap();
+    first_sight(&kernel, "urn:leaf");
 
     assert_eq!(
         read(&kernel, "urn:leaf"),
@@ -536,7 +599,7 @@ fn a_cut_racing_the_computation_never_publishes_stale_data() {
     assert_eq!(kernel.cache_counts().leaf_stores, 0, "and is not stored");
     assert_eq!(read(&kernel, "urn:leaf"), "new");
     assert_eq!(read(&kernel, "urn:leaf"), "new");
-    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
 }
 
 /// The kernel and the instance a test endpoint reloads itself through.
@@ -548,7 +611,8 @@ fn a_reload_racing_the_computation_is_not_stored() {
     let me: Arc<OnceLock<Reloader>> = Arc::new(OnceLock::new());
     let (r, m) = (Arc::clone(&runs), Arc::clone(&me));
     let reloading: Arc<dyn Endpoint> = Arc::new(FnEndpoint::new("reloading", move |_| {
-        if r.fetch_add(1, Ordering::SeqCst) == 0 {
+        // The first run is the first sighting's; the reload races the second.
+        if r.fetch_add(1, Ordering::SeqCst) == 1 {
             let (kernel, endpoint) = m.get().unwrap();
             kernel.upgrade().unwrap().endpoint_reloaded(endpoint);
         }
@@ -561,12 +625,13 @@ fn a_reload_racing_the_computation_is_not_stored() {
         .with_leaf_key(true),
     );
     me.set((Arc::downgrade(&kernel), reloading)).ok().unwrap();
+    first_sight(&kernel, "urn:leaf");
 
     read(&kernel, "urn:leaf");
     assert_eq!(kernel.cache_counts().leaf_stores, 0);
     read(&kernel, "urn:leaf");
     read(&kernel, "urn:leaf");
-    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
 }
 
 #[test]
@@ -580,6 +645,8 @@ fn a_route_cut_recomputes_the_composite_and_keeps_the_leaf() {
         Arc::new(EndpointSpace::new().bind(Exact::new("urn:reader"), reader(&reader_runs))),
     ])))
     .with_leaf_key(true);
+    first_sight(&kernel, "urn:leaf");
+    leaf_runs.store(0, Ordering::SeqCst);
 
     assert_eq!(read(&kernel, "urn:reader"), "read v");
     assert_eq!(read(&kernel, "urn:reader"), "read v");
@@ -643,6 +710,7 @@ fn the_readouts_mark_leaf_entries_and_count_leaf_hits_apart() {
             ),
     ))
     .with_leaf_key(true);
+    first_sight(&kernel, "urn:leaf");
     kernel.set_tracer(Arc::clone(&tracer) as Arc<dyn Tracer>);
 
     read(&kernel, "urn:leaf");
@@ -665,8 +733,8 @@ fn the_readouts_mark_leaf_entries_and_count_leaf_hits_apart() {
     let turtle = readout(&kernel, "cache", &[("as", "text/turtle")]);
     assert!(turtle.contains("ik:leafEndpoint \"leaf\""), "{turtle}");
     assert!(turtle.contains("ik:leafGeneration \"0\""), "{turtle}");
-    // One `ik:chain` for the reader's entry, none for the leaf one.
-    assert_eq!(turtle.matches("ik:chain <").count(), 1, "{turtle}");
+    // An `ik:chain` for the first sighting's entry and the reader's, none for the leaf one.
+    assert_eq!(turtle.matches("ik:chain <").count(), 2, "{turtle}");
 
     let events = tracer.0.lock().unwrap();
     let leaf_hit = events
@@ -733,6 +801,8 @@ fn a_missed_route_is_attached_to_each_delivery_not_stored() {
         ),
     ])))
     .with_leaf_key(true);
+    first_sight(&kernel, "urn:leaf");
+    leaf_runs.store(0, Ordering::SeqCst);
 
     assert_eq!(read(&kernel, "urn:reader"), "read v");
     let direct = block_on(kernel.issue(source("urn:leaf"), &Capability::root())).unwrap();
@@ -820,5 +890,326 @@ fn a_stream_takes_the_chain_key() {
     assert_eq!(
         (counts.leaf_stores, counts.leaf_hits, counts.hits),
         (0, 0, 1)
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// From the review of PR 433.
+
+/// A who-am-I endpoint that answers from `Invocation::grant`, bound at the root and, the
+/// SAME instance, inside a confinement a parent makes; confined, it has no grant.
+fn grant_kernel(on: bool) -> Kernel {
+    let who: Arc<dyn Endpoint> = Arc::new(FnEndpoint::new("who", |inv| {
+        let said = if inv.grant().is_some() {
+            "granted"
+        } else {
+            "none"
+        };
+        Ok(text(said).cacheable())
+    }));
+    let inner = Arc::clone(&who);
+    let parent = AsyncFnEndpoint::new("parent", move |inv| {
+        let who = Arc::clone(&inner);
+        Box::pin(async move {
+            let space = Arc::new(EndpointSpace::new().bind_arc(Exact::new("urn:who:x"), who));
+            let confined = inv.confine(iri("urn:ctx:confined"), space);
+            let got = confined.source(&iri("urn:who:x")).await?;
+            // Uncacheable: it re-runs, and so re-asks, on every read.
+            Ok(text(got.bytes))
+        })
+    });
+    Kernel::new(Arc::new(
+        EndpointSpace::new()
+            .bind_arc(Exact::new("urn:who:x"), who)
+            .bind(Exact::new("urn:parent"), parent),
+    ))
+    .with_grants(&Capability::root(), [("urn:who:", ["urn:cap:anything"])])
+    .with_leaf_key(on)
+}
+
+#[test]
+fn reading_the_grant_is_chain_context_so_the_run_is_not_a_leaf() {
+    for on in [false, true] {
+        let kernel = grant_kernel(on);
+        first_sight(&kernel, "urn:who:x");
+        assert_eq!(read(&kernel, "urn:who:x"), "granted");
+        assert_eq!(
+            read(&kernel, "urn:parent"),
+            "none",
+            "switch {on}: a confined read was served the root's grant"
+        );
+        assert_eq!(kernel.cache_counts().leaf_stores, 0);
+    }
+}
+
+/// An opaque wrapper, as an access log puts around every endpoint it resolves.
+struct Wrap(Arc<dyn Endpoint>);
+
+#[async_trait::async_trait]
+impl Endpoint for Wrap {
+    async fn invoke(&self, inv: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        self.0.invoke(inv).await
+    }
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+}
+
+/// A space that wraps each resolution in a FRESH [`Wrap`].
+struct Fresh(Arc<dyn Space>);
+
+impl Space for Fresh {
+    fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+        self.0
+            .resolve(request, scope)
+            .map_endpoint(|e| Arc::new(Wrap(e)) as Arc<dyn Endpoint>)
+    }
+}
+
+#[test]
+fn a_wrapper_built_per_resolution_does_no_worse_than_off() {
+    // Bare, and behind a `Threaded` (a route hop over the fresh wrapper).
+    let measure = |on: bool, threaded: bool| {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let doors: Arc<dyn Space> = Arc::new(Fresh(Arc::new(
+            EndpointSpace::new().bind(Exact::new("urn:leaf"), counted("leaf", "v", &runs)),
+        )));
+        let root: Arc<dyn Space> = if threaded {
+            Arc::new(Threaded::new(doors, ROUTE))
+        } else {
+            doors
+        };
+        let kernel = Kernel::new(root).with_leaf_key(on);
+        for _ in 0..5 {
+            assert_eq!(read(&kernel, "urn:leaf"), "v");
+            read_in(&kernel, "urn:leaf", elsewhere("urn:ctx:a"));
+        }
+        let counts = kernel.cache_counts();
+        (
+            runs.load(Ordering::SeqCst),
+            kernel.cache_len(),
+            counts.hits,
+            counts.leaf_stores,
+        )
+    };
+    for threaded in [false, true] {
+        let off = measure(false, threaded);
+        assert_eq!(off.0, 2);
+        assert_eq!(measure(true, threaded), off, "threaded {threaded}");
+    }
+}
+
+#[test]
+fn an_instance_built_per_request_does_no_worse_than_off() {
+    // A corridor with a stable NAME and a fresh instance behind it on every request: the
+    // chain's key, keyed by names, hits; an instance key never would.
+    let measure = |on: bool| {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let kernel = Kernel::new(Arc::new(EndpointSpace::new())).with_leaf_key(on);
+        for _ in 0..5 {
+            let corridor = Scope::empty().with_named(
+                iri("urn:ctx:per-request"),
+                Arc::new(
+                    EndpointSpace::new().bind(Exact::new("urn:leaf"), counted("leaf", "v", &runs)),
+                ),
+            );
+            assert_eq!(read_in(&kernel, "urn:leaf", corridor), "v");
+        }
+        (runs.load(Ordering::SeqCst), kernel.cache_len())
+    };
+    assert_eq!(measure(false), (1, 1));
+    assert_eq!(measure(true), measure(false));
+}
+
+/// A clock a test moves.
+struct Tick(Arc<AtomicU64>);
+
+impl Clock for Tick {
+    fn now(&self) -> Time {
+        Time::from_millis(self.0.load(Ordering::SeqCst))
+    }
+}
+
+/// `urn:x` answers by itself until `reach` is set, then by reading `urn:dep`: a leaf entry
+/// first, a chain-keyed one after.
+fn turncoat(reach: &Arc<AtomicBool>, leaf_answer: fn() -> Representation) -> EndpointSpace {
+    let flag = Arc::clone(reach);
+    EndpointSpace::new()
+        .bind(
+            Exact::new("urn:x"),
+            AsyncFnEndpoint::new("x", move |inv| {
+                let reach = flag.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if reach {
+                        let dep = inv.source(&iri("urn:dep")).await?;
+                        Ok(text(dep.bytes).cacheable())
+                    } else {
+                        Ok(leaf_answer())
+                    }
+                })
+            }),
+        )
+        .bind(
+            Exact::new("urn:dep"),
+            FnEndpoint::new("dep", |_| Ok(text("v").cacheable())),
+        )
+}
+
+#[test]
+fn one_request_counts_once_past_an_expired_leaf_entry_with_a_validator() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let reach = Arc::new(AtomicBool::new(false));
+    let kernel = Kernel::new(Arc::new(turncoat(&reach, || {
+        text("v")
+            .cacheable_until(Time::from_millis(2_000))
+            .validated_by(OriginValidator {
+                etag: Some("\"1\"".into()),
+                last_modified: None,
+            })
+    })))
+    .with_clock(Arc::new(Tick(Arc::clone(&clock))))
+    .with_leaf_key(true);
+    first_sight(&kernel, "urn:x");
+    read(&kernel, "urn:x"); // a leaf entry, until 2000, with a validator
+    assert_eq!(kernel.cache_counts().leaf_stores, 1);
+    clock.store(3_000, Ordering::SeqCst); // it expires, and stays resident
+    reach.store(true, Ordering::SeqCst);
+    read(&kernel, "urn:x"); // reaches out: the chain's key
+                            // The expired leaf entry was removed on that miss: a leaf entry is never revalidated.
+    assert!(
+        !readout(&kernel, "cache", &[]).contains("leaf x #"),
+        "the stale leaf entry stayed"
+    );
+    let before = kernel.cache_counts();
+    read(&kernel, "urn:x");
+    let after = kernel.cache_counts();
+    assert_eq!(
+        looked(&after) - looked(&before),
+        1,
+        "one request, one count"
+    );
+    assert_eq!(after.hits - before.hits, 1);
+}
+
+#[test]
+fn one_request_counts_once_past_an_unusable_leaf_entry() {
+    // A live leaf entry computed under another upstream is unusable here.
+    let reach = Arc::new(AtomicBool::new(false));
+    let kernel =
+        Kernel::new(Arc::new(turncoat(&reach, || text("v").cacheable()))).with_leaf_key(true);
+    let upstream = |name: &str| {
+        Provenance::new(
+            ikigai_core::Expiry::Never,
+            [ikigai_core::Thread::new(name)].into_iter().collect(),
+        )
+    };
+    let piped = |name: &str| {
+        block_on(kernel.issue_with_incoming(source("urn:x"), &Capability::root(), upstream(name)))
+            .unwrap()
+    };
+    first_sight(&kernel, "urn:x");
+    piped("urn:up:a"); // a leaf entry under upstream a
+    assert_eq!(kernel.cache_counts().leaf_stores, 1);
+    reach.store(true, Ordering::SeqCst);
+    let before = kernel.cache_counts();
+    piped("urn:up:b"); // unusable leaf, chain miss, computed: one miss, as unusable
+    let after = kernel.cache_counts();
+    // This request, and the sub-request to `urn:dep` its run issued.
+    assert_eq!(looked(&after) - looked(&before), 2);
+    assert_eq!(after.miss_unusable - before.miss_unusable, 1);
+    let before = after;
+    piped("urn:up:b"); // unusable leaf, chain hit: one hit
+    let after = kernel.cache_counts();
+    assert_eq!(
+        looked(&after) - looked(&before),
+        1,
+        "one request, one count"
+    );
+    assert_eq!(after.hits - before.hits, 1);
+}
+
+#[test]
+fn a_session_leaf_is_the_sessions() {
+    // `Threaded::session` promises that nothing is shared across sessions and that ending
+    // the session drops what it served. The same instance is bound at the root too.
+    let runs = Arc::new(AtomicUsize::new(0));
+    let greeting: Arc<dyn Endpoint> = Arc::new(counted("greeting", "hello", &runs));
+    let doors = Arc::new(
+        EndpointSpace::new().bind_arc(Exact::new("urn:example:greeting"), Arc::clone(&greeting)),
+    );
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind_arc(Exact::new("urn:example:greeting"), greeting),
+    ))
+    .with_leaf_key(true);
+    let session: Arc<dyn Space> = Arc::new(Threaded::session("s-42", doors).unwrap());
+    let in_session = |name: &str| {
+        Scope::empty()
+            .with(Arc::clone(&session))
+            .with_named(iri(name), Arc::new(EndpointSpace::new()))
+    };
+    let target = "urn:example:greeting";
+    read_in(&kernel, target, in_session("urn:ctx:first-sight"));
+    read_in(&kernel, target, in_session("urn:ctx:a")); // a leaf entry, in the session
+    read_in(&kernel, target, in_session("urn:ctx:b")); // shared within it
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert_eq!(kernel.cache_counts().leaf_hits, 1);
+
+    // Not served outside the session, to the same instance.
+    read(&kernel, target);
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        3,
+        "a session leaf served outside it"
+    );
+
+    // Ending the session drops what it served.
+    kernel.cut("urn:iki:space:session:s-42");
+    read_in(&kernel, target, in_session("urn:ctx:b"));
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        4,
+        "session data outlived the session cut"
+    );
+    // And the root's own leaf entry did not hang from the session.
+    read(&kernel, target);
+    assert_eq!(runs.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn a_leaf_that_fell_through_a_session_is_the_sessions() {
+    // The session binds nothing here: the root's instance answers, past the session's miss.
+    // Its answer still fell through the session, so it is that session's (the
+    // `Threaded::session` doc: answers that fell through it, in its cache partition).
+    let runs = Arc::new(AtomicUsize::new(0));
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind(Exact::new("urn:leaf"), counted("leaf", "v", &runs)),
+    ))
+    .with_leaf_key(true);
+    let session: Arc<dyn Space> =
+        Arc::new(Threaded::session("s-7", Arc::new(EndpointSpace::new())).unwrap());
+    let in_session = |name: &str| {
+        Scope::empty()
+            .with(Arc::clone(&session))
+            .with_named(iri(name), Arc::new(EndpointSpace::new()))
+    };
+    read_in(&kernel, "urn:leaf", in_session("urn:ctx:first-sight"));
+    read_in(&kernel, "urn:leaf", in_session("urn:ctx:a")); // a leaf entry, in the session
+    read_in(&kernel, "urn:leaf", in_session("urn:ctx:b"));
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert_eq!(kernel.cache_counts().leaf_hits, 1);
+    read(&kernel, "urn:leaf");
+    assert_eq!(runs.load(Ordering::SeqCst), 3, "served outside the session");
+    kernel.cut("urn:iki:space:session:s-7");
+    read(&kernel, "urn:leaf");
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        3,
+        "the session's end cut the root's entry"
+    );
+    read_in(&kernel, "urn:leaf", in_session("urn:ctx:b"));
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        4,
+        "it outlived the session cut"
     );
 }

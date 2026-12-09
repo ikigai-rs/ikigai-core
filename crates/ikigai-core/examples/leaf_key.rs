@@ -14,6 +14,12 @@
 //!   the identity and the partition hash, an absent leaf lookup, then the chain's key.
 //! - **miss**: a read of an endpoint that issues nothing and is never cacheable, so every
 //!   read computes. On, it pays the identity, the hash and both lookups.
+//! - **wrapped hit**: a hit on an endpoint a space wraps afresh for every resolution (an
+//!   access log's shape). On, it pays only the check that keeps such an instance on the
+//!   chain's key.
+//!
+//! Every point first reads its target once in a corridor of its own: the leaf key takes an
+//! instance only from its second sighting, so the timed reads see a returning one.
 //! - **route cut + re-read**: [`LEAVES`] composites each read one leaf through a threaded
 //!   route; the route is cut and every composite read again. Reported per composite, for a
 //!   leaf that costs nothing and for one that spins [`WORK`] rounds of a hash.
@@ -26,7 +32,8 @@ use std::time::{Duration, Instant};
 use futures::executor::block_on;
 use ikigai_core::{
     AsyncFnEndpoint, CacheBound, Capability, Endpoint, EndpointSpace, Exact, Fallback, FnEndpoint,
-    Iri, Kernel, Lru, ReprType, Representation, Request, Scope, Threaded, UriTemplate, Verb,
+    Invocation, Iri, Kernel, Lru, ReprType, Representation, Request, Resolution, Scope, Space,
+    Threaded, UriTemplate, Verb,
 };
 
 /// Timed runs per point; the median is reported.
@@ -71,6 +78,30 @@ enum Read {
     Leaf,
     Composite,
     Miss,
+    Wrapped,
+}
+
+/// An opaque wrapper, built afresh per resolution by [`Fresh`].
+struct Wrap(Arc<dyn Endpoint>);
+
+#[async_trait::async_trait]
+impl Endpoint for Wrap {
+    async fn invoke(&self, inv: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        self.0.invoke(inv).await
+    }
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+}
+
+struct Fresh(Arc<dyn Space>);
+
+impl Space for Fresh {
+    fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+        self.0
+            .resolve(request, scope)
+            .map_endpoint(|e| Arc::new(Wrap(e)) as Arc<dyn Endpoint>)
+    }
 }
 
 fn read_point(on: bool, what: Read, chain: bool) -> Duration {
@@ -92,11 +123,20 @@ fn read_point(on: bool, what: Read, chain: bool) -> Duration {
                 })
             }),
         );
-    let kernel = bounded(Kernel::new(Arc::new(space))).with_leaf_key(on);
+    let wrapped = EndpointSpace::new().bind(
+        Exact::new("urn:wrapped"),
+        FnEndpoint::new("wrapped", |_| Ok(text(b"v".to_vec()).cacheable())),
+    );
+    let kernel = bounded(Kernel::new(Arc::new(Fallback::new(vec![
+        Arc::new(space) as Arc<dyn Space>,
+        Arc::new(Fresh(Arc::new(wrapped))),
+    ]))))
+    .with_leaf_key(on);
     let target = match what {
         Read::Leaf => "urn:leaf",
         Read::Composite => "urn:composite",
         Read::Miss => "urn:volatile",
+        Read::Wrapped => "urn:wrapped",
     };
     let cap = Capability::root();
     let scope = || {
@@ -110,6 +150,11 @@ fn read_point(on: bool, what: Read, chain: bool) -> Duration {
         block_on(kernel.issue_in(Request::new(Verb::Source, iri(target)), &cap, scope()))
             .expect("resolves")
     };
+    // The first sighting, in a corridor of its own.
+    let first =
+        Scope::empty().with_named(iri("urn:ctx:first-sight"), Arc::new(EndpointSpace::new()));
+    block_on(kernel.issue_in(Request::new(Verb::Source, iri(target)), &cap, first))
+        .expect("resolves");
     read();
     let samples = (0..REPS)
         .map(|_| {
@@ -178,6 +223,7 @@ fn main() {
         ("composite hit, chain", Read::Composite, true),
         ("miss, root", Read::Miss, false),
         ("miss, chain", Read::Miss, true),
+        ("wrapped hit, root", Read::Wrapped, false),
     ];
     for (label, what, chain) in points {
         println!(

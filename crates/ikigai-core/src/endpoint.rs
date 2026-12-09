@@ -2096,7 +2096,13 @@ impl<'a> Invocation<'a> {
     /// [`issue_granted`](Self::issue_granted) would issue under. `None` for an endpoint
     /// no grant covers, for one a confinement answered, and for any invocation the kernel
     /// did not build.
+    ///
+    /// Reading it makes the run not a leaf ([`Kernel::with_leaf_key`](crate::Kernel::with_leaf_key),
+    /// ledger #4844): the grant depends on how the chain answered (none after a
+    /// confinement, the space-reported name when a space rewrote it), which the leaf key
+    /// does not hold.
     pub fn grant(&self) -> Option<&Capability> {
+        self.recorded.reached_out.store(true, Ordering::Relaxed);
         self.grant.as_deref().map(crate::grant::Grant::capability)
     }
 
@@ -2125,6 +2131,9 @@ impl<'a> Invocation<'a> {
     /// [`GRANTED_NOTE`]: crate::GRANTED_NOTE
     /// [`GRANTED_FOR_NOTE`]: crate::GRANTED_FOR_NOTE
     pub async fn issue_granted(&self, request: Request) -> Result<Representation> {
+        // Whether there is a grant is chain context, read even when the answer is a refusal
+        // (ledger #4844, [`grant`](Self::grant)).
+        self.recorded.reached_out.store(true, Ordering::Relaxed);
         let Some(grant) = self.grant.clone() else {
             return Err(Error::Denied(
                 format!(
