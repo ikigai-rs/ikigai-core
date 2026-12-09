@@ -750,7 +750,10 @@ ik:rewrote a rdf:Property ;
 # urn:ikigai:thread:{name}. An entry names the ik:Chain it was computed in, the
 # node urn:kernel:topology uses, so the cache graph joins the arrangement. The
 # capability an entry was computed under is deliberately not stated (the key holds
-# only a fingerprint of it, and the IRI is derived from the key).
+# only a fingerprint of it, and the IRI is derived from the key). An entry stored under
+# the opt-in LEAF KEY (ikigai-core, ledger #4844) holds no chain: it states no ik:chain
+# and names the endpoint instance it was keyed by instead (ik:leafEndpoint,
+# ik:leafToken, ik:leafGeneration).
 
 ik:CacheEntry a rdfs:Class ;
     rdfs:label "CacheEntry" ;
@@ -784,6 +787,24 @@ ik:sizeBytes a rdf:Property ;
     rdfs:range xsd:nonNegativeInteger ;
     rdfs:label "sizeBytes" ;
     rdfs:comment "The size in bytes of the representation the subject holds — what it occupies of a cache's byte bound. Distinct from ik:byteSize, which is a file's size on disk." .
+
+ik:leafEndpoint a rdf:Property ;
+    rdfs:domain ik:CacheEntry ;
+    rdfs:range xsd:string ;
+    rdfs:label "leafEndpoint" ;
+    rdfs:comment "On an ik:CacheEntry stored under the leaf key (ikigai-core, ledger #4844): the name of the endpoint whose answer it holds, one computed without a sub-request. Such an entry is keyed by the endpoint instance, not the chain, so it states no ik:chain." .
+
+ik:leafToken a rdf:Property ;
+    rdfs:domain ik:CacheEntry ;
+    rdfs:range xsd:nonNegativeInteger ;
+    rdfs:label "leafToken" ;
+    rdfs:comment "On a leaf-keyed ik:CacheEntry: the token the kernel assigned the endpoint instance, never reused within that kernel, so two instances of one endpoint never share an entry." .
+
+ik:leafGeneration a rdf:Property ;
+    rdfs:domain ik:CacheEntry ;
+    rdfs:range xsd:nonNegativeInteger ;
+    rdfs:label "leafGeneration" ;
+    rdfs:comment "On a leaf-keyed ik:CacheEntry: the endpoint instance's generation when the entry was stored, 0 until the host reports a reload of the instance; an entry of an older generation is never served." .
 
 ik:hangsFrom a rdf:Property ;
     rdfs:domain ik:CacheEntry ;

@@ -4,6 +4,43 @@
 
 ### Added
 
+- **An opt-in leaf key: an answer computed without a sub-request is shared across scopes and
+  survives a route cut** (ledger #4844, design `docs/design/leaf-cache-across-arrangements.md`).
+  `Kernel::with_leaf_key(true)`, off by default; off, no answer, entry, count, trace note or
+  readout line changes. On, a successful cacheable `Source` answer whose run issued no
+  sub-request, read no chain through selection and did not read its grant is keyed by the
+  settled request, the capability, the endpoint INSTANCE (a token the kernel assigns, never
+  reused, and a generation `Kernel::endpoint_reloaded` rotates), its grammar bindings, the
+  session threads on its route and the innermost temporal corridor (or live), and nothing
+  else of the chain. Leafness is observed per request, never declared: an endpoint can be a
+  leaf for one argument and a composite for another. The route's threads (a `Threaded`
+  space's, a missed space's, a frame's) hang from each delivery, never from the stored entry,
+  so a composite over a leaf is still cut when its route changes while the leaf's answer
+  survives; a session's thread is also recorded on the entry, so the session's end-cut drops
+  it. A run that reached out is stored under the chain's key as before, and so is an
+  instance seen for the first time (sharing starts at its second sighting) or one only its
+  own resolution holds (a wrapper built per resolution, discounting the copy the kernel keeps
+  when grants are declared): for those the switch does no worse than off. Every answer an
+  identified instance computes, under either key, hangs from the instance's own thread,
+  which `endpoint_reloaded` cuts, so a reload reaches first sightings, runs that reached out
+  and composites over them; off, nothing records it and `endpoint_reloaded` does nothing.
+  The instance registry is bounded at 4,096; a sweep that drops a LIVE instance cuts its
+  thread too, so nothing it computed outlives its identity (a recompute, paid only past
+  about 3,000 live instances).
+  One request counts once across its two lookups. Readouts: `urn:kernel:cache`
+  marks leaf entries (`ik:leafEndpoint`, `ik:leafToken`, `ik:leafGeneration` in the Turtle
+  face, which omits `ik:chain` for them), counts leaf hits and stores apart
+  (`CacheCounts::leaf_hits`, `leaf_stores`, read by the new `Kernel::cache_counts`), and a
+  traced leaf step carries `LEAF_NOTE`. `Invocation::grant` and `Invocation::issue_granted`
+  now mark the run as reaching out (observable only with the switch on). Measured
+  (`--example leaf_key`, Apple M5 Max): every eligible hit on a returning instance pays
+  about 145 to 155 ns with the switch on, and a computed run about 240 ns.
+
+  **Upgrade:** nothing persisted changes: the cache is in memory. `CacheCounts` and
+  `CacheRow` gained fields and are `#[non_exhaustive]`, so no consumer can have built one
+  with a literal. The vocabulary gained three properties, so the published vocabulary and
+  the namespace deploy move with the release (a patch).
+
 - Trace spans record their verb in a `verb` note (ledger #4773).
   With `Tracer::wants_dependencies`, a tracer opts in to one `depends-on` note
   per name in the answer's dependency set, up to 32, plus a `depends-on-more`

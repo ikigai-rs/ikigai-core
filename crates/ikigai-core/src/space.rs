@@ -150,6 +150,11 @@ struct Chain {
     /// entry. `None` exactly when `clock` is, so a chain without a clock hashes the
     /// bytes it hashed before.
     instant: Option<Time>,
+    /// The name of the corridor that set `clock` and `instant` (ledger #4844): the
+    /// innermost temporal corridor's, `None` exactly when `clock` is. Not fingerprinted
+    /// itself (the corridor's identity already is); read by the leaf key, which keeps
+    /// the temporal corridor and nothing else of the chain.
+    temporal: Option<Iri>,
 }
 
 /// What a corridor is fingerprinted by: the name its injector claimed for it, or
@@ -369,12 +374,13 @@ impl Scope {
     /// A self-named space is injected under its own identity and `name` must agree
     /// with it, as for [`with_named`](Self::with_named).
     pub fn with_named_at(self, name: Iri, space: Arc<dyn Space>, clock: Arc<dyn Clock>) -> Self {
-        let identity = claim(name, &space);
+        let identity = claim(name.clone(), &space);
         self.edit(|chain| {
             chain.injected.push(space);
             chain.identities.push(identity);
             chain.instant = Some(clock.now());
             chain.clock = Some(clock);
+            chain.temporal = Some(name);
         })
     }
 
@@ -401,6 +407,17 @@ impl Scope {
     /// is. Read by [`Invocation::pinned_now`](crate::Invocation::pinned_now).
     pub(crate) fn instant(&self) -> Option<Time> {
         self.chain.as_ref().and_then(|chain| chain.instant)
+    }
+
+    /// The innermost temporal corridor as the leaf key keeps it (ledger #4844): its name,
+    /// the instant its clock read at injection, and whether that clock is fixed; `None`
+    /// for a live chain. Exactly the part of the chain an endpoint can read without a
+    /// sub-request ([`Invocation::clock_pinned`](crate::Invocation::clock_pinned),
+    /// [`Invocation::pinned_now`](crate::Invocation::pinned_now)).
+    pub(crate) fn temporal(&self) -> Option<(&Iri, Time, bool)> {
+        let chain = self.chain.as_ref()?;
+        let fixed = chain.clock.as_ref().is_some_and(|clock| clock.is_fixed());
+        Some((chain.temporal.as_ref()?, chain.instant?, fixed))
     }
 
     /// **Stack** `inner` onto this chain: every corridor `inner` injected is pushed
@@ -529,6 +546,7 @@ impl Scope {
             if let Some(clock) = &other.clock {
                 chain.clock = Some(Arc::clone(clock));
                 chain.instant = other.instant;
+                chain.temporal = other.temporal.clone();
             }
         })
     }
@@ -636,6 +654,7 @@ impl Scope {
                 fingerprint: 0,
                 clock: None,
                 instant: None,
+                temporal: None,
             },
             Some(shared) => Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone()),
         };
