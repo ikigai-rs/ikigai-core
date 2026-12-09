@@ -39,7 +39,7 @@
 //! `ik:matchKind`, `ik:EndpointSpace` with its `ik:pattern`s and its ordered
 //! `ik:doors`, `ik:Alias` with its `ik:rewrites` and `ik:maxHops` (each rule an
 //! `ik:RewriteRule`, a view among them marked `ik:resolveAt "root"`), `ik:Rewrite`,
-//! `ik:Confine`, `ik:Level` with `ik:space`, `ik:DynamicSpace` with `ik:declaration`
+//! `ik:Confine`, `ik:Level` and `ik:SwappableSpace` with `ik:space`, `ik:DynamicSpace` with `ik:declaration`
 //! and `ik:space`, `ik:OpaqueSpace`). A node whose space
 //! claims an [`id`](crate::Space::id) is named by it, and an anonymous one is
 //! skolemized under `urn:ikigai:space:_:{n}` in render order — no blank nodes, so
@@ -173,6 +173,8 @@ pub enum SpaceKind {
         /// The resource the inner space is built from (`ik:declaration`).
         declaration: Iri,
     },
+    /// A host-swappable space; its one child is the current inner topology.
+    Swappable,
     /// The resolution chain itself — the entry node `urn:kernel:topology` answers:
     /// its children are the corridors innermost first, then the root unless the
     /// chain is severed. Not a space; the arrangement seen from one request.
@@ -769,6 +771,10 @@ impl Topology {
             }
             SpaceKind::Confine => {
                 let _ = write!(out, "\n<{me}> a ik:Confine");
+                write_space(out, &children);
+            }
+            SpaceKind::Swappable => {
+                let _ = write!(out, "\n<{me}> a ik:SwappableSpace");
                 write_space(out, &children);
             }
             SpaceKind::Dynamic { declaration } => {

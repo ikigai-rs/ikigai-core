@@ -25,6 +25,7 @@
 //! | `ik:Rewrite` | its rule is a closure, not a table: not data |
 //! | `ik:Chain` as the root | a declaration describes a space; the chain is per request |
 //! | `ik:Confine` as a space | a confinement lives at a door: declare it as the door's `ik:confinedTo` |
+//! | `ik:SwappableSpace` | its doors are supplied by a running host ([`Swappable`](crate::Swappable)) |
 //! | `ik:DynamicSpace` | its doors are a running host's state, rebuilt from its own declaration ([`DynamicSpace`](crate::DynamicSpace)) |
 //! | a `custom` door or family | a grammar written outside core is described by its pattern, not defined by it |
 //! | an endpoint name the registry does not hold | a declaration binds only what the host registered |
@@ -467,6 +468,11 @@ pub enum DeclarationError {
         /// The node.
         node: String,
     },
+    /// A host-swappable space cannot be built from a declaration.
+    Swappable {
+        /// The node.
+        node: String,
+    },
     /// A door or a limiter whose pattern core cannot rebuild: a `custom` grammar, a
     /// `prefix` door, or a template that does not parse.
     Pattern {
@@ -554,6 +560,7 @@ impl fmt::Display for DeclarationError {
                  its own declaration, so a declaration cannot build one (declare what it \
                  holds, or bind a DynamicSpace in code)"
             ),
+            DeclarationError::Swappable { node } => write!(f, "<{node}> is a swappable space: its doors are supplied by a running host, so a declaration cannot build one (declare what it holds, or create a Swappable in code)"),
             DeclarationError::Pattern {
                 node,
                 pattern,
@@ -788,6 +795,9 @@ impl Builder<'_> {
                 node: me.to_string(),
             }),
             SpaceKind::Confine => Err(DeclarationError::Confine {
+                node: me.to_string(),
+            }),
+            SpaceKind::Swappable => Err(DeclarationError::Swappable {
                 node: me.to_string(),
             }),
             SpaceKind::Dynamic { .. } => Err(DeclarationError::Dynamic {
@@ -1095,7 +1105,7 @@ mod turtle {
     const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 
     /// The kinds a space node may have.
-    const SPACE_KINDS: [&str; 11] = [
+    const SPACE_KINDS: [&str; 12] = [
         "OpaqueSpace",
         "EndpointSpace",
         "Fallback",
@@ -1106,6 +1116,7 @@ mod turtle {
         "Confine",
         "Level",
         "DynamicSpace",
+        "SwappableSpace",
         "Chain",
     ];
 
@@ -1651,6 +1662,15 @@ mod turtle {
                         },
                     }
                 }
+                "SwappableSpace" => {
+                    if id.is_none() {
+                        return Err(malformed(
+                            s,
+                            "a swappable space is always named, never a skolem",
+                        ));
+                    }
+                    SpaceKind::Swappable
+                }
                 "DynamicSpace" => {
                     if id.is_none() {
                         return Err(malformed(
@@ -1676,6 +1696,7 @@ mod turtle {
                     | SpaceKind::Confine
                     | SpaceKind::Level { .. }
                     | SpaceKind::Dynamic { .. }
+                    | SpaceKind::Swappable
             ) {
                 children.push(self.one_iri(s, &p("space"))?);
             }
