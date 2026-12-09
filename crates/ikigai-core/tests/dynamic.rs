@@ -1241,3 +1241,36 @@ fn observer_sees_successful_dynamic_binds_but_not_refusals() {
     assert_eq!(events[1].declaration_digest, w.dynamic.status().in_force);
     assert!(events[0].declaration_digest.is_some());
 }
+
+/// The kernel's clock stamps a swap (`SwapStatus::swapped_at`) but never the dynamic
+/// space's own install instant: without `DynamicSpace::with_clock` the status has no
+/// `installed_at` and its door prints no "installed at" line, as before `Swappable`.
+#[test]
+fn a_dynamic_space_without_a_clock_shows_no_install_instant_on_a_clocked_kernel() {
+    use ikigai_core::FixedClock;
+    let runs_a = Arc::new(AtomicU32::new(0));
+    let a = door("a", Arc::clone(&runs_a));
+    let mut registry = Registry::new();
+    registry.register(a.clone()).unwrap();
+    let dynamic = Arc::new(DynamicSpace::new("test", iri(DECL), registry));
+    let root: Arc<dyn Space> = Arc::new(Fallback::new(vec![
+        Arc::new(declaration_space(None)),
+        dynamic.clone(),
+    ]));
+    let w = World {
+        kernel: Arc::new(
+            Kernel::with_meta_renderer(root, Arc::new(IdRenderer))
+                .with_clock(Arc::new(FixedClock::at(1_000))),
+        ),
+        dynamic,
+        b: a.clone(),
+        a,
+        runs_a,
+    };
+    w.edit(&declare(&[("urn:test:a", &w.a)])).unwrap();
+    assert_eq!(w.dynamic.status().installs, 1);
+    assert_eq!(w.dynamic.status().installed_at, None);
+    let text = w.status_text();
+    assert!(text.contains("installs: 1"), "{text}");
+    assert!(!text.contains("installed at"), "{text}");
+}

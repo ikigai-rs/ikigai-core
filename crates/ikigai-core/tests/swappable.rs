@@ -76,7 +76,7 @@ fn an_inflight_request_keeps_the_old_door_but_is_not_cached() {
 }
 
 #[test]
-fn observer_reports_each_swap_and_survives_a_panic() {
+fn observer_reports_each_swap_with_its_name_count_and_instant() {
     let space = Arc::new(Swappable::new("observed").with_clock(Arc::new(FixedClock::at(123))));
     let kernel = Kernel::new(space.clone());
     let events = Arc::new(Mutex::new(Vec::new()));

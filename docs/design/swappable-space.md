@@ -27,11 +27,12 @@ the cut on a fall-through, [#3916](http://localhost:1062/l/default/item/3916). T
   frames it builds with the same mechanism.
 - No capability is needed. Possession of the `Arc<Swappable>` grants authority to swap;
   nothing over the wire can swap it.
-- `SwapStatus` records the name, count, and time from the optional host clock. A host
-  installs a swap observer once per kernel. It receives those facts for each swap,
-  including a declaration digest for a dynamic bind, after the cut and binding report,
-  outside locks. The observer must not block; a panic in it cannot fail the swap or poison
-  the space (see §7). Core provides no logging dependency.
+- `SwapStatus` records the name, count, and time of the last swap: from the space's own
+  clock, else the kernel's, else none. A host installs a swap observer once per kernel.
+  It receives those facts for each swap, including a declaration digest for a dynamic
+  bind, after the cut and binding report, outside locks. The observer must not block; a
+  panic in it cannot fail the swap or poison the space (see §7). Core provides no logging
+  dependency.
 
 ---
 

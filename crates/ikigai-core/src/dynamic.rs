@@ -724,14 +724,13 @@ impl Swappable {
                 dynamic.in_force = digest;
                 dynamic.installs = count;
             }
-            let now = self
-                .clock
-                .as_ref()
-                .map(|clock| clock.now())
-                .or_else(|| kernel.now());
-            state.status.swapped_at = now;
+            // The space's own clock, read once. `swapped_at` falls back to the kernel's
+            // clock; `DynamicStatus::installed_at` does not: it stays on the space's own
+            // clock only, so a dynamic space with no clock shows no install instant.
+            let own = self.clock.as_ref().map(|clock| clock.now());
+            state.status.swapped_at = own.or_else(|| kernel.now());
             if let Some(dynamic) = &mut state.dynamic {
-                dynamic.installed_at = now;
+                dynamic.installed_at = own;
                 dynamic.refusal = None;
             }
             (old, state.status.clone())
