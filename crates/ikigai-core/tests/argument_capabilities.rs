@@ -221,6 +221,20 @@ fn a_sub_request_with_an_attenuated_capability_is_refused_for_a_gated_input() {
     assert_eq!(runs.load(Ordering::SeqCst), 0);
 }
 
+/// The verbs the endpoints above do not declare (they declare only `Sink`): a malformed
+/// declaration anywhere refuses them too, since "every scope declared anywhere" no longer
+/// holds the malformed input's scope. Never `Meta`.
+fn assert_undeclared_verbs_refused(kernel: &Kernel, target: &str, capability: &Capability) {
+    for verb in [Verb::Source, Verb::Exists, Verb::Delete] {
+        let err = block_on(kernel.issue(Request::new(verb, iri(target)), capability)).unwrap_err();
+        let Error::InvalidArgument { name, detail } = &err else {
+            panic!("{verb:?}: {err:?}");
+        };
+        assert_eq!(name, "attach", "{verb:?}");
+        assert!(detail.contains("`email-send`"), "{verb:?}: {detail}");
+    }
+}
+
 #[test]
 fn both_malformed_declarations_are_refused_for_both_authoring_forms() {
     let by_default = |input: ArgSpec| input.default_value("a").requires(ATTACH);
@@ -260,6 +274,10 @@ fn both_malformed_declarations_are_refused_for_both_authoring_forms() {
             // Without the input too: the description is refused, not the call.
             assert!(send(&kernel, &[], &Capability::root()).is_err(), "{rule}");
             assert_eq!(runs.load(Ordering::SeqCst), 0);
+            for capability in [holding(&[SEND]), Capability::root()] {
+                assert_undeclared_verbs_refused(&kernel, "urn:email:send", &capability);
+            }
+            assert_eq!(runs.load(Ordering::SeqCst), 0, "{rule}: undeclared verbs");
             // Meta is not refused as a malformed call: it is the description's own face.
             let meta = block_on(kernel.issue(
                 Request::new(Verb::Meta, iri("urn:email:send")),
@@ -316,6 +334,9 @@ fn requires_on_a_binding_is_refused_as_malformed_and_never_run() {
                 "{detail}"
             );
         }
+        // The verbs the endpoint does not declare are refused too, with the same sentence,
+        // for a holder of the send scope alone.
+        assert_undeclared_verbs_refused(&kernel, "urn:email:send:report.pdf", &holding(&[SEND]));
         assert_eq!(runs.load(Ordering::SeqCst), 0, "the endpoint never runs");
     }
 }
@@ -635,4 +656,103 @@ fn the_field_round_trips_through_json_and_turtle_and_is_absent_when_empty() {
         .unwrap()
         .get("requires")
         .is_none());
+}
+
+// a name that declares the gated input itself ────────────────────────────────────
+
+/// A name that declares `attach` itself replaces the target's declaration of it, but the
+/// target's scopes stay the call's: lifted onto the name's action when the name always gives
+/// the input (`required`, a `default`), kept on the input when it is optional. The call,
+/// `urn:kernel:validate` and `urn:kernel:actions` agree for a holder without and with the
+/// scope.
+#[test]
+fn a_name_that_declares_the_gated_input_itself_keeps_the_targets_scopes() {
+    type Declare = fn() -> ArgSpec;
+    let cases: [(&str, Declare, bool); 4] = [
+        ("optional", || ArgSpec::new("attach").optional(), false),
+        ("required", || ArgSpec::new("attach"), true),
+        (
+            "default",
+            || ArgSpec::new("attach").optional().default_value("a.pdf"),
+            true,
+        ),
+        // An alias rule that states the scope itself too: the union holds it once.
+        (
+            "alias rule with a default and requires",
+            || {
+                ArgSpec::new("attach")
+                    .optional()
+                    .default_value("a.pdf")
+                    .requires(ATTACH)
+            },
+            true,
+        ),
+    ];
+    for (case, declare, always_given) in cases {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let doors =
+            EndpointSpace::new().bind(Exact::new("urn:email:send"), mailer(email_action(), &runs));
+        let table = AliasTable::new()
+            .with_rule(
+                TopologyRule::named_request("urn:email:alias-view", "urn:email:send")
+                    .verb(Verb::Sink)
+                    .input(declare()),
+            )
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+        let kernel = Kernel::new(Arc::new(doors)).with_aliases(Arc::new(table));
+        let validate_name = |args: &str, capability: &Capability| {
+            let request = Request::new(Verb::Source, iri("urn:kernel:validate"))
+                .with_arg("endpoint", ArgRef::Inline(b"urn:email:alias-view".to_vec()))
+                .with_arg("verb", ArgRef::Inline(b"sink".to_vec()))
+                .with_arg("args", ArgRef::Inline(args.as_bytes().to_vec()));
+            let report = block_on(kernel.issue(request, capability)).unwrap();
+            String::from_utf8(report.bytes).unwrap()
+        };
+        let call = |given: &[&str], capability: &Capability| {
+            let mut request = Request::new(Verb::Sink, iri("urn:email:alias-view"));
+            for name in given {
+                request = request.with_arg(*name, ArgRef::Inline(b"x".to_vec()));
+            }
+            block_on(kernel.issue(request, capability))
+        };
+        let offered = |capability: &Capability| {
+            manifold(&kernel, capability).contains("<urn:ikigai:match:sink:urn:email:alias-view>")
+        };
+        // A required input is the caller's to give; the others are given only by choice.
+        let mut checks: Vec<(&[&str], &str)> = if case == "required" {
+            vec![(&["to", "attach"], "to=x&attach=x")]
+        } else {
+            vec![(&["to"], "to=x")]
+        };
+        if !always_given {
+            checks.push((&["to", "attach"], "to=x&attach=x"));
+        }
+        for capability in [holding(&[SEND]), holding(&[SEND, ATTACH])] {
+            let has_scope = capability.satisfies(ATTACH);
+            for (given, args) in &checks {
+                let outcome = call(given, &capability);
+                let denied = matches!(outcome, Err(Error::Denied(_)));
+                let report = validate_name(args, &capability);
+                assert_eq!(
+                    denied,
+                    !has_scope && (always_given || given.contains(&"attach")),
+                    "{case}: call giving {given:?}, scope {has_scope}"
+                );
+                assert_eq!(
+                    report.contains("sh:conforms true"),
+                    !denied,
+                    "{case}: validate {args} scope {has_scope}:\n{report}"
+                );
+            }
+            // Offered unless every call is refused (lifted to the action); an optional
+            // input stays offered, and the manifold names it unavailable.
+            assert_eq!(offered(&capability), has_scope || !always_given, "{case}");
+            if !always_given && !has_scope {
+                assert!(
+                    manifold(&kernel, &capability).contains("ik:unavailableInput"),
+                    "{case}"
+                );
+            }
+        }
+    }
 }

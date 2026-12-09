@@ -100,7 +100,11 @@ Two derived views change:
 - **The undeclared-verb rows of the floor table include input scopes.** Today an undeclared
   mutating verb requires "every scope declared anywhere" (`Floor::requirements`,
   [`kernel.rs:1425`](../../crates/ikigai-core/src/kernel.rs)). Input scopes join `every`, so a
-  verb nobody described never needs less than one somebody did.
+  verb nobody described never needs less than one somebody did. A malformed declaration (an
+  input that is `required`, has a `default`, is fixed or is a binding, and declares `requires`)
+  has its scopes in no table, so "every scope declared anywhere" would fail open: a verb the
+  description does not declare is refused as malformed, with the same sentence, whenever ANY
+  verb's declaration is malformed. `Meta` is still answered.
 
 ### Enforcement: the floor
 
@@ -324,7 +328,7 @@ that pins contract IRIs re-reads them, as for any contract change.
 ## Task list
 
 1. `ikigai-core`: `ArgSpec.requires` and the builder, `ArgSpecWire`, Turtle `ik:requires` on the
-   input node, contract digest; refuse `requires` with `default` or `required` at `Floor::of`.
+   input node, contract digest; refuse `requires` with `default`, `required`, a fixed value or a binding at `Floor::of` (and, for a verb the description does not declare, whenever any verb's declaration is refused).
 2. `ikigai-core`: `Floor::unsatisfied` adds given inputs' scopes; `denial_message` names the input;
    `Error::lacking` carries them; undeclared verbs include them in `every`.
 3. `ikigai-core`: `urn:kernel:validate` violation at the input's path, with the sentence above;

@@ -1373,18 +1373,24 @@ impl Floor {
     }
 
     /// The sentence refusing a request with `verb` because the description declares
-    /// something the kernel cannot honor (an input with `requires` and a `default` or
-    /// `required`), and the input it names. The verb's own declaration, `Source`'s for an
-    /// undeclared `Exists`; never `Meta`, which is answered from the description.
+    /// something the kernel cannot honor (an input with `requires` and a `default`,
+    /// `required`, a fixed value or a binding), and the input it names. The verb's own
+    /// declaration, `Source`'s for an undeclared `Exists`, and ANY verb's for a verb the
+    /// description does not declare; never `Meta`, which is answered from the description.
     pub(crate) fn malformed(&self, verb: Verb) -> Option<(&str, &str)> {
         if self.malformed.is_empty() || verb == Verb::Meta {
             return None;
         }
         let concerns = |v: Option<Verb>| v.is_none() || v == Some(verb);
-        let source = verb == Verb::Exists && !self.declared.iter().any(|(v, _)| *v == verb);
+        let declares = |verb: Verb| self.declared.iter().any(|(v, _)| *v == verb);
+        let source = verb == Verb::Exists && !declares(verb);
+        // A verb the description does not declare needs "every scope declared anywhere",
+        // which a malformed declaration (its scopes are in no table) falsifies: it is
+        // refused whenever ANY verb's declaration is malformed, never run (fail closed).
+        let undeclared = !declares(verb) && !(source && declares(Verb::Source));
         self.malformed
             .iter()
-            .find(|(v, ..)| concerns(*v) || (source && *v == Some(Verb::Source)))
+            .find(|(v, ..)| undeclared || concerns(*v) || (source && *v == Some(Verb::Source)))
             .map(|(_, input, sentence)| (input.as_str(), sentence.as_str()))
     }
 
@@ -6249,8 +6255,9 @@ impl Kernel {
         // #3840), so a host's door can log which capability was missing without parsing
         // the sentence; the sentence and the trace note name the first, as they always
         // have.
-        // A description the kernel cannot honor (an input with `requires` and a `default` or
-        // `required`, ledger #4814) is refused for the verb it concerns, before any floor
+        // A description the kernel cannot honor (an input with `requires` and a `default`,
+        // `required`, a fixed value or a binding, ledger #4814) is refused for the verb it
+        // concerns, and for every verb the description does not declare, before any floor
         // answer: the endpoint is never entered, and nothing panics.
         if let Some((input, sentence)) = malformed {
             return Err(Error::InvalidArgument {

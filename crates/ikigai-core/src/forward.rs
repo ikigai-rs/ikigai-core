@@ -21,7 +21,13 @@
 //!   [`fixed`](crate::ArgSpec::fixed) (never omitted: an engine must name them, so a caller
 //!   who gives one reaches the refusal), a template's captures as required bindings, and
 //!   the binding's declared inputs in place of the target's of the same name;
-//! - **outputs, failures, requires, existence sensitivity**: the target's for that verb —
+//! - **capabilities an input adds** ([`ArgSpec::requires`]): the scopes of an input the
+//!   name always gives (a fixed one, or a declared one that is `required` or has a
+//!   `default`) are LIFTED onto the projected action's own `requires` and cleared from the
+//!   input, once each, since the input is present on every call; a name's own declaration
+//!   of an input carries the union of its scopes and the target's, so replacing the
+//!   target's input never drops a scope; an optional input keeps them on the input;
+//! - **outputs, failures, the action's requires, existence sensitivity**: the target's for that verb —
 //!   declared = enforced holds transitively, since the forward is checked at the target;
 //! - a target that resolves to nothing: the forwarder's own contract, saying so in its
 //!   summary, never an error that empties the catalog.
@@ -227,9 +233,30 @@ pub(crate) fn project(
                     .summary(format!("captured by the name {}", forward.name)),
             );
         }
-        for input in &forward.inputs {
+        for declared in &forward.inputs {
+            // The name's own declaration of an input replaces the target's, but the scopes
+            // the target's adds are still the call's (declared = enforced): the projected
+            // input's are the union of the name's and the target's, once each.
+            let mut input = declared.clone();
+            if let Some(target_input) = spec.inputs.iter().find(|i| i.name == input.name) {
+                for scope in &target_input.requires {
+                    if !input.requires.contains(scope) {
+                        input.requires.push(scope.clone());
+                    }
+                }
+            }
             spec.inputs.retain(|i| i.name != input.name);
-            spec.inputs.push(input.clone());
+            // An input the caller always supplies or never chooses (`required`, a
+            // `default`, fixed) is given on every call, so its scopes are the projected
+            // action's own: lifted off the input, as for a fixed one.
+            if input.required || input.default.is_some() || input.fixed.is_some() {
+                for scope in std::mem::take(&mut input.requires) {
+                    if !spec.requires.contains(&scope) {
+                        spec.requires.push(scope);
+                    }
+                }
+            }
+            spec.inputs.push(input);
         }
         // A relation between inputs one of which the binding fixes no longer holds for
         // the caller, who gives none of the fixed ones: it is left out, never misstated.

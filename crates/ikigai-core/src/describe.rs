@@ -644,8 +644,14 @@ impl ArgSpec {
     /// [fixed](ArgSpec::fixed_to) is always given, and declaring `requires` on it is refused
     /// when the description is first read: put the scope on the action. The same holds for
     /// a [`binding`](ArgSpec::binding): it is present whenever the IRI template matches, so
-    /// `requires` on a binding is refused too. (A named request that fixes a gated input
-    /// lifts the input's scopes into its own action's `requires`.)
+    /// `requires` on a binding is refused too. (A named request that fixes a gated input,
+    /// or declares one it always gives, lifts the input's scopes into its own action's
+    /// `requires`.)
+    ///
+    /// A refused declaration refuses every request to the endpoint for the verb concerned,
+    /// and for every verb the description does not declare (those need "every scope declared
+    /// anywhere", which the malformed input's scope would otherwise fall out of), as
+    /// malformed: never run. `Meta` is still answered.
     ///
     /// ```
     /// use ikigai_core::{ArgSpec, ActionSpec, Capability, Description, Verb};
