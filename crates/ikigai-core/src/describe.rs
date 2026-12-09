@@ -640,9 +640,12 @@ impl ArgSpec {
     ///
     /// **Given** means present in the request's arguments, after a named request's `fixed`
     /// values and before declared defaults are injected; a `list` input is given once
-    /// however many items it carries. So an input that is `required` or has a `default` is
-    /// always given, and declaring `requires` on it is refused when the description is
-    /// first read: put the scope on the action.
+    /// however many items it carries. So an input that is `required`, has a `default` or is
+    /// [fixed](ArgSpec::fixed_to) is always given, and declaring `requires` on it is refused
+    /// when the description is first read: put the scope on the action. The same holds for
+    /// a [`binding`](ArgSpec::binding): it is present whenever the IRI template matches, so
+    /// `requires` on a binding is refused too. (A named request that fixes a gated input
+    /// lifts the input's scopes into its own action's `requires`.)
     ///
     /// ```
     /// use ikigai_core::{ArgSpec, ActionSpec, Capability, Description, Verb};
@@ -671,15 +674,26 @@ impl ArgSpec {
         self
     }
 
-    /// Why this input's `requires` cannot be honored, if it cannot: an input that is
-    /// `required` or has a `default` is given on every call, so a scope on it is the
-    /// action's own. The rule as a clause that follows "the input `name`"
+    /// Why this input's `requires` cannot be honored, if it cannot: a binding, or an input
+    /// that is `required`, fixed or has a `default`, is present on every call, so a scope on
+    /// it is the action's own. The rule as a clause that follows "the input `name`"
     /// ([`Description::validate`] and the kernel's floor both refuse it).
     pub(crate) fn requires_conflict(&self) -> Option<&'static str> {
-        if self.requires.is_empty() || self.source != InputSource::Argument {
+        if self.requires.is_empty() {
             return None;
         }
-        if self.default.is_some() {
+        if self.source == InputSource::Binding {
+            Some(
+                "is a binding and declares `requires`; a binding is present whenever the \
+                 template matches, so its authority is the action's: declare the scope on the \
+                 action",
+            )
+        } else if self.fixed.is_some() {
+            Some(
+                "declares `requires` and is fixed; a fixed input is given on every call, so \
+                 its authority is the action's: declare the scope on the action",
+            )
+        } else if self.default.is_some() {
             Some(
                 "declares `requires` and a `default`; a default makes it given on every call, \
                  so its authority is the action's: declare the scope on the action",

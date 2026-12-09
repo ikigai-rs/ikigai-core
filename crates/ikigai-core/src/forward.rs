@@ -193,6 +193,15 @@ pub(crate) fn project(
             spec.append_only = false;
         }
         for argument in &forward.fixed {
+            // A fixed input is given on every call, so the scopes it adds are the
+            // projected action's own (ledger #4814): lifted, once each, after the action's.
+            if let Some(input) = spec.inputs.iter_mut().find(|i| i.name == argument.name) {
+                for scope in std::mem::take(&mut input.requires) {
+                    if !spec.requires.contains(&scope) {
+                        spec.requires.push(scope);
+                    }
+                }
+            }
             // A capture whose name is its own variable is stated once: as the binding.
             if matches!(&argument.value, FixedValue::Capture(var) if *var == argument.name) {
                 continue;

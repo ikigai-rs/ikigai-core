@@ -19,9 +19,13 @@
   and a caller holding every scope sees a manifold unchanged. `ActionMatch` gains
   `unavailable: Vec<(String, Vec<String>)>` (a struct literal of it needs the field).
   `Description::required_scopes_for` and `unsatisfied_scopes_for` take the given inputs.
-  An input with `requires` and a `default`, or `requires` and `required`, is refused: every
-  request to its endpoint for that verb fails with `InvalidArgument` naming the endpoint, the
-  input and the rule, and `Description::validate` refuses it. New vocabulary term
+  An input that is present on every call cannot add authority, so `requires` is refused on an
+  input that has a `default`, is `required`, is fixed (`fixed_to`), or is a binding (present
+  whenever the IRI template matches): every request to its endpoint for that verb fails with
+  `InvalidArgument` naming the endpoint, the input and the rule, and `Description::validate`
+  refuses it. Declare such a scope on the action. A named request that fixes a gated input
+  lifts that input's scopes into its projected action's `requires`, so `urn:kernel:validate`
+  and `urn:kernel:actions` refuse and withhold the name for a caller every call would deny. New vocabulary term
   `ik:unavailableInput`; `ik:requires` and `ik:lacks` gain input-node readings (vocabulary
   0.5.11). A contract with no input `requires` keeps its JSON, Turtle and contract IRI. The
   workspace is 0.5.11. This is a patch-level addition.

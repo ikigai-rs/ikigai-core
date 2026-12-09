@@ -570,20 +570,6 @@ impl ActionSpec {
     /// assert_ne!(plain.contract_id("send"), gated.contract_id("send"));
     /// ```
     ///
-    /// **Scopes an input adds** (ledger #4814, [`ArgSpec::requires`]) put a contract in the
-    /// v2 form too, and are appended last, only when there are any, as the byte `8` and the
-    /// set of `name`, NUL, `scope` strings. A contract whose inputs declare none keeps its
-    /// digest:
-    ///
-    /// ```
-    /// use ikigai_core::{ActionSpec, ArgSpec, Verb};
-    ///
-    /// let plain = ActionSpec::new(Verb::Sink).input(ArgSpec::new("attach").optional());
-    /// let gated = ActionSpec::new(Verb::Sink)
-    ///     .input(ArgSpec::new("attach").optional().requires("urn:cap:email:attach"));
-    /// assert_ne!(plain.contract_id("send"), gated.contract_id("send"));
-    /// ```
-    ///
     /// **Resend safety** (ledger #3381, [`Resend`](crate::Resend)) puts a contract in the v2
     /// form too, and is appended after the fixed inputs, only when declared, as the byte `5`
     /// and then `0` (safe), `1` and the key's name, or `2` (unsafe, ledger #4063). A

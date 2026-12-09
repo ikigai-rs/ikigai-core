@@ -225,10 +225,12 @@ fn a_sub_request_with_an_attenuated_capability_is_refused_for_a_gated_input() {
 fn both_malformed_declarations_are_refused_for_both_authoring_forms() {
     let by_default = |input: ArgSpec| input.default_value("a").requires(ATTACH);
     let by_required = |input: ArgSpec| input.requires(ATTACH); // `ArgSpec::new` is required
+    let by_binding = |input: ArgSpec| input.binding().requires(ATTACH);
     type Make = fn(ArgSpec) -> ArgSpec;
-    let forms: [(&str, Make, &str); 2] = [
+    let forms: [(&str, Make, &str); 3] = [
         ("default", by_default, "a `default`"),
         ("required", by_required, "is `required`"),
+        ("binding", by_binding, "is a binding"),
     ];
     for (rule, make, words) in forms {
         let gated = || make(ArgSpec::new("attach"));
@@ -270,6 +272,51 @@ fn both_malformed_declarations_are_refused_for_both_authoring_forms() {
             // And the description's own check refuses it where it is authored.
             assert!(description.validate().is_err(), "{rule}");
         }
+    }
+}
+
+/// A binding is present whenever the template matches, so `requires` on one is the action's
+/// authority: the description is refused as malformed, and the endpoint never runs, even
+/// for a caller that holds only the action's scope (which the input's scope would not let
+/// through if it were enforced, and which an unenforced declaration would let through).
+#[test]
+fn requires_on_a_binding_is_refused_as_malformed_and_never_run() {
+    for description in [
+        Description::new("email-send")
+            .verb(Verb::Sink)
+            .requires(SEND)
+            .input(ArgSpec::new("attach").binding().requires(ATTACH)),
+        Description::new("email-send").action(
+            ActionSpec::new(Verb::Sink)
+                .requires(SEND)
+                .input(ArgSpec::new("attach").binding().requires(ATTACH)),
+        ),
+    ] {
+        assert!(description.validate().is_err());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let space = EndpointSpace::new().bind(
+            ikigai_core::UriTemplate::parse("urn:email:send:{attach}").unwrap(),
+            mailer(description, &runs),
+        );
+        let kernel = Kernel::new(Arc::new(space));
+        for capability in [holding(&[SEND]), holding(&[SEND, ATTACH])] {
+            let err = block_on(kernel.issue(
+                Request::new(Verb::Sink, iri("urn:email:send:report.pdf")),
+                &capability,
+            ))
+            .unwrap_err();
+            let Error::InvalidArgument { name, detail } = &err else {
+                panic!("{err:?}");
+            };
+            assert_eq!(name, "attach");
+            assert!(
+                detail.contains("`email-send`")
+                    && detail.contains("is a binding")
+                    && detail.contains("declare the scope on the action"),
+                "{detail}"
+            );
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "the endpoint never runs");
     }
 }
 
@@ -487,6 +534,89 @@ fn a_holder_of_neither_scope_is_not_offered_the_action() {
         !none.contains("urn:email:send") && !none.contains("unavailableInput"),
         "{none}"
     );
+}
+
+/// A named request that FIXES a gated input gives it on every call, so the input's scopes
+/// are its action's own: `urn:kernel:validate` and `urn:kernel:actions` say so for the
+/// name, as the floor already refuses every call to it from a caller without the scope.
+#[test]
+fn a_named_request_that_fixes_a_gated_input_is_offered_and_conforms_only_with_its_scope() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let doors =
+        EndpointSpace::new().bind(Exact::new("urn:email:send"), mailer(email_action(), &runs));
+    let table = AliasTable::new()
+        .with_rule(
+            TopologyRule::named_request("urn:email:send-report", "urn:email:send")
+                .verb(Verb::Sink)
+                .fixing(FixedArgument::value("attach", "report.pdf")),
+        )
+        .unwrap();
+    let kernel = Kernel::new(Arc::new(doors)).with_aliases(Arc::new(table));
+    let validate_name = |capability: &Capability| {
+        let request = Request::new(Verb::Source, iri("urn:kernel:validate"))
+            .with_arg(
+                "endpoint",
+                ArgRef::Inline(b"urn:email:send-report".to_vec()),
+            )
+            .with_arg("verb", ArgRef::Inline(b"sink".to_vec()))
+            .with_arg("args", ArgRef::Inline(b"to=a".to_vec()));
+        String::from_utf8(block_on(kernel.issue(request, capability)).unwrap().bytes).unwrap()
+    };
+    let offered = |capability: &Capability| {
+        manifold(&kernel, capability).contains("<urn:ikigai:match:sink:urn:email:send-report>")
+    };
+
+    let sender = holding(&[SEND]);
+    let report = validate_name(&sender);
+    assert!(report.contains("sh:conforms false"), "{report}");
+    assert!(
+        report.contains("the capability does not grant `urn:cap:email:attach`"),
+        "{report}"
+    );
+    assert!(!offered(&sender), "{}", manifold(&kernel, &sender));
+    // The call itself agrees: Denied, and the endpoint is never entered.
+    let call = Request::new(Verb::Sink, iri("urn:email:send-report"))
+        .with_arg("to", ArgRef::Inline(b"a".to_vec()));
+    assert!(matches!(
+        block_on(kernel.issue(call, &sender)),
+        Err(Error::Denied(_))
+    ));
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+    let both = holding(&[SEND, ATTACH]);
+    let report = validate_name(&both);
+    assert!(report.contains("sh:conforms true"), "{report}");
+    assert!(offered(&both), "{}", manifold(&kernel, &both));
+}
+
+/// `fixed_to` and `requires` on one input are refused, as `default` and `required` are: a
+/// fixed input is given on every call, so its scope is the action's. The projection of a
+/// named request moves such scopes to its action, so it never produces this declaration.
+#[test]
+fn an_input_that_is_both_fixed_and_gated_is_refused() {
+    let gated = ArgSpec::new("attach")
+        .fixed_to("report.pdf")
+        .requires(ATTACH);
+    for description in [
+        Description::new("email-send")
+            .verb(Verb::Sink)
+            .requires(SEND)
+            .input(gated.clone()),
+        Description::new("email-send").action(
+            ActionSpec::new(Verb::Sink)
+                .requires(SEND)
+                .input(gated.clone()),
+        ),
+    ] {
+        let Err(Error::InvalidArgument { detail, .. }) = description.validate() else {
+            panic!("refused where it is authored");
+        };
+        assert!(detail.contains("is fixed"), "{detail}");
+        let (kernel, runs) = kernel_of(description);
+        let err = send(&kernel, &["to"], &Capability::root()).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument { .. }), "{err:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
 }
 
 // serialization ──────────────────────────────────────────────────────────────────
