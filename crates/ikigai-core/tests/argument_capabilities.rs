@@ -1,0 +1,508 @@
+//! **The capabilities an argument adds** (ledger #4814; design:
+//! `docs/design/argument-capabilities.md`).
+//!
+//! An input that declares [`ArgSpec::requires`] adds those scopes to its action's when the
+//! request GIVES it. The kernel's floor enforces them before the cache and before dispatch;
+//! `urn:kernel:validate` refuses the same call; `urn:kernel:actions` shows the input as
+//! unavailable to a caller that lacks them. The endpoints here are shaped like
+//! `urn:email:send`, and none of them checks a scope in `invoke`: only the kernel can refuse.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use futures::executor::block_on;
+use ikigai_core::{
+    ActionSpec, AliasTable, ArgRef, ArgSpec, AsyncFnEndpoint, Capability, Description,
+    EndpointSpace, Error, Exact, Expiry, FixedArgument, FnEndpoint, Iri, Kernel, ReprType,
+    Representation, Request, TopologyRule, Verb,
+};
+
+const SEND: &str = "urn:cap:email:send";
+const ATTACH: &str = "urn:cap:email:attach";
+const DENIED: &str = "denied: capability does not grant `urn:cap:email:attach` \
+                      (declared by `urn:email:send` for the input `attach`)";
+
+fn iri(s: &str) -> Iri {
+    Iri::parse(s).unwrap()
+}
+
+fn holding(scopes: &[&str]) -> Capability {
+    Capability::scoped(scopes.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+}
+
+fn ok() -> Representation {
+    Representation::new(ReprType::new("text/plain"), b"sent".to_vec())
+}
+
+/// The email example's description, authored as an explicit action.
+fn email_action() -> Description {
+    Description::new("email-send").action(
+        ActionSpec::new(Verb::Sink)
+            .requires(SEND)
+            .input(ArgSpec::new("to").summary("recipient"))
+            .input(
+                ArgSpec::new("attach")
+                    .summary("a file to attach")
+                    .optional()
+                    .requires(ATTACH),
+            ),
+    )
+}
+
+/// The same contract authored as the flat form.
+fn email_flat() -> Description {
+    Description::new("email-send")
+        .verb(Verb::Sink)
+        .requires(SEND)
+        .input(ArgSpec::new("to").summary("recipient"))
+        .input(
+            ArgSpec::new("attach")
+                .summary("a file to attach")
+                .optional()
+                .requires(ATTACH),
+        )
+}
+
+/// An endpoint that checks NOTHING in `invoke`, and counts how often it is entered.
+fn mailer(description: Description, runs: &Arc<AtomicUsize>) -> FnEndpoint {
+    let runs = Arc::clone(runs);
+    FnEndpoint::new("email-send", move |_| {
+        runs.fetch_add(1, Ordering::SeqCst);
+        Ok(ok())
+    })
+    .with_description(description)
+}
+
+fn kernel_of(description: Description) -> (Kernel, Arc<AtomicUsize>) {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let space = EndpointSpace::new().bind(Exact::new("urn:email:send"), mailer(description, &runs));
+    (Kernel::new(Arc::new(space)), runs)
+}
+
+fn send(kernel: &Kernel, args: &[&str], capability: &Capability) -> Result<Representation, Error> {
+    let mut request = Request::new(Verb::Sink, iri("urn:email:send"));
+    for name in args {
+        request = request.with_arg(*name, ArgRef::Inline(b"x".to_vec()));
+    }
+    block_on(kernel.issue(request, capability))
+}
+
+#[test]
+fn a_holder_of_the_actions_scope_alone_is_denied_for_a_gated_input_and_invoke_never_runs() {
+    for description in [email_action(), email_flat()] {
+        let (kernel, runs) = kernel_of(description);
+        let err = send(&kernel, &["to", "attach"], &holding(&[SEND])).unwrap_err();
+        assert!(matches!(err, Error::Denied(_)), "{err:?}");
+        assert_eq!(err.to_string(), DENIED);
+        assert_eq!(err.lacking(), [ATTACH]);
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            0,
+            "the endpoint is never entered"
+        );
+    }
+}
+
+#[test]
+fn without_the_input_the_same_holder_succeeds_and_with_both_scopes_both_calls_do() {
+    let (kernel, runs) = kernel_of(email_action());
+    send(&kernel, &["to"], &holding(&[SEND])).expect("no gated input given");
+    let both = holding(&[SEND, ATTACH]);
+    send(&kernel, &["to"], &both).expect("both scopes, no input");
+    send(&kernel, &["to", "attach"], &both).expect("both scopes, input");
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_holder_of_neither_scope_lacks_the_actions_scope_then_the_inputs() {
+    let (kernel, runs) = kernel_of(email_action());
+    let err = send(&kernel, &["to", "attach"], &holding(&["urn:cap:other"])).unwrap_err();
+    assert_eq!(err.lacking(), [SEND, ATTACH]);
+    // The sentence names the first scope, which is the action's: byte for byte as before.
+    assert_eq!(
+        err.to_string(),
+        "denied: capability does not grant `urn:cap:email:send` (declared by `urn:email:send`)"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_family_scope_on_an_input_is_a_presence_test() {
+    let description = Description::new("fs").action(
+        ActionSpec::new(Verb::Source).input(
+            ArgSpec::new("path")
+                .optional()
+                .requires("urn:cap:fs:read:*"),
+        ),
+    );
+    let (kernel, _) = kernel_of(description);
+    let get = |capability: &Capability, with: bool| {
+        let mut request = Request::new(Verb::Source, iri("urn:email:send"));
+        if with {
+            request = request.with_arg("path", ArgRef::Inline(b"/tmp/x".to_vec()));
+        }
+        block_on(kernel.issue(request, capability))
+    };
+    get(&holding(&[]), false).expect("not given");
+    get(&holding(&["urn:cap:fs:read:/tmp"]), true).expect("any grant under the family");
+    let err = get(&holding(&["urn:cap:other"]), true).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "denied: capability does not grant `urn:cap:fs:read:*` (declared by `urn:email:send` \
+         for the input `path`; any grant under `urn:cap:fs:read:` satisfies it)"
+    );
+    assert_eq!(err.lacking(), ["urn:cap:fs:read:*"]);
+}
+
+#[test]
+fn a_list_input_is_given_once_however_many_items_it_carries() {
+    let description = Description::new("list").action(
+        ActionSpec::new(Verb::Sink).requires(SEND).input(
+            ArgSpec::new("attach")
+                .optional()
+                .list(ikigai_core::ListSeparator::Comma)
+                .requires(ATTACH),
+        ),
+    );
+    let (kernel, _) = kernel_of(description);
+    let request = Request::new(Verb::Sink, iri("urn:email:send"))
+        .with_arg("attach", ArgRef::Inline(b"a,b,c".to_vec()));
+    let err = block_on(kernel.issue(request, &holding(&[SEND]))).unwrap_err();
+    assert_eq!(err.lacking(), [ATTACH], "three items, one scope, once");
+}
+
+#[test]
+fn an_input_a_named_request_fixes_is_given_and_its_caller_needs_the_scope() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let doors =
+        EndpointSpace::new().bind(Exact::new("urn:email:send"), mailer(email_action(), &runs));
+    let table = AliasTable::new()
+        .with_rule(
+            TopologyRule::named_request("urn:email:send-report", "urn:email:send")
+                .verb(Verb::Sink)
+                .fixing(FixedArgument::value("attach", "report.pdf")),
+        )
+        .unwrap();
+    let kernel = Kernel::new(Arc::new(doors)).with_aliases(Arc::new(table));
+    let call = |capability: &Capability| {
+        let request = Request::new(Verb::Sink, iri("urn:email:send-report"))
+            .with_arg("to", ArgRef::Inline(b"a@example.org".to_vec()));
+        block_on(kernel.issue(request, capability))
+    };
+    let err = call(&holding(&[SEND])).unwrap_err();
+    assert_eq!(err.lacking(), [ATTACH], "{err}");
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    call(&holding(&[SEND, ATTACH])).expect("the caller holds the input's scope");
+}
+
+#[test]
+fn a_sub_request_with_an_attenuated_capability_is_refused_for_a_gated_input() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let forwarder = AsyncFnEndpoint::new("forwarder", |inv| {
+        Box::pin(async move {
+            let request = Request::new(Verb::Sink, Iri::parse("urn:email:send").unwrap())
+                .with_arg("to", ArgRef::Inline(b"a@example.org".to_vec()))
+                .with_arg("attach", ArgRef::Inline(b"x".to_vec()));
+            inv.issue_attenuated(request, [SEND]).await
+        })
+    })
+    .with_description(Description::new("forwarder").action(ActionSpec::new(Verb::Source)));
+    let space = EndpointSpace::new()
+        .bind(Exact::new("urn:email:send"), mailer(email_action(), &runs))
+        .bind(Exact::new("urn:t:forward"), forwarder);
+    let kernel = Kernel::new(Arc::new(space));
+    // The caller holds both scopes; the endpoint narrowed what it passes along.
+    let err = block_on(kernel.issue(
+        Request::new(Verb::Source, iri("urn:t:forward")),
+        &holding(&[SEND, ATTACH]),
+    ))
+    .unwrap_err();
+    assert_eq!(err.lacking(), [ATTACH], "{err}");
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn both_malformed_declarations_are_refused_for_both_authoring_forms() {
+    let by_default = |input: ArgSpec| input.default_value("a").requires(ATTACH);
+    let by_required = |input: ArgSpec| input.requires(ATTACH); // `ArgSpec::new` is required
+    type Make = fn(ArgSpec) -> ArgSpec;
+    let forms: [(&str, Make, &str); 2] = [
+        ("default", by_default, "a `default`"),
+        ("required", by_required, "is `required`"),
+    ];
+    for (rule, make, words) in forms {
+        let gated = || make(ArgSpec::new("attach"));
+        for description in [
+            Description::new("email-send")
+                .verb(Verb::Sink)
+                .requires(SEND)
+                .input(gated()),
+            Description::new("email-send")
+                .action(ActionSpec::new(Verb::Sink).requires(SEND).input(gated())),
+        ] {
+            let (kernel, runs) = kernel_of(description.clone());
+            // Even the holder of everything is refused, for the verb concerned, and the
+            // sentence names the endpoint, the input and the rule.
+            let err = send(&kernel, &["attach"], &Capability::root()).unwrap_err();
+            let Error::InvalidArgument { name, detail } = &err else {
+                panic!("{rule}: {err:?}");
+            };
+            assert_eq!(name, "attach");
+            assert!(
+                detail.contains("`email-send`")
+                    && detail.contains("`attach`")
+                    && detail.contains(words),
+                "{rule}: {detail}"
+            );
+            assert!(!detail.contains('\n'), "one sentence: {detail}");
+            // Without the input too: the description is refused, not the call.
+            assert!(send(&kernel, &[], &Capability::root()).is_err(), "{rule}");
+            assert_eq!(runs.load(Ordering::SeqCst), 0);
+            // Meta is not refused as a malformed call: it is the description's own face.
+            let meta = block_on(kernel.issue(
+                Request::new(Verb::Meta, iri("urn:email:send")),
+                &Capability::root(),
+            ));
+            assert!(
+                !matches!(meta, Err(Error::InvalidArgument { .. })),
+                "{meta:?}"
+            );
+            // And the description's own check refuses it where it is authored.
+            assert!(description.validate().is_err(), "{rule}");
+        }
+    }
+}
+
+#[test]
+fn an_undeclared_mutating_verb_needs_the_inputs_scope_too() {
+    let (kernel, _) = kernel_of(email_action());
+    let delete = |capability: &Capability| {
+        block_on(kernel.issue(
+            Request::new(Verb::Delete, iri("urn:email:send")),
+            capability,
+        ))
+    };
+    let err = delete(&holding(&[SEND])).unwrap_err();
+    assert_eq!(err.lacking(), [ATTACH], "{err}");
+    delete(&holding(&[SEND, ATTACH])).expect("every scope declared anywhere");
+    let description = email_action();
+    assert_eq!(description.required_scopes(Verb::Delete), [SEND, ATTACH]);
+    assert_eq!(description.required_scopes(Verb::Sink), [SEND]);
+    assert_eq!(
+        description.required_scopes_for(Verb::Sink, &["attach"]),
+        [SEND, ATTACH]
+    );
+    assert_eq!(
+        description.unsatisfied_scopes_for(Verb::Sink, &["attach"], &holding(&[SEND])),
+        [ATTACH]
+    );
+    assert!(description
+        .unsatisfied_scopes(Verb::Sink, &holding(&[SEND]))
+        .is_empty());
+}
+
+#[test]
+fn a_stronger_holders_cached_answer_is_never_served_to_a_holder_without_the_scope() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&runs);
+    let read = FnEndpoint::new("read", move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(ok().with_expiry(Expiry::Never))
+    })
+    .with_description(
+        Description::new("read").action(
+            ActionSpec::new(Verb::Source)
+                .requires("urn:cap:t:read")
+                .input(ArgSpec::new("q").optional().requires("urn:cap:t:detail")),
+        ),
+    );
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind(Exact::new("urn:t:read"), read),
+    ));
+    let ask = |capability: &Capability| {
+        let request = Request::new(Verb::Source, iri("urn:t:read"))
+            .with_arg("q", ArgRef::Inline(b"title".to_vec()));
+        block_on(kernel.issue(request, capability))
+    };
+    let strong = holding(&["urn:cap:t:read", "urn:cap:t:detail"]);
+    ask(&strong).unwrap();
+    ask(&strong).unwrap();
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        1,
+        "the second call was a cache hit"
+    );
+    let err = ask(&holding(&["urn:cap:t:read"])).unwrap_err();
+    assert_eq!(err.lacking(), ["urn:cap:t:detail"]);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+// validate ───────────────────────────────────────────────────────────────────────
+
+fn validate(kernel: &Kernel, args: &str, capability: &Capability) -> String {
+    let request = Request::new(Verb::Source, iri("urn:kernel:validate"))
+        .with_arg("endpoint", ArgRef::Inline(b"urn:email:send".to_vec()))
+        .with_arg("verb", ArgRef::Inline(b"sink".to_vec()))
+        .with_arg("args", ArgRef::Inline(args.as_bytes().to_vec()));
+    String::from_utf8(block_on(kernel.issue(request, capability)).unwrap().bytes).unwrap()
+}
+
+#[test]
+fn validate_refuses_a_gated_input_the_caller_lacks_at_the_inputs_path() {
+    let (kernel, _) = kernel_of(email_action());
+    let report = validate(&kernel, "to=a&attach=x", &holding(&[SEND]));
+    assert!(report.contains("sh:conforms false"), "{report}");
+    assert!(
+        report.contains(
+            "sh:resultMessage \"the capability does not grant `urn:cap:email:attach`, \
+             which the input `attach` requires\""
+        ),
+        "{report}"
+    );
+    assert!(report.contains(":input:attach>"), "{report}");
+    assert!(!report.contains("sourceConstraintComponent"), "{report}");
+    let path = report.split("sh:resultPath <").nth(1).expect("a path");
+    assert!(
+        path.starts_with("urn:ikigai:contract:email-send:sink:b3:"),
+        "{path}"
+    );
+    // The same arguments without the gated input conform.
+    let without = validate(&kernel, "to=a", &holding(&[SEND]));
+    assert!(without.contains("sh:conforms true"), "{without}");
+}
+
+#[test]
+fn validate_conforms_iff_the_floor_admits_the_call_for_gated_inputs() {
+    let (kernel, _) = kernel_of(email_action());
+    let caps = [
+        holding(&[]),
+        holding(&[SEND]),
+        holding(&[ATTACH]),
+        holding(&[SEND, ATTACH]),
+        Capability::root(),
+    ];
+    for capability in &caps {
+        for given in [&["to"][..], &["to", "attach"][..]] {
+            let report = validate(
+                &kernel,
+                &given
+                    .iter()
+                    .map(|g| format!("{g}=x"))
+                    .collect::<Vec<_>>()
+                    .join("&"),
+                capability,
+            );
+            let admitted = !matches!(send(&kernel, given, capability), Err(Error::Denied(_)));
+            assert_eq!(
+                report.contains("sh:conforms true"),
+                admitted,
+                "{capability:?} giving {given:?}:\n{report}"
+            );
+        }
+    }
+}
+
+// the manifold ───────────────────────────────────────────────────────────────────
+
+fn manifold(kernel: &Kernel, capability: &Capability) -> String {
+    let request = Request::new(Verb::Source, iri("urn:kernel:actions"))
+        .with_arg("as", ArgRef::Inline(b"text/turtle".to_vec()));
+    String::from_utf8(block_on(kernel.issue(request, capability)).unwrap().bytes).unwrap()
+}
+
+/// A contract IRI's digest, which differs between a gated and an ungated description.
+fn without_digests(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(":b3:") {
+        out.push_str(&rest[..at + 4]);
+        let tail = &rest[at + 4..];
+        let hex = tail.chars().take_while(char::is_ascii_hexdigit).count();
+        out.push('#');
+        rest = &tail[hex..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[test]
+fn the_manifold_shows_a_gated_input_unavailable_to_the_partial_holder() {
+    let (kernel, _) = kernel_of(email_action());
+    let partial = manifold(&kernel, &holding(&[SEND]));
+    assert!(partial.contains("a ik:ActionMatch"), "{partial}");
+    let contract = partial
+        .split("ik:contract <")
+        .nth(1)
+        .and_then(|t| t.split('>').next())
+        .expect("a contract");
+    assert!(
+        partial.contains(&format!("ik:unavailableInput <{contract}:input:attach>")),
+        "{partial}"
+    );
+    assert!(
+        partial.contains(&format!(
+            "<{contract}:input:attach>\n    ik:lacks <{ATTACH}> ."
+        )),
+        "{partial}"
+    );
+    // The contract IRI does not depend on the caller.
+    let full = manifold(&kernel, &holding(&[SEND, ATTACH]));
+    assert!(
+        full.contains(&format!("ik:contract <{contract}>")),
+        "{full}"
+    );
+}
+
+#[test]
+fn the_full_holders_manifold_is_what_an_ungated_contract_would_say() {
+    let (kernel, _) = kernel_of(email_action());
+    let full = manifold(&kernel, &holding(&[SEND, ATTACH]));
+    assert!(
+        !full.contains("unavailableInput") && !full.contains("ik:lacks"),
+        "{full}"
+    );
+    let ungated = Description::new("email-send").action(
+        ActionSpec::new(Verb::Sink)
+            .requires(SEND)
+            .input(ArgSpec::new("to").summary("recipient"))
+            .input(
+                ArgSpec::new("attach")
+                    .summary("a file to attach")
+                    .optional(),
+            ),
+    );
+    let (plain, _) = kernel_of(ungated);
+    assert_eq!(
+        without_digests(&full),
+        without_digests(&manifold(&plain, &holding(&[SEND, ATTACH]))),
+        "byte for byte, beside the contract's digest"
+    );
+}
+
+#[test]
+fn a_holder_of_neither_scope_is_not_offered_the_action() {
+    let (kernel, _) = kernel_of(email_action());
+    let none = manifold(&kernel, &holding(&["urn:cap:other"]));
+    assert!(
+        !none.contains("urn:email:send") && !none.contains("unavailableInput"),
+        "{none}"
+    );
+}
+
+// serialization ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_field_round_trips_through_json_and_turtle_and_is_absent_when_empty() {
+    let arg = ArgSpec::new("attach")
+        .optional()
+        .requires(ATTACH)
+        .requires("urn:cap:x");
+    let json = serde_json::to_value(&arg).unwrap();
+    assert_eq!(json["requires"], serde_json::json!([ATTACH, "urn:cap:x"]));
+    let back: ArgSpec = serde_json::from_value(json).unwrap();
+    assert_eq!(back, arg);
+    assert!(serde_json::to_value(ArgSpec::new("to"))
+        .unwrap()
+        .get("requires")
+        .is_none());
+}

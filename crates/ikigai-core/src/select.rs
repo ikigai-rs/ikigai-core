@@ -560,6 +560,12 @@ pub struct ActionMatch {
     /// Whether a resend of the action is safe, and under which key (ledger #3381): the
     /// contract's [`ActionSpec::resend`](crate::ActionSpec::resend). `None` is not safe.
     pub resend: Option<crate::describe::Resend>,
+    /// The inputs the action offers that the query's capability may not use (ledger #4814):
+    /// input name, then the scopes it lacks, each declared by [`ArgSpec::requires`](crate::ArgSpec::requires).
+    /// The action is still offered (its own `requires` are satisfied) and the input is not
+    /// hidden: the contract is one thing whoever asks. Empty for a caller that holds every
+    /// input's scopes, and for a query with no capability.
+    pub unavailable: Vec<(String, Vec<String>)>,
 }
 
 impl ActionMatch {
@@ -579,6 +585,7 @@ impl ActionMatch {
     ///     requires: Vec::new(),
     ///     missing_optional: 0,
     ///     resend: None,
+    ///     unavailable: Vec::new(),
     /// };
     /// assert_eq!(m.match_iri(), "urn:ikigai:match:source:urn:file:%7Bpath%7D");
     /// ```
@@ -776,6 +783,25 @@ pub(crate) fn select_actions_bounded(
                     requires: action.requires.clone(),
                     missing_optional,
                     resend: action.resend.clone(),
+                    unavailable: query
+                        .capability
+                        .map(|capability| {
+                            action
+                                .inputs
+                                .iter()
+                                .filter(|i| i.source == crate::describe::InputSource::Argument)
+                                .filter_map(|i| {
+                                    let lacked: Vec<String> = i
+                                        .requires
+                                        .iter()
+                                        .filter(|scope| !cap_satisfies(capability, scope))
+                                        .cloned()
+                                        .collect();
+                                    (!lacked.is_empty()).then(|| (i.name.clone(), lacked))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 },
             ));
         }

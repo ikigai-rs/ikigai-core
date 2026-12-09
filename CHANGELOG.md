@@ -4,6 +4,35 @@
 
 ### Added
 
+- **`ArgSpec::requires`: the capabilities an argument adds** (ledger #4814, steps 1 to 5 of
+  `docs/design/argument-capabilities.md`). An input that needs more authority than its action
+  declares it: `ArgSpec::new("attach").optional().requires("urn:cap:email:attach")`. The kernel's
+  floor adds the scopes of each GIVEN input (present in the request's arguments, after a named
+  request's `fixed` values and before declared defaults) to the action's, before the cache lookup
+  and before dispatch, so a holder of the action's scope alone is `Denied` for the input and the
+  endpoint is never entered. The sentence is ``denied: capability does not grant
+  `urn:cap:email:attach` (declared by `urn:email:send` for the input `attach`)``;
+  `Error::lacking` lists the action's scopes, then the inputs'. The action-level sentence is
+  unchanged byte for byte. `urn:kernel:validate` refuses the same call at the input's
+  `sh:resultPath`; `urn:kernel:actions` still offers the action and says
+  `ik:unavailableInput` (with `ik:lacks` on the input node) for an input the caller cannot use,
+  and a caller holding every scope sees a manifold unchanged. `ActionMatch` gains
+  `unavailable: Vec<(String, Vec<String>)>` (a struct literal of it needs the field).
+  `Description::required_scopes_for` and `unsatisfied_scopes_for` take the given inputs.
+  An input with `requires` and a `default`, or `requires` and `required`, is refused: every
+  request to its endpoint for that verb fails with `InvalidArgument` naming the endpoint, the
+  input and the rule, and `Description::validate` refuses it. New vocabulary term
+  `ik:unavailableInput`; `ik:requires` and `ik:lacks` gain input-node readings (vocabulary
+  0.5.11). A contract with no input `requires` keeps its JSON, Turtle and contract IRI. The
+  workspace is 0.5.11. This is a patch-level addition.
+  **Upgrade:** nothing persisted changes shape. An endpoint that adopts the field keeps its own
+  run-time check for one release, because an older kernel ignores the field and would admit the
+  call; its contract IRI changes once, because the input node gains `ik:requires`, so a host that
+  pins contract IRIs re-reads them. `ArgSpecWire` does not deny unknown fields, so an older
+  kernel still deserializes a newer peer's JSON and drops `requires`: the limit is old kernel,
+  new peer, where the declaration is not enforced. A host that builds `ActionMatch` by literal
+  adds `unavailable: Vec::new()`.
+
 - The `decaying-cost-aware` cache policy is opt-in; `half_life_requests` is
   positive, defaults to 4096, and can be set per partition. All defaults remain
   unchanged (ledger #4764). This is a patch-level addition.

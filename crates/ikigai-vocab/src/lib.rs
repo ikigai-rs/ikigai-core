@@ -441,6 +441,15 @@ fn input_predicates(owner: &str, input: &ikigai_core::ArgSpec) -> String {
             lit(fixed)
         ));
     }
+    for cap in &input.requires {
+        // Only on an input that adds a scope when given (ledger #4814): the property the
+        // action node uses, so every other input renders exactly as before.
+        node.push_str(&format!(
+            " ;
+    ik:requires {}",
+            cap_term(cap)
+        ));
+    }
     for value in input.values.keys() {
         node.push_str(&format!(
             " ;
@@ -1260,6 +1269,46 @@ mod tests {
         assert_eq!(json["inputs"][0]["fixed"], "urn:example:graph");
         assert!(json["inputs"][2].get("fixed").is_none());
         assert_eq!(serde_json::from_value::<Description>(json).unwrap(), d);
+    }
+
+    /// Ledger #4814: an input that adds a scope when given says `ik:requires` on its own node,
+    /// the property the action node uses, and round-trips through the JSON face. An input that
+    /// declares none renders exactly as before.
+    #[test]
+    fn projects_an_inputs_requires_on_its_node_and_round_trips_the_json() {
+        let description = Description::new("email-send").action(
+            ikigai_core::ActionSpec::new(Verb::Sink)
+                .requires("urn:cap:email:send")
+                .input(ArgSpec::new("to"))
+                .input(
+                    ArgSpec::new("attach")
+                        .optional()
+                        .requires("urn:cap:email:attach"),
+                ),
+        );
+        let ttl = to_turtle(&description);
+        let node = ttl
+            .split("\n\n")
+            .find(|block| block.starts_with("<") && block.contains(":input:attach> ik:inputName"))
+            .unwrap_or_else(|| panic!("no attach node in\n{ttl}"));
+        assert!(
+            node.contains("ik:requires <urn:cap:email:attach>"),
+            "{node}"
+        );
+        assert_eq!(
+            ttl.matches("ik:requires <urn:cap:email:attach>").count(),
+            1,
+            "{ttl}"
+        );
+        assert_eq!(
+            ttl.matches("ik:requires <urn:cap:email:send>").count(),
+            1,
+            "{ttl}"
+        );
+        assert!(!to_turtle(&sample()).contains("ik:requires"));
+        let json = serde_json::to_value(&description).unwrap();
+        let back: Description = serde_json::from_value(json).unwrap();
+        assert_eq!(back, description);
     }
 
     /// Ledger #2402: an input read as a body says `ik:readsBody true` on the endpoint's and

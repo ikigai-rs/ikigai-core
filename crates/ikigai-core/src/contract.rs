@@ -133,6 +133,7 @@ fn uses_v2(spec: &ActionSpec) -> bool {
                 || (i.is_enumerated() && i.one_of.is_empty())
                 || i.reads_body
                 || i.fixed.is_some()
+                || !i.requires.is_empty()
         })
 }
 
@@ -555,6 +556,34 @@ impl ActionSpec {
     /// assert_ne!(bound.contract_id("count"), other.contract_id("count"));
     /// ```
     ///
+    /// **Scopes an input adds** (ledger #4814, [`ArgSpec::requires`]) put a contract in the
+    /// v2 form too, and are appended last, only when there are any, as the byte `8` and the
+    /// set of `name`, NUL, `scope` strings. A contract whose inputs declare none keeps its
+    /// digest:
+    ///
+    /// ```
+    /// use ikigai_core::{ActionSpec, ArgSpec, Verb};
+    ///
+    /// let plain = ActionSpec::new(Verb::Sink).input(ArgSpec::new("attach").optional());
+    /// let gated = ActionSpec::new(Verb::Sink)
+    ///     .input(ArgSpec::new("attach").optional().requires("urn:cap:email:attach"));
+    /// assert_ne!(plain.contract_id("send"), gated.contract_id("send"));
+    /// ```
+    ///
+    /// **Scopes an input adds** (ledger #4814, [`ArgSpec::requires`]) put a contract in the
+    /// v2 form too, and are appended last, only when there are any, as the byte `8` and the
+    /// set of `name`, NUL, `scope` strings. A contract whose inputs declare none keeps its
+    /// digest:
+    ///
+    /// ```
+    /// use ikigai_core::{ActionSpec, ArgSpec, Verb};
+    ///
+    /// let plain = ActionSpec::new(Verb::Sink).input(ArgSpec::new("attach").optional());
+    /// let gated = ActionSpec::new(Verb::Sink)
+    ///     .input(ArgSpec::new("attach").optional().requires("urn:cap:email:attach"));
+    /// assert_ne!(plain.contract_id("send"), gated.contract_id("send"));
+    /// ```
+    ///
     /// **Resend safety** (ledger #3381, [`Resend`](crate::Resend)) puts a contract in the v2
     /// form too, and is appended after the fixed inputs, only when declared, as the byte `5`
     /// and then `0` (safe), `1` and the key's name, or `2` (unsafe, ledger #4063). A
@@ -726,6 +755,18 @@ impl ActionSpec {
         // Only asserted Source contracts add this tail; undeclared contracts keep their IRI.
         if self.verb == Verb::Source && self.append_only {
             feed_u8(&mut h, 7);
+        }
+        // The scopes an input adds when given (ledger #4814) are fed ONLY when there are any,
+        // after everything else, as the byte `8` and the set of `name` NUL `scope` pairs: an
+        // action whose inputs declare none keeps its digest, and `8` is no earlier tail's byte.
+        let gated: Vec<String> = self
+            .inputs
+            .iter()
+            .flat_map(|i| i.requires.iter().map(|s| format!("{}\0{s}", i.name)))
+            .collect();
+        if !gated.is_empty() {
+            feed_u8(&mut h, 8);
+            feed_set(&mut h, &gated);
         }
         ContentId::from_hasher(h)
     }
