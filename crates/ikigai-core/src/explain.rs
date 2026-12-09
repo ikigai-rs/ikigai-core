@@ -500,6 +500,7 @@ fn kind_word(kind: &SpaceKind) -> &'static str {
         SpaceKind::Level { .. } => "level",
         SpaceKind::Dynamic { .. } => "dynamic",
         SpaceKind::Chain { .. } => "chain",
+        SpaceKind::Swappable => "swappable",
     }
 }
 

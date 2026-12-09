@@ -901,6 +901,7 @@ pub struct Kernel {
     /// compatibility path; concurrent tracing uses the per-call
     /// [`issue_traced`](Self::issue_traced), which never consults it.
     tracer: Mutex<Option<Arc<dyn Tracer>>>,
+    swap_observer: Mutex<Option<Arc<crate::dynamic::SwapObserver>>>,
     tracing: AtomicBool,
     /// Monotonic span-id source for GLOBAL-slot traces (shared into their
     /// [`TraceScope`]s so successive one-shot traces keep unique ids). Per-call
@@ -2338,6 +2339,7 @@ impl Kernel {
             spawner: None,
             self_ref: None,
             tracer: Mutex::new(None),
+            swap_observer: Mutex::new(None),
             tracing: AtomicBool::new(false),
             span_counter: Arc::new(AtomicU64::new(0)),
             scheduler: None,
@@ -3786,6 +3788,27 @@ impl Kernel {
     pub fn with_scheduler_reporter(mut self, reporter: Arc<dyn SchedulerReporter>) -> Self {
         self.scheduler = Some(reporter);
         self
+    }
+
+    /// Install one observer for swaps reported through this kernel, replacing any prior observer.
+    /// The callback runs after the cut and binding report, with every lock and the open
+    /// change released, so it may swap again (a re-entrant swap is reported in turn). It
+    /// must not block. Concurrent swaps may be reported out of count order: order by
+    /// `swaps`. A panic is caught and cannot undo the swap where panics unwind; on
+    /// `wasm32-unknown-unknown` and any `panic = "abort"` host the process aborts instead.
+    pub fn set_swap_observer(&self, observer: Arc<crate::dynamic::SwapObserver>) {
+        *self.swap_observer.lock().unwrap_or_else(|e| e.into_inner()) = Some(observer);
+    }
+
+    pub(crate) fn report_swap(&self, event: crate::dynamic::SwapEvent) {
+        let observer = self
+            .swap_observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(observer) = observer {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer(event)));
+        }
     }
 
     /// Install a [`Tracer`] to record each invocation of the *next* resolution. The

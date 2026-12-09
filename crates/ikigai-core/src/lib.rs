@@ -193,8 +193,8 @@ pub use describe::{
     Transreption, ValueNote,
 };
 pub use dynamic::{
-    DynamicRefusal, DynamicSpace, DynamicStatus, SpaceCheck, Threaded, DYNAMIC_PREFIX,
-    SESSION_PREFIX,
+    DynamicRefusal, DynamicSpace, DynamicStatus, SpaceCheck, SwapEvent, SwapObserver, SwapStatus,
+    Swappable, Threaded, DYNAMIC_PREFIX, SESSION_PREFIX, SWAPPABLE_PREFIX,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use endpoint::SyncIssuer;
