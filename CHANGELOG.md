@@ -4,6 +4,13 @@
 
 ### Added
 
+- Trace spans record their verb in a `verb` note (ledger #4773).
+  With `Tracer::wants_dependencies`, a tracer opts in to one `depends-on` note
+  per name in the answer's dependency set, up to 32, plus a `depends-on-more`
+  count if any were omitted. Cache hits use the stored set.
+  `Invocation::trace_note` drops the reserved keys `verb`, `depends-on`, and
+  `depends-on-more`. The `TraceEvent` fields and wire layout are unchanged.
+
 - `urn:kernel:uncached` now offers a live Turtle face for the bounded uncached
   computation log and its cached failure footer (ledger #4782). The text face
   is unchanged. This is a patch-level addition.

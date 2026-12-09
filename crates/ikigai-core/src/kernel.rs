@@ -66,6 +66,7 @@ use crate::request::Request;
 use crate::seal::{SealError, SealOwner, Seals};
 use crate::select::{ActionMatch, TransreptionPolicy, TransreptionStep};
 use crate::space::{Fallback, LevelPath, Resolution, Scope, Space, SpaceEntry};
+use crate::thread_set::ThreadSet;
 use crate::uncached::{Declined, Uncached, UncachedLog};
 use crate::verb::Verb;
 
@@ -201,13 +202,79 @@ pub struct TraceEvent {
     /// a grant boundary — is visible in the tree, node by node: "under which
     /// capability" alongside "against which cache state".
     pub capability: Option<Vec<String>>,
-    /// Facts the endpoint attached to its own span via
-    /// [`Invocation::trace_note`](crate::Invocation::trace_note) — e.g. the LLM
-    /// facade noting which `model`/`provider` it resolved to, or the HTTP client
-    /// noting the redirect hops it followed. Empty unless the endpoint annotated.
-    /// (Wire note: adding this field changes the postcard layout — a host shipping
-    /// `TraceEvent`s over the wire must bump its protocol version when adopting.)
+    /// Kernel facts (including [`VERB_NOTE`] and opt-in [`DEPENDS_ON_NOTE`]) and
+    /// facts the endpoint attached via [`Invocation::trace_note`]. Notes from a
+    /// remote subtree are preserved when it is stitched into the caller's trace.
     pub notes: Vec<(String, String)>,
+}
+
+/// The [`TraceEvent::notes`] key for the span's verb: `source`, `sink`,
+/// `exists`, `delete`, or `meta`. Every locally recorded span has one.
+///
+/// ```
+/// use ikigai_core::{DEPENDS_ON_MORE_NOTE, DEPENDS_ON_NOTE, VERB_NOTE};
+///
+/// assert_eq!(VERB_NOTE, "verb");
+/// assert_eq!(DEPENDS_ON_NOTE, "depends-on");
+/// assert_eq!(DEPENDS_ON_MORE_NOTE, "depends-on-more");
+/// ```
+pub const VERB_NOTE: &str = "verb";
+
+/// The [`TraceEvent::notes`] key for a name in the answer's dependency set.
+/// When the tracer [opts in](Tracer::wants_dependencies), a span has one note
+/// per name, up to 32, using the same spelling as the text face of
+/// `urn:kernel:threads`. A cache hit uses the stored set. An empty set produces
+/// no dependency notes. Order is not part of the contract.
+pub const DEPENDS_ON_NOTE: &str = "depends-on";
+
+/// The [`TraceEvent::notes`] key for the decimal number of dependencies omitted
+/// when the span's set exceeds the 32-note limit.
+pub const DEPENDS_ON_MORE_NOTE: &str = "depends-on-more";
+
+const TRACE_DEPENDENCY_LIMIT: usize = 32;
+
+/// Borrow the set in the form the answer already holds it. Resolve its names
+/// only after both the tracing and dependency gates, without flattening it.
+enum TraceDependencies<'a> {
+    Answer(&'a Answer),
+    Threads(&'a ThreadSet),
+    Failure(&'a BTreeSet<Thread>),
+    None,
+}
+
+fn append_dependency_notes<'a>(
+    notes: &mut Vec<(String, String)>,
+    count: usize,
+    threads: impl Iterator<Item = &'a Thread>,
+) {
+    notes.extend(
+        threads
+            .take(TRACE_DEPENDENCY_LIMIT)
+            .map(|thread| (DEPENDS_ON_NOTE.to_string(), thread.as_str().to_string())),
+    );
+    if count > TRACE_DEPENDENCY_LIMIT {
+        notes.push((
+            DEPENDS_ON_MORE_NOTE.to_string(),
+            (count - TRACE_DEPENDENCY_LIMIT).to_string(),
+        ));
+    }
+}
+
+impl TraceDependencies<'_> {
+    fn append(self, notes: &mut Vec<(String, String)>) {
+        let threads = match self {
+            Self::Answer(answer) => answer.thread_set(),
+            Self::Threads(threads) => threads,
+            Self::Failure(threads) => {
+                append_dependency_notes(notes, threads.len(), threads.iter());
+                return;
+            }
+            Self::None => return,
+        };
+        if !threads.is_empty() {
+            append_dependency_notes(notes, threads.len(), threads.iter().map(|t| t.thread()));
+        }
+    }
 }
 
 /// The [`TraceEvent::notes`] key under which the kernel reports a CAPABILITY
@@ -674,6 +741,12 @@ pub const BINDINGS_THREAD: &str = "urn:kernel:bindings";
 pub trait Tracer: Send + Sync {
     /// Record one resolved invocation.
     fn record(&self, event: TraceEvent);
+
+    /// Whether to include recorded dependency names in this resolution's spans.
+    /// Defaults to `false`. A tracer should answer consistently for a resolution.
+    fn wants_dependencies(&self) -> bool {
+        false
+    }
 }
 
 /// The tracer behind [`TraceScope::delegated`].
@@ -684,6 +757,10 @@ struct Delegated {
 }
 
 impl Tracer for Delegated {
+    fn wants_dependencies(&self) -> bool {
+        self.inner.wants_dependencies()
+    }
+
     fn record(&self, mut event: TraceEvent) {
         if event.parent == self.parent {
             event.notes.extend(self.notes.iter().cloned());
@@ -743,6 +820,18 @@ impl TraceScope {
 
     fn record(&self, event: TraceEvent) {
         self.tracer.record(event);
+    }
+
+    fn record_local(&self, verb: Verb, mut event: TraceEvent) {
+        let verb = match verb {
+            Verb::Source => "source",
+            Verb::Sink => "sink",
+            Verb::Exists => "exists",
+            Verb::Delete => "delete",
+            Verb::Meta => "meta",
+        };
+        event.notes.push((VERB_NOTE.to_string(), verb.to_string()));
+        self.record(event);
     }
 }
 
@@ -3961,7 +4050,7 @@ impl Kernel {
         };
         if self.cache.has_failures() {
             if let Some(cached) = self.cache.get_failure(key, started, incoming, admit) {
-                if trace.is_some() {
+                if let Some(recording) = trace {
                     let mut notes = vec![
                         (FAILED_NOTE.to_string(), cached.error.kind().to_string()),
                         (
@@ -3971,7 +4060,16 @@ impl Kernel {
                     ];
                     notes.extend(hit.provenance());
                     self.trace_record(
-                        trace, request, capability, span, parent, started, true, notes, scope,
+                        recording,
+                        request,
+                        capability,
+                        span,
+                        parent,
+                        started,
+                        true,
+                        notes,
+                        scope,
+                        TraceDependencies::Failure(&cached.threads),
                     );
                 }
                 self.record_resolution(request, started, Outcome::Cached, credited(cached.row));
@@ -4005,17 +4103,20 @@ impl Kernel {
                 .memory_budget()
                 .cloned()
         });
-        self.trace_record(
-            trace,
-            request,
-            capability,
-            span,
-            parent,
-            started,
-            true,
-            hit.provenance(),
-            scope,
-        );
+        if let Some(recording) = trace {
+            self.trace_record(
+                recording,
+                request,
+                capability,
+                span,
+                parent,
+                started,
+                true,
+                hit.provenance(),
+                scope,
+                TraceDependencies::Answer(&cached),
+            );
+        }
         self.record_resolution(request, started, Outcome::Cached, credited(stored_row));
         Some(Ok(cached))
     }
@@ -4050,7 +4151,9 @@ impl Kernel {
 
     /// What a failed invocation depended on ([`Invocation::failure_dependencies`]),
     /// with the failure cached when its endpoint stated an expiry and `key` is given (a
-    /// cacheable verb): its expiry is then the time it is served until.
+    /// cacheable verb): its expiry is then the time it is served until. Return the
+    /// stored set separately for tracing, without changing the dependencies reported
+    /// to the issuing invocation.
     #[inline(never)]
     fn failed_dependencies(
         &self,
@@ -4059,14 +4162,14 @@ impl Kernel {
         error: &Error,
         taken: crate::cache::CutSnapshot,
         incoming: Option<&Provenance>,
-    ) -> Dependencies {
+    ) -> (Dependencies, Option<BTreeSet<Thread>>) {
         let request = invocation.request;
         let mut depended = invocation.failure_dependencies(&request.target);
-        if let Some((key, row)) = key {
+        let cached = if let Some((key, row)) = key {
             let stated = invocation
                 .stated_failure_expiry()
                 .map(|until| self.on_kernel_clock(until, invocation.scope().now()));
-            depended.failure_until = self.cache_failure(
+            self.cache_failure(
                 key,
                 request,
                 error,
@@ -4080,16 +4183,20 @@ impl Kernel {
                     clean: depended.clean,
                 },
                 row,
-            );
-        }
-        if let Some(until) = depended.failure_until {
+            )
+        } else {
+            None
+        };
+        let stored_threads = cached.map(|(until, threads)| {
+            depended.failure_until = Some(until);
             depended.expiry = Expiry::At(until);
-        }
-        depended
+            threads
+        });
+        (depended, stored_threads)
     }
 
     /// Store a failure its endpoint answered with a stated expiry (ledger #2657), and
-    /// say until when — `None` when it is not cached, which is every failure but one
+    /// return its deadline and stored set. Returns `None` for every failure but one
     /// that: stated an expiry; is not a denial or a miss; was answered on a kernel with
     /// a clock, before its expiry; depended on nothing volatile; and was not raced by a
     /// cut. The expiry is clamped to `now + failure_ceiling` and met with what the
@@ -4106,7 +4213,7 @@ impl Kernel {
         incoming: Option<&Provenance>,
         depth: crate::cache::DepthFacts,
         row: u32,
-    ) -> Option<Time> {
+    ) -> Option<(Time, BTreeSet<Thread>)> {
         let stated = stated?;
         // A denial has no thread to cut; a miss already hangs one; a depth refusal is
         // never cached (B.7): it is answered for the depth it was refused at, and a
@@ -4161,7 +4268,7 @@ impl Kernel {
                 row,
             )
             .ok()?;
-        Some(until)
+        Some((until, threads))
     }
 
     /// The cached failures (ledger #2657) as the `urn:kernel:cache` and
@@ -4364,13 +4471,13 @@ impl Kernel {
         }
     }
 
-    /// Report one resolved invocation into its resolution's [`TraceScope`], if the
-    /// resolution is being traced — tagged with its own `span` and its issuer's
+    /// Report one resolved invocation into its resolution's [`TraceScope`],
+    /// tagged with its own `span` and its issuer's
     /// `parent` span, so the events form a tree.
     #[allow(clippy::too_many_arguments)]
     fn trace_record(
         &self,
-        trace: &Option<TraceScope>,
+        recording: &TraceScope,
         request: &Request,
         capability: &Capability,
         span: Option<u64>,
@@ -4379,15 +4486,16 @@ impl Kernel {
         cache_hit: bool,
         mut notes: Vec<(String, String)>,
         scope: &Scope,
+        dependencies: TraceDependencies<'_>,
     ) {
-        let Some(recording) = trace else {
-            return;
-        };
         // The chain is disclosed on every event of a non-empty-chain resolution;
         // rendered here, inside the tracing gate, so an untraced issue never pays
         // for the string.
         notes.extend(scope_notes(scope));
-        recording.record(TraceEvent {
+        if recording.tracer.wants_dependencies() {
+            dependencies.append(&mut notes);
+        }
+        let event = TraceEvent {
             target: request.target.as_str().to_string(),
             thread: thread_label(),
             started,
@@ -4400,7 +4508,8 @@ impl Kernel {
             // hot path.
             capability: capability.scopes().map(|s| s.iter().cloned().collect()),
             notes,
-        });
+        };
+        recording.record_local(request.verb, event);
     }
 
     /// Report a CAPABILITY DENIAL into the resolution's [`TraceScope`] — the
@@ -4444,7 +4553,7 @@ impl Kernel {
         let mut notes = vec![(DENIED_NOTE.to_string(), lacking.to_string())];
         notes.extend(provenance_notes(trace, alias, answered, levels, &[], &[]));
         notes.extend(scope_notes(scope));
-        trace_scope.record(TraceEvent {
+        let event = TraceEvent {
             target: request.target.as_str().to_string(),
             thread: thread_label(),
             // Nothing ran: no start, no end.
@@ -4457,7 +4566,8 @@ impl Kernel {
             // beside the scope named in the note.
             capability: capability.scopes().map(|s| s.iter().cloned().collect()),
             notes,
-        });
+        };
+        trace_scope.record_local(request.verb, event);
     }
 
     /// Report a `Meta` the endpoint answered with [`Endpoint::meta_failure`] (ledger #4079)
@@ -4487,7 +4597,7 @@ impl Kernel {
         let mut notes = vec![(FAILED_NOTE.to_string(), error.kind().to_string())];
         notes.extend(provenance_notes(trace, alias, answered, levels, &[], &[]));
         notes.extend(scope_notes(scope));
-        trace_scope.record(TraceEvent {
+        let event = TraceEvent {
             target: request.target.as_str().to_string(),
             thread: thread_label(),
             started: None,
@@ -4497,7 +4607,8 @@ impl Kernel {
             parent,
             capability: capability.scopes().map(|s| s.iter().cloned().collect()),
             notes,
-        });
+        };
+        trace_scope.record_local(request.verb, event);
     }
 
     /// Report a NESTING-BUDGET refusal into the resolution's [`TraceScope`] — the
@@ -4525,7 +4636,7 @@ impl Kernel {
         let mut notes = vec![(DEPTH_NOTE.to_string(), depth.to_string())];
         notes.extend(alias_notes(alias));
         notes.extend(scope_notes(scope));
-        trace_scope.record(TraceEvent {
+        let event = TraceEvent {
             target: request.target.as_str().to_string(),
             thread: thread_label(),
             // Nothing ran: no start, no end.
@@ -4536,7 +4647,8 @@ impl Kernel {
             parent,
             capability: capability.scopes().map(|s| s.iter().cloned().collect()),
             notes,
-        });
+        };
+        trace_scope.record_local(request.verb, event);
     }
 
     /// Record a resolution that MISSED where the miss is not the whole story: after
@@ -4544,12 +4656,13 @@ impl Kernel {
     /// or inside a non-empty chain (the name may well be bound in the root, and the
     /// chain is why it was not reached). Nothing ran, so — like a denial — no
     /// observer inside an endpoint can ever report it. A plain miss in the empty
-    /// chain records nothing, unchanged.
+    /// chain records nothing, unchanged. Miss spans omit dependency notes so a
+    /// concealed refusal and a miss have the same notes.
     #[allow(clippy::too_many_arguments)]
     fn trace_miss(
         &self,
         trace: &Option<TraceScope>,
-        target: &Iri,
+        (target, verb): (&Iri, Verb),
         capability: &Capability,
         span: Option<u64>,
         parent: Option<u64>,
@@ -4570,7 +4683,7 @@ impl Kernel {
         if !scope.is_empty() {
             notes.push((SCOPE_MISS_NOTE.to_string(), target.as_str().to_string()));
         }
-        trace_scope.record(TraceEvent {
+        let event = TraceEvent {
             target: target.as_str().to_string(),
             thread: thread_label(),
             started: None,
@@ -4580,7 +4693,8 @@ impl Kernel {
             parent,
             capability: capability.scopes().map(|s| s.iter().cloned().collect()),
             notes,
-        });
+        };
+        trace_scope.record_local(verb, event);
     }
 
     /// Record a resolution that landed on a LIMITER: the request is about to be
@@ -4611,7 +4725,7 @@ impl Kernel {
         )];
         notes.extend(provenance_notes(trace, alias, answered, levels, &[], &[]));
         notes.extend(scope_notes(scope));
-        trace_scope.record(TraceEvent {
+        let event = TraceEvent {
             target: request.target.as_str().to_string(),
             thread: thread_label(),
             started: None,
@@ -4621,7 +4735,8 @@ impl Kernel {
             parent,
             capability: capability.scopes().map(|s| s.iter().cloned().collect()),
             notes,
-        });
+        };
+        trace_scope.record_local(request.verb, event);
     }
 
     /// The denial message for an unmet capability floor. When the target arrived
@@ -5400,14 +5515,14 @@ impl Kernel {
         // operation issues no sub-requests), so a denial, which `issue_kernel`
         // records itself, takes exactly one span as before. Still absent from the
         // constraint window: these are introspection, not throughput.
-        let record = |cache_hit: bool, mut notes: Vec<(String, String)>| {
-            if trace.is_some() {
+        let record = |cache_hit: bool, mut notes: Vec<(String, String)>, dependencies| {
+            if let Some(recording) = &trace {
                 let mut all = alias_notes(alias.as_ref());
                 all.extend(defaulted_note(&defaulted));
                 all.append(&mut notes);
-                let span = trace.as_ref().map(TraceScope::next_span);
+                let span = Some(recording.next_span());
                 self.trace_record(
-                    &trace,
+                    recording,
                     &request,
                     capability,
                     span,
@@ -5416,6 +5531,7 @@ impl Kernel {
                     cache_hit,
                     all,
                     event_chain,
+                    dependencies,
                 );
             }
         };
@@ -5425,7 +5541,7 @@ impl Kernel {
                 self.cache
                     .get_answer(&key, started, buffer, incoming.as_ref(), &mut miss)
             {
-                record(true, Vec::new());
+                record(true, Vec::new(), TraceDependencies::Answer(&cached));
                 return Ok(cached);
             }
         }
@@ -5438,6 +5554,7 @@ impl Kernel {
                     record(
                         false,
                         vec![(FAILED_NOTE.to_string(), error.kind().to_string())],
+                        TraceDependencies::None,
                     );
                     return Err(error);
                 }
@@ -5499,7 +5616,11 @@ impl Kernel {
         } else {
             vec![(UNCACHED_NOTE.to_string(), why.to_string())]
         };
-        record(false, notes);
+        record(
+            false,
+            notes,
+            TraceDependencies::Threads(representation.thread_set()),
+        );
         Ok(Answer::Body(representation))
     }
 
@@ -6001,7 +6122,7 @@ impl Kernel {
                     let mut notes = vec![(SEALED_NOTE.to_string(), message.clone())];
                     notes.extend(alias_notes(alias.as_ref()));
                     notes.extend(scope_notes(&scope));
-                    recording.record(TraceEvent {
+                    let event = TraceEvent {
                         target: request.target.as_str().to_string(),
                         thread: thread_label(),
                         started: None,
@@ -6011,7 +6132,8 @@ impl Kernel {
                         parent,
                         capability: capability.scopes().map(|s| s.iter().cloned().collect()),
                         notes,
-                    });
+                    };
+                    recording.record_local(request.verb, event);
                 }
                 return Err(Error::Endpoint(message));
             }
@@ -6032,7 +6154,7 @@ impl Kernel {
                 }
                 self.trace_miss(
                     &trace,
-                    &request.target,
+                    (&request.target, request.verb),
                     capability,
                     span,
                     parent,
@@ -6202,7 +6324,15 @@ impl Kernel {
             } else {
                 alias
             };
-            self.trace_miss(&trace, target, capability, span, parent, hop, &scope);
+            self.trace_miss(
+                &trace,
+                (target, request.verb),
+                capability,
+                span,
+                parent,
+                hop,
+                &scope,
+            );
             return Err(Error::Unresolved(target.clone()));
         }
         // What the cache-status probe will prefill this name with, so it keys the next
@@ -6572,11 +6702,13 @@ impl Kernel {
             why.deps = invocation.take_volatile_dependencies();
             why.upstream = upstream == Expiry::Always;
         }
-        let mut trace_notes = invocation.take_trace_notes();
-        // The rewrite and the answering space are provenance of the invocation,
-        // so they lead the endpoint's own notes rather than being appended after.
-        let mut notes = provenance_notes(trace, alias, answered, levels, defaulted, collected);
-        notes.append(&mut trace_notes);
+        let mut notes = Vec::new();
+        if trace.is_some() {
+            // The rewrite and the answering space lead the endpoint's own notes.
+            // No tracer means no notes to drain and no reason to take their lock.
+            notes = provenance_notes(trace, alias, answered, levels, defaulted, collected);
+            notes.append(&mut invocation.take_trace_notes());
+        }
         // ★ AN OPEN-ENDED BODY ENDS AT THE RUN'S DEADLINE (ledger #2237). A one-shot
         // stream read past `not_after` ends with `OverBudget` at the first chunk that
         // arrives late, never as a clean end: a live feed with no deadline would
@@ -6646,7 +6778,7 @@ impl Kernel {
             &[String],
         ),
     ) -> Error {
-        let depended = self.failed_dependencies(
+        let (depended, stored_threads) = self.failed_dependencies(
             invocation,
             cacheable_verb.then_some((key, row)),
             &error,
@@ -6654,9 +6786,6 @@ impl Kernel {
             incoming,
         );
         let cached_until = depended.failure_until;
-        if let Some(failed) = failed {
-            *failed = depended;
-        }
         // Facts the endpoint noted before it failed, and why the failure was not cached.
         let mut trace_notes = Vec::new();
         let live_clock = cacheable_verb && invocation.read_live_clock();
@@ -6676,7 +6805,7 @@ impl Kernel {
                 why,
             );
         }
-        if trace.is_some() {
+        if let Some(recording) = trace {
             let mut notes = vec![(FAILED_NOTE.to_string(), error.kind().to_string())];
             notes.append(&mut trace_notes);
             if let Some(until) = cached_until {
@@ -6699,8 +6828,20 @@ impl Kernel {
             ));
             notes.append(&mut invocation.take_trace_notes());
             self.trace_record(
-                trace, request, capability, span, parent, started, false, notes, scope,
+                recording,
+                request,
+                capability,
+                span,
+                parent,
+                started,
+                false,
+                notes,
+                scope,
+                TraceDependencies::Failure(stored_threads.as_ref().unwrap_or(&depended.threads)),
             );
+        }
+        if let Some(failed) = failed {
+            *failed = depended;
         }
         // ★ A WRITE THAT RAN AND FAILED CUTS BY DEFAULT (ledger #1105). The
         // endpoint was entered, so it may have changed state before it
@@ -6854,17 +6995,20 @@ impl Kernel {
         }
 
         // Computed (not served from cache) — record after the invocation completes.
-        self.trace_record(
-            &trace,
-            &request,
-            capability,
-            span,
-            parent,
-            started,
-            false,
-            trace_notes,
-            &scope,
-        );
+        if let Some(recording) = &trace {
+            self.trace_record(
+                recording,
+                &request,
+                capability,
+                span,
+                parent,
+                started,
+                false,
+                trace_notes,
+                &scope,
+                TraceDependencies::Threads(representation.thread_set()),
+            );
+        }
         self.record_resolution(&request, started, Outcome::Computed, tally);
 
         // A mutating verb normally invalidates its target: cut the thread named
@@ -13029,7 +13173,10 @@ mod tests {
         // which scope was missing, and the authority it was missing from.
         assert_eq!(
             event.notes,
-            vec![(DENIED_NOTE.to_string(), "urn:cap:demo:read".to_string())],
+            vec![
+                (DENIED_NOTE.to_string(), "urn:cap:demo:read".to_string()),
+                (VERB_NOTE.to_string(), "source".to_string()),
+            ],
         );
         assert_eq!(
             event.capability,
@@ -13048,9 +13195,7 @@ mod tests {
     #[test]
     fn a_denied_kernel_builtin_reports_the_refusal_too() {
         // A denied `urn:kernel:cut` is the same kind of security fact as a denied
-        // endpoint. Note the deliberate asymmetry documented at `issue_kernel`: a
-        // SUCCESSFUL builtin records nothing, so the denial is the only event this
-        // namespace ever produces.
+        // endpoint. The refusal is recorded once, without entering the operation.
         let kernel = Kernel::new(Arc::new(EndpointSpace::new()));
         let narrow = Capability::root().attenuate(["urn:cap:other".to_string()]);
         let rec = Rec::new();
@@ -13067,7 +13212,10 @@ mod tests {
         assert_eq!(events[0].target, "urn:kernel:cut");
         assert_eq!(
             events[0].notes,
-            vec![(DENIED_NOTE.to_string(), "urn:cap:kernel:cut".to_string())],
+            vec![
+                (DENIED_NOTE.to_string(), "urn:cap:kernel:cut".to_string()),
+                (VERB_NOTE.to_string(), "sink".to_string()),
+            ],
         );
         assert!(events[0].started.is_none() && events[0].ended.is_none());
     }
@@ -13102,12 +13250,15 @@ mod tests {
         assert_eq!(denials.len(), 1, "exactly the refused hop: {events:?}");
         assert_eq!(
             denials[0].notes,
-            vec![(DENIED_NOTE.to_string(), "urn:cap:demo:read".to_string())],
+            vec![
+                (DENIED_NOTE.to_string(), "urn:cap:demo:read".to_string()),
+                (VERB_NOTE.to_string(), "source".to_string()),
+            ],
         );
         // The permitted hop ran, so it is the one with a span the tree can hang
         // off and no denial note.
         assert_eq!(invokes.load(Ordering::SeqCst), 1);
-        assert!(events[0].notes.is_empty(), "{:?}", events[0]);
+        assert_eq!(events[0].notes, [(VERB_NOTE.into(), "source".into())]);
     }
 
     #[test]
@@ -13261,6 +13412,7 @@ mod tests {
                 ("model".to_string(), "llama3.2:3b".to_string()),
                 ("provider".to_string(), "ollama".to_string()),
                 (UNCACHED_NOTE.to_string(), "declared".to_string()),
+                (VERB_NOTE.to_string(), "source".to_string()),
             ]
         );
 
@@ -14901,14 +15053,20 @@ mod tests {
             assert_eq!(ran.parent, span.checked_sub(1), "{ran:?}");
             assert_eq!(
                 ran.notes,
-                vec![(FAILED_NOTE.to_string(), "depth-exceeded".to_string())]
+                vec![
+                    (FAILED_NOTE.to_string(), "depth-exceeded".to_string()),
+                    (VERB_NOTE.to_string(), "source".to_string()),
+                ]
             );
         }
         let refusal = events.iter().find(|e| e.span == 4).expect("the refusal");
         assert_eq!(refusal.target, "urn:self");
         assert_eq!(
             refusal.notes,
-            vec![(DEPTH_NOTE.to_string(), "4".to_string())]
+            vec![
+                (DEPTH_NOTE.to_string(), "4".to_string()),
+                (VERB_NOTE.to_string(), "source".to_string()),
+            ]
         );
         assert!(refusal.started.is_none() && refusal.ended.is_none());
         assert!(!refusal.cache_hit);

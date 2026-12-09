@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use futures::executor::block_on;
 use ikigai_core::{
     AsyncFnEndpoint, Capability, Description, EndpointSpace, Error, Exact, FnEndpoint, GrantError,
-    Iri, Kernel, ReprType, Representation, Request, TraceEvent, Tracer, Verb, GRANTED_FOR_NOTE,
-    GRANTED_NOTE,
+    Iri, Kernel, ReprType, Representation, Request, TraceEvent, Tracer, Verb, DEPENDS_ON_NOTE,
+    GRANTED_FOR_NOTE, GRANTED_NOTE,
 };
 
 const DASH_READ: &str = "urn:cap:dash:read";
@@ -240,6 +240,10 @@ fn a_delegated_answer_is_never_served_under_a_different_delegation() {
 
 struct Collect(Mutex<Vec<TraceEvent>>);
 impl Tracer for Collect {
+    fn wants_dependencies(&self) -> bool {
+        true
+    }
+
     fn record(&self, event: TraceEvent) {
         self.0.lock().unwrap().push(event);
     }
@@ -265,6 +269,9 @@ fn the_trace_names_the_delegation_and_whose_authority_it_served() {
     assert!(file
         .notes
         .contains(&(GRANTED_FOR_NOTE.to_string(), DASH_READ.to_string())));
+    assert!(file
+        .notes
+        .contains(&(DEPENDS_ON_NOTE.to_string(), "urn:file:prices".to_string())));
     // The dashboard's own event ran under its caller's authority and is no delegation.
     let dash = events
         .iter()

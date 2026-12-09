@@ -9,6 +9,7 @@ members = ["crates/*"]
 # compiles changes: `MemoryContentStore::put` and `put_replay` are read by root alone, and so is a
 # hold under a capability naming no principal. A door holding a caller's content moves to
 # `put_for` or `put_replay_for`, under a capability that names the caller.
+# 0.5.11: verb and opt-in dependency trace notes (ledger #4773). Additive.
 # 0.5.7: clean reuse ON by default (ledger #4598): a clean cached answer is served at any depth within
 # the budget; `with_clean_reuse(false)` keeps the old rule. A default change, no API change.
 # 0.5.6: Source append-only contract in Meta and the catalog (ledger #4589); a thread-set union is

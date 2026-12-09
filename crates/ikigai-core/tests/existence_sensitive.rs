@@ -18,7 +18,8 @@ use futures::executor::block_on;
 use ikigai_core::{
     ActionSpec, ArgRef, AsyncFnEndpoint, Capability, Confine, Description, EndpointSpace, Error,
     Exact, Fallback, FnEndpoint, Iri, Kernel, MetaRenderer, ReprType, Representation, Request,
-    Result, Space, TraceEvent, Tracer, UriTemplate, Verb, DENIED_NOTE,
+    Result, Space, Threaded, TraceEvent, Tracer, UriTemplate, Verb, DENIED_NOTE, DEPENDS_ON_NOTE,
+    VERB_NOTE,
 };
 
 /// The grant the governor state face requires.
@@ -118,6 +119,10 @@ fn assert_answers_as_missing(hidden: &Error, missing: &Error) {
 struct Collect(Mutex<Vec<TraceEvent>>);
 
 impl Tracer for Collect {
+    fn wants_dependencies(&self) -> bool {
+        true
+    }
+
     fn record(&self, event: TraceEvent) {
         self.0.lock().unwrap().push(event);
     }
@@ -199,13 +204,17 @@ fn a_hidden_refusal_traces_as_a_plain_miss_does_nothing() {
 #[test]
 fn inside_a_chain_a_hidden_refusal_traces_note_for_note_as_a_miss() {
     let calls = Arc::new(AtomicU32::new(0));
-    let corridor: Arc<dyn Space> =
-        Arc::new(EndpointSpace::new().bind(Exact::new(HIDDEN), governor(sensitive(), &calls)));
+    let corridor: Arc<dyn Space> = Arc::new(Threaded::new(
+        Arc::new(EndpointSpace::new().bind(Exact::new(HIDDEN), governor(sensitive(), &calls))),
+        "urn:t:roots",
+    ));
     let probe = AsyncFnEndpoint::new("probe", |inv| {
         Box::pin(async move {
-            let hidden = inv.source(&iri(HIDDEN)).await.unwrap_err();
-            let missing = inv.source(&iri(MISSING)).await.unwrap_err();
-            assert_answers_as_missing(&hidden, &missing);
+            for verb in [Verb::Source, Verb::Exists] {
+                let hidden = inv.issue(request(verb, HIDDEN)).await.unwrap_err();
+                let missing = inv.issue(request(verb, MISSING)).await.unwrap_err();
+                assert_answers_as_missing(&hidden, &missing);
+            }
             Ok(Representation::new(
                 ReprType::new("text/plain"),
                 b"ok".to_vec(),
@@ -223,26 +232,33 @@ fn inside_a_chain_a_hidden_refusal_traces_note_for_note_as_a_miss() {
     let events = Arc::new(Collect::default());
     block_on(kernel.issue_traced(source("urn:probe"), &nobody(), events.clone())).unwrap();
     let events = events.0.lock().unwrap();
-    let of = |target: &str| {
-        events
+    let of = |target: &'static str| events.iter().filter(move |e| e.target == target);
+    assert_eq!(of(HIDDEN).count(), 2);
+    assert_eq!(of(MISSING).count(), 2);
+    for ((hidden, missing), verb) in of(HIDDEN).zip(of(MISSING)).zip(["source", "exists"]) {
+        let renamed: Vec<_> = missing
+            .notes
             .iter()
-            .find(|e| e.target == target)
-            .unwrap_or_else(|| panic!("{target} is traced: {events:?}"))
-            .clone()
-    };
-    let (hidden, missing) = (of(HIDDEN), of(MISSING));
-    let renamed: Vec<(String, String)> = missing
-        .notes
-        .iter()
-        .map(|(k, v)| (k.clone(), v.replace(MISSING, HIDDEN)))
-        .collect();
-    assert_eq!(hidden.notes, renamed);
-    assert!(!hidden.notes.iter().any(|(k, _)| k == DENIED_NOTE));
-    assert_eq!(
-        (hidden.started, hidden.ended, hidden.cache_hit),
-        (missing.started, missing.ended, missing.cache_hit)
-    );
-    assert_eq!(hidden.capability, missing.capability);
+            .map(|(k, v)| (k.clone(), v.replace(MISSING, HIDDEN)))
+            .collect();
+        assert_eq!(hidden.notes, renamed);
+        assert!(!missing.notes.iter().any(|(k, _)| k == DEPENDS_ON_NOTE));
+        assert_eq!(
+            missing
+                .notes
+                .iter()
+                .filter(|(k, _)| k == VERB_NOTE)
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>(),
+            [verb],
+        );
+        assert!(!hidden.notes.iter().any(|(k, _)| k == DENIED_NOTE));
+        assert_eq!(
+            (hidden.started, hidden.ended, hidden.cache_hit),
+            (missing.started, missing.ended, missing.cache_hit)
+        );
+        assert_eq!(hidden.capability, missing.capability);
+    }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 

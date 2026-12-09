@@ -1833,15 +1833,24 @@ impl<'a> Invocation<'a> {
     /// noting the redirect hops it followed. A no-op unless this resolution is
     /// being traced, so it is free on the hot path; notes land on the
     /// [`TraceEvent`](crate::TraceEvent) the kernel records for this node.
+    /// The kernel reserves `verb`, `depends-on`, and `depends-on-more`; these
+    /// keys are ignored here.
     pub fn trace_note(&self, key: impl Into<String>, value: impl Into<String>) {
         if self.trace.is_none() {
+            return;
+        }
+        let key = key.into();
+        if matches!(
+            key.as_str(),
+            crate::VERB_NOTE | crate::DEPENDS_ON_NOTE | crate::DEPENDS_ON_MORE_NOTE
+        ) {
             return;
         }
         self.recorded
             .trace_notes
             .lock()
             .expect("trace notes lock")
-            .push((key.into(), value.into()));
+            .push((key, value.into()));
     }
 
     /// Drain the notes recorded during this invocation (kernel-side, at
