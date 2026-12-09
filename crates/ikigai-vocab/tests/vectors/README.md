@@ -264,6 +264,14 @@ other name is one `given-twice`; an undeclared name is reported once however oft
 still refuses a repeated declared one; an envelope checks its fields when the call proposes any,
 its carrier otherwise, and both at once is `envelope`.
 
+A case may also carry `capability`, the scopes the caller holds (ledger #4814). The row then
+repeats it and adds one violation per scope a GIVEN input's `requires` names that the caller lacks:
+`kind` `capability`, `path` `input:{name}`, after the shape violations. It is authority, not shape,
+so `ActionSpec::check` never reports it; a face that mirrors `urn:kernel:validate` writes it as
+the kernel does, `the capability does not grant `{scope}`, which the input `{name}` requires`,
+with `sh:resultPath` the input's node and no constraint component. The action's own `requires`
+(a violation with no path) is not in these vectors. Rows without `capability` are unchanged.
+
 ## Adding a case
 
 Edit `validation_cases.json`, then regenerate and commit both files.

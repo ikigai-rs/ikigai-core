@@ -326,7 +326,7 @@ ik:sourceAppendOnly a rdf:Property ;
 ik:requires a rdf:Property ;
     rdfs:range rdfs:Resource ;
     rdfs:label "requires" ;
-    rdfs:comment "A capability scope the subject requires to be invoked — an endpoint, one of its ik:Action nodes, or an ik:Process (the union over its steps, which the plan validator checks before any step runs). A capability IRI such as urn:cap:personal:calendar:write, or the wildcard form urn:cap:net:* (\"holds some grant under this prefix\"). Declared = enforced: the kernel refuses a dispatch whose capability does not satisfy it (ikigai-core 0.1.49+), selection projects a capability-scoped catalog from it, and urn:kernel:validate pre-flights against it — one predicate, three uses. A legacy descriptive label (\"cap:net\") is still emitted, as a literal; it joins nothing." .
+    rdfs:comment "A capability scope the subject requires to be invoked — an endpoint, one of its ik:Action nodes, or an ik:Process (the union over its steps, which the plan validator checks before any step runs). A capability IRI such as urn:cap:personal:calendar:write, or the wildcard form urn:cap:net:* (\"holds some grant under this prefix\"). On an input node, a scope added when that input is given (ikigai-core 0.5.11, ledger #4814): the kernel refuses a call that gives the input without it, and urn:kernel:validate and urn:kernel:actions say so. Declared = enforced: the kernel refuses a dispatch whose capability does not satisfy it (ikigai-core 0.1.49+), selection projects a capability-scoped catalog from it, and urn:kernel:validate pre-flights against it — one predicate, three uses. A legacy descriptive label (\"cap:net\") is still emitted, as a literal; it joins nothing." .
 
 ik:mayFail a rdf:Property ;
     rdfs:range ik:FailureClass ;
@@ -394,7 +394,6 @@ ik:Failure a rdfs:Class ;
     rdfs:comment "One error a request failed with, as its Turtle face writes it (ikigai_core::Error::to_turtle): its kind, its failure class, its displayed sentence, and its numbers as typed counts. A description, not an encoding: the error's JSON face is the one a client reads it back from (ledger #3386)." .
 
 ik:failureKind a rdf:Property ;
-    rdfs:domain ik:Failure ;
     rdfs:range xsd:string ;
     rdfs:label "failureKind" ;
     rdfs:comment "The error's kind as one stable lowercase word (ikigai_core::Error::kind), for example gave-up, unavailable or denied. It carries nothing from the error's payload." .
@@ -729,7 +728,13 @@ ik:bindingValue a rdf:Property ;
 ik:lacks a rdf:Property ;
     rdfs:range rdfs:Resource ;
     rdfs:label "lacks" ;
-    rdfs:comment "A capability scope the subject requires (one of its ik:requires) that the capability it was asked for does not satisfy — on an ik:DryRun, a scope a real request would be Denied for before the endpoint is entered. Every lacking scope is listed, where a refusal names only the first. Satisfaction is the kernel's own predicate: a plain scope held exactly, a wildcard scope by any grant under its prefix." .
+    rdfs:comment "A capability scope the subject requires (one of its ik:requires) that the capability it was asked for does not satisfy — on an ik:DryRun, a scope a real request would be Denied for before the endpoint is entered; on an input node in a urn:kernel:actions manifold, a scope that input adds (its ik:requires) which the asking capability does not satisfy, so the input is unavailable to it (ik:unavailableInput; ikigai-core 0.5.11, ledger #4814). Every lacking scope is listed, where a refusal names only the first. Satisfaction is the kernel's own predicate: a plain scope held exactly, a wildcard scope by any grant under its prefix." .
+
+ik:unavailableInput a rdf:Property ;
+    rdfs:domain ik:ActionMatch ;
+    rdfs:range rdfs:Resource ;
+    rdfs:label "unavailableInput" ;
+    rdfs:comment "On an ik:ActionMatch in urn:kernel:actions: an input of the matched contract (its input node, under the ik:contract IRI) that the asking capability may not use, because the input adds a scope (ik:requires on the input node) the capability lacks; that node says which, with ik:lacks. The action is still offered, since its own ik:requires are satisfied, and the input is not hidden: the contract IRI does not depend on who asks. Absent for a capability that holds every input's scopes, so its manifold is what it was before the term existed. A text or JSON rendering says it in words (\"needs urn:cap:email:attach\"), never by position or style alone (ikigai-core 0.5.11, ledger #4814)." .
 
 ik:rewrote a rdf:Property ;
     rdfs:domain ik:DryRun ;
@@ -756,16 +761,14 @@ ik:GoldenThread a rdfs:Class ;
     rdfs:comment "A golden thread: a name cached representations hang from, so that cutting it — a write to the resource it names, a filesystem watcher, urn:kernel:cut — makes every entry hanging from it stale at once. Named urn:ikigai:thread:{name}; ik:threadName carries the name itself and ik:cutCount how often it has been cut." .
 
 ik:resolvedFrom a rdf:Property ;
-    rdfs:domain ik:CacheEntry ;
     rdfs:range rdfs:Resource ;
     rdfs:label "resolvedFrom" ;
-    rdfs:comment "The name an ik:CacheEntry was resolved from — the canonical target, after every rewrite, which is also the name of the golden thread a write to it cuts." .
+    rdfs:comment "The name an ik:CacheEntry, ik:UncachedEntry or ik:CachedFailure was resolved from — the canonical target, after every rewrite, which is also the name of the golden thread a write to it cuts." .
 
 ik:entryState a rdf:Property ;
-    rdfs:domain ik:CacheEntry ;
     rdfs:range xsd:string ;
     rdfs:label "entryState" ;
-    rdfs:comment "Whether a read would be served from an ik:CacheEntry right now: \"live\"; \"cut\" (a thread it hangs from was cut since it was stored); or \"expired\" (its deadline passed). A cut is lazy, so a stale entry stays resident until a read evicts it, and the graph states it rather than hiding it. An expired entry that carries an origin validator is not evicted by a read but offered to its endpoint for revalidation, and stays until that read refreshes or replaces it (ikigai-core, ledger #2534)." .
+    rdfs:comment "Whether a read would be served from an ik:CacheEntry or ik:CachedFailure right now: \"live\"; \"cut\" (a thread it hangs from was cut since it was stored); or \"expired\" (its deadline passed). A cut is lazy, so a stale entry stays resident until a read evicts it, and the graph states it rather than hiding it. An expired entry that carries an origin validator is not evicted by a read but offered to its endpoint for revalidation, and stays until that read refreshes or replaces it (ikigai-core, ledger #2534)." .
 
 ik:traceState a rdf:Property ;
     rdfs:range xsd:string ;
@@ -1014,6 +1017,40 @@ ik:count a rdf:Property ;
     rdfs:range xsd:nonNegativeInteger ;
     rdfs:label "count" ;
     rdfs:comment "How many times something was counted. On an ik:notStored reason: how many of the row's computed answers were not stored for that reason." .
+
+# ---- the live log and cached failure footer of urn:kernel:uncached ----
+
+ik:UncachedEntry a rdfs:Class ;
+    rdfs:label "UncachedEntry" ;
+    rdfs:comment "A remembered request and chain in urn:kernel:uncached. It names the resolved resource, the count of uncached computations while remembered, and the latest reason. Order 1 is the most recent. The log forgets its oldest row at capacity." .
+
+ik:uncachedReason a rdf:Property ;
+    rdfs:domain ik:UncachedEntry ;
+    rdfs:range xsd:string ;
+    rdfs:label "uncachedReason" ;
+    rdfs:comment "The latest reason the computation was not cached, exactly as the text readout states it, including any named dependencies and other details." .
+
+ik:uncachedDependency a rdf:Property ;
+    rdfs:domain ik:UncachedEntry ;
+    rdfs:range rdfs:Resource ;
+    rdfs:label "uncachedDependency" ;
+    rdfs:comment "A dependency named in ik:uncachedReason, including a volatile, denied, failed or one-shot sub-request." .
+
+ik:omittedDependencyCount a rdf:Property ;
+    rdfs:domain ik:UncachedEntry ;
+    rdfs:range xsd:nonNegativeInteger ;
+    rdfs:label "omittedDependencyCount" ;
+    rdfs:comment "How many further dependency occurrences the reason counted but did not name. Absent when the reason did not omit any." .
+
+ik:CachedFailure a rdfs:Class ;
+    rdfs:label "CachedFailure" ;
+    rdfs:comment "One row of the cached failure footer of urn:kernel:uncached. It names the resolved resource, failure kind, entry state and deadline. Order 1 has the earliest deadline." .
+
+ik:cachedUntilMillis a rdf:Property ;
+    rdfs:domain ik:CachedFailure ;
+    rdfs:range xsd:nonNegativeInteger ;
+    rdfs:label "cachedUntilMillis" ;
+    rdfs:comment "The deadline up to which the cached failure can be served if its threads have not been cut, in milliseconds on the kernel clock." .
 
 ik:foldedEndpointCount a rdf:Property ;
     rdfs:domain ik:ConstraintTarget ;

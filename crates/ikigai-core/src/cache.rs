@@ -396,6 +396,7 @@ pub(crate) struct CachedFailure {
 /// the IRI that failed, the error it answered, and the time it is served until.
 #[derive(Clone, Debug)]
 pub(crate) struct FailureRow {
+    pub(crate) key: CacheKey,
     pub(crate) target: String,
     pub(crate) error: Error,
     pub(crate) until: Time,
@@ -2281,8 +2282,9 @@ impl ReprCache {
         let state = self.state.lock().expect("cache lock");
         let mut rows: Vec<FailureRow> = state
             .failures
-            .values()
-            .map(|slot| FailureRow {
+            .iter()
+            .map(|(&key, slot)| FailureRow {
+                key,
                 target: slot.target.clone(),
                 error: slot.error.clone(),
                 until: slot.until,

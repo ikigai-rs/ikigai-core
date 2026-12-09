@@ -63,6 +63,95 @@ fn readout(kernel: &Kernel) -> String {
     String::from_utf8(body).unwrap()
 }
 
+const NS: &str = "https://ikigai-rs.dev/ns#";
+
+fn turtle_readout(kernel: &Kernel, target: Option<&str>) -> Vec<oxrdf::Triple> {
+    let mut request = source("urn:kernel:uncached")
+        .with_arg("as", ikigai_core::ArgRef::Inline(b"text/turtle".to_vec()));
+    if let Some(name) = target {
+        request = request.with_arg(
+            "target",
+            ikigai_core::ArgRef::Inline(name.as_bytes().to_vec()),
+        );
+    }
+    let answer = block_on(kernel.issue(request, &Capability::root())).unwrap();
+    assert_eq!(answer.repr_type.media_type, "text/turtle");
+    assert_eq!(answer.expiry, Expiry::Always);
+    oxttl::TurtleParser::new()
+        .for_slice(&answer.bytes)
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn properties(triples: &[oxrdf::Triple], name: &str) -> Vec<oxrdf::Triple> {
+    let iri = format!("{NS}{name}");
+    triples
+        .iter()
+        .filter(|t| t.predicate.as_str() == iri)
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn turtle_mirrors_the_exact_text_rows_and_stays_live() {
+    use oxrdf::{NamedOrBlankNode, Term};
+
+    let kernel = cms_web();
+    why(&kernel, "urn:books:graph");
+    let before = turtle_readout(&kernel, None);
+    why(&kernel, "urn:books:graph");
+    assert_eq!(
+        readout(&kernel),
+        concat!(
+            "uncached (why a computed read was not cached; the last 64, most recent first)\n",
+            "  urn:books:graph       ×2  dependency urn:tags:overlay  [root]\n",
+            "  urn:tags:overlay      ×2  declared  [root]\n",
+        )
+    );
+    let after = turtle_readout(&kernel, None);
+    let rows = properties(&after, "resolvedFrom");
+    assert_eq!(
+        rows,
+        properties(&before, "resolvedFrom"),
+        "stable row identities"
+    );
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|t| matches!(t.subject, NamedOrBlankNode::NamedNode(_))));
+    for (row, (target, reason, order)) in rows.iter().zip([
+        ("urn:books:graph", "dependency urn:tags:overlay", "1"),
+        ("urn:tags:overlay", "declared", "2"),
+    ]) {
+        assert!(matches!(&row.object, Term::NamedNode(n) if n.as_str() == target));
+        for (predicate, expected) in [("count", "2"), ("uncachedReason", reason), ("order", order)]
+        {
+            let facts = properties(&after, predicate);
+            let fact = facts.iter().find(|t| t.subject == row.subject).unwrap();
+            assert!(matches!(&fact.object, Term::Literal(l) if l.value() == expected));
+        }
+    }
+    let deps = properties(&after, "uncachedDependency");
+    assert_eq!(deps.len(), 1);
+    assert_eq!(deps[0].subject, rows[0].subject);
+    assert!(matches!(&deps[0].object, Term::NamedNode(n) if n.as_str() == "urn:tags:overlay"));
+}
+
+#[test]
+fn turtle_and_text_require_the_same_scope() {
+    let kernel = cms_web();
+    let capability = Capability::scoped(["urn:cap:unrelated"]);
+    let refused = |face: &str| {
+        let request = source("urn:kernel:uncached")
+            .with_arg("as", ikigai_core::ArgRef::Inline(face.as_bytes().to_vec()));
+        match block_on(kernel.issue(request, &capability)) {
+            Err(Error::Denied(detail)) => detail,
+            other => panic!("expected the inspect gate, got {other:?}"),
+        }
+    };
+    assert_eq!(refused("text/plain"), refused("text/turtle"));
+}
+
 /// A composite that sources each of `targets`, tolerating failures (a fallback on
 /// a refusal is exactly how a volatile dependency hides), and declares itself
 /// cacheable.
@@ -148,6 +237,7 @@ fn a_read_the_kernel_stores_carries_no_note_and_leaves_the_readout_empty() {
             .bind(Exact::new("urn:ab"), composite(&["urn:a"])),
     ));
     assert_eq!(why(&kernel, "urn:ab"), None);
+    assert!(turtle_readout(&kernel, None).is_empty());
     // Served from the cache: still nothing to say.
     assert_eq!(why(&kernel, "urn:ab"), None);
     assert_eq!(
@@ -234,6 +324,11 @@ fn past_eight_names_the_rest_are_counted_not_dropped() {
              +2 more"
         )
     );
+    let graph = turtle_readout(&kernel, Some("urn:fan"));
+    assert_eq!(properties(&graph, "uncachedDependency").len(), 8);
+    let omitted = properties(&graph, "omittedDependencyCount");
+    assert_eq!(omitted.len(), 1);
+    assert!(matches!(&omitted[0].object, oxrdf::Term::Literal(l) if l.value() == "2"));
 }
 
 #[test]
@@ -349,6 +444,13 @@ fn the_readout_names_the_chain_is_bounded_and_never_records_a_kernel_operation()
     let body = readout(&kernel);
     let rows: Vec<&str> = body.lines().skip(1).collect();
     assert_eq!(rows.len(), 64, "{body}");
+    let graph = turtle_readout(&kernel, None);
+    let targets = properties(&graph, "resolvedFrom");
+    assert_eq!(targets.len(), rows.len());
+    for (target, row) in targets.iter().zip(&rows) {
+        let name = row.split_whitespace().next().unwrap();
+        assert!(matches!(&target.object, oxrdf::Term::NamedNode(n) if n.as_str() == name));
+    }
     assert!(rows[0].trim_start().starts_with("urn:live:69 "), "{body}");
     assert!(rows[63].trim_start().starts_with("urn:live:6 "), "{body}");
     assert!(!body.contains("urn:live:game"), "the oldest row went first");
@@ -413,6 +515,10 @@ fn target_keeps_one_names_rows_as_asked_or_by_its_canonical_name() {
     let aliased = readout_for(&kernel, "urn:old:graph").unwrap();
     assert!(aliased.starts_with("uncached urn:old:graph "), "{aliased}");
     assert!(aliased.contains("dependency urn:tags:overlay"), "{aliased}");
+    let turtle = turtle_readout(&kernel, Some("urn:old:graph"));
+    assert_eq!(turtle, turtle_readout(&kernel, Some("urn:books:graph")));
+    assert_eq!(properties(&turtle, "resolvedFrom").len(), 1);
+    assert!(turtle_readout(&kernel, Some("urn:books:catalog")).is_empty());
 
     // A name never computed uncached says so, for that name.
     assert_eq!(

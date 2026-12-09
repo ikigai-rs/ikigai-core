@@ -62,7 +62,7 @@ pub(crate) fn thread_iri(name: &str) -> String {
 }
 
 /// The `ik:Chain` IRI of a chain fingerprint, as `urn:kernel:topology` names it.
-fn chain_iri(scope: u64) -> String {
+pub(crate) fn chain_iri(scope: u64) -> String {
     match scope {
         0 => "urn:ikigai:chain:root".to_string(),
         fingerprint => format!("urn:ikigai:chain:{fingerprint:016x}"),

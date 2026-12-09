@@ -1324,6 +1324,49 @@
           }
         ]
       }
+    },
+    {
+      "name": "core/argument-requires",
+      "pattern": "urn:core:email:send",
+      "description": {
+        "id": "email-send",
+        "title": "Send",
+        "summary": "Send a message",
+        "verbs": [
+          "Sink",
+          "Meta"
+        ],
+        "inputs": [],
+        "outputs": [
+          "text/plain"
+        ],
+        "actions": [
+          {
+            "verb": "Sink",
+            "requires": [
+              "urn:cap:email:send"
+            ],
+            "inputs": [
+              {
+                "name": "to",
+                "summary": "recipient",
+                "required": true
+              },
+              {
+                "name": "attach",
+                "summary": "a file to attach",
+                "required": false,
+                "requires": [
+                  "urn:cap:email:attach"
+                ]
+              }
+            ],
+            "outputs": [
+              "text/plain"
+            ]
+          }
+        ]
+      }
     }
   ],
   "contracts": [

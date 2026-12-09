@@ -16,11 +16,14 @@
 //! the readout alike.
 
 use std::collections::HashMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
-use crate::iri::Iri;
+use crate::cache::FailureRow;
+use crate::cache_graph::chain_iri;
+use crate::iri::{escape_iri_fragment, Iri};
 use crate::repr::{Time, UncachedReason};
 use crate::request::RequestId;
+use crate::topology::escape_literal;
 
 /// How many sub-request names one reason carries before it counts the rest. A
 /// fan-out over a thousand volatile names would otherwise make a thousand-name note;
@@ -343,12 +346,7 @@ impl UncachedLog {
     /// change to the row grammar cannot make it silently find nothing. The header then
     /// names what was asked, and an empty answer says so for that name.
     pub(crate) fn render(&self, target: Option<&[&str]>) -> String {
-        let mut rows: Vec<&Row> = self
-            .rows
-            .values()
-            .filter(|row| target.is_none_or(|names| names.contains(&row.target.as_str())))
-            .collect();
-        rows.sort_by_key(|row| std::cmp::Reverse(row.tick));
+        let rows = self.rows_for(target);
         let asked = target.and_then(|names| names.first());
         let mut body = match asked {
             None => format!(
@@ -369,11 +367,11 @@ impl UncachedLog {
         }
         let width = rows
             .iter()
-            .map(|row| row.target.chars().count())
+            .map(|(_, row)| row.target.chars().count())
             .max()
             .unwrap_or(0)
             .min(48);
-        for row in rows {
+        for (_, row) in rows {
             let (target, count, scope, reason) = (&row.target, row.count, &row.scope, &row.reason);
             let count = format!("×{count}");
             body.push_str(&format!(
@@ -381,6 +379,94 @@ impl UncachedLog {
             ));
         }
         body
+    }
+
+    fn rows_for(&self, target: Option<&[&str]>) -> Vec<(&(RequestId, u64), &Row)> {
+        let mut rows: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|(_, row)| target.is_none_or(|names| names.contains(&row.target.as_str())))
+            .collect();
+        rows.sort_by_key(|(_, row)| std::cmp::Reverse(row.tick));
+        rows
+    }
+
+    /// The same bounded log snapshot, with stable identities even when a target
+    /// has separate rows for different requests or chains.
+    pub(crate) fn render_turtle(&self, target: Option<&[&str]>) -> String {
+        let mut out = String::from(
+            "@prefix ik: <https://ikigai-rs.dev/ns#> .\n\
+             @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n",
+        );
+        for (index, (&(id, scope), row)) in self.rows_for(target).into_iter().enumerate() {
+            let _ = write!(
+                out,
+                "\n<urn:ikigai:uncached:entry:{id}:{scope:016x}> a ik:UncachedEntry ;\n    \
+                 ik:resolvedFrom <{}> ;\n    ik:count \"{}\"^^xsd:nonNegativeInteger ;\n    \
+                 ik:uncachedReason \"{}\" ;\n    ik:chain <{}> ;\n    ik:order {}",
+                escape_iri_fragment(&row.target),
+                row.count,
+                escape_literal(&row.reason.to_string()),
+                chain_iri(scope),
+                index + 1,
+            );
+            for (_, name) in &row.reason.deps.names {
+                let _ = write!(
+                    out,
+                    " ;\n    ik:uncachedDependency <{}>",
+                    escape_iri_fragment(name.as_str())
+                );
+            }
+            let more = row.reason.deps.more;
+            if more > 0 {
+                let _ = write!(
+                    out,
+                    " ;\n    ik:omittedDependencyCount \"{more}\"^^xsd:nonNegativeInteger"
+                );
+            }
+            out.push_str(" .\n");
+        }
+        out
+    }
+}
+
+/// The same cached failure footer as the text readout. It is not filtered by
+/// `target=`, just as in text.
+pub(crate) fn write_failures_turtle(out: &mut String, mut rows: Vec<FailureRow>) {
+    // The text sorts by expiry and target. Break ties by identity for stable
+    // Turtle bytes, without changing the order that the text face prints.
+    rows.sort_by(|a, b| {
+        let tie = |key: crate::CacheKey| {
+            (
+                *key.request.content_id().as_bytes(),
+                key.scope,
+                key.capability,
+            )
+        };
+        a.until
+            .cmp(&b.until)
+            .then_with(|| a.target.cmp(&b.target))
+            .then_with(|| tie(a.key).cmp(&tie(b.key)))
+    });
+    for (index, row) in rows.into_iter().enumerate() {
+        let mut hash = blake3::Hasher::new();
+        crate::hashing::feed_str(&mut hash, "ikigai.uncached.failure.v0");
+        hash.update(row.key.request.content_id().as_bytes());
+        hash.update(&row.key.scope.to_le_bytes());
+        hash.update(&row.key.capability.to_le_bytes());
+        let id = hash.finalize();
+        let _ = writeln!(
+            out,
+            "\n<urn:ikigai:uncached:failure:{id}> a ik:CachedFailure ;\n    \
+             ik:resolvedFrom <{}> ;\n    ik:entryState \"{}\" ;\n    \
+             ik:cachedUntilMillis \"{}\"^^xsd:nonNegativeInteger ;\n    ik:failureKind \"{}\" ;\n    \
+             ik:order {} .",
+            escape_iri_fragment(&row.target),
+            row.state.word(),
+            row.until.as_millis(),
+            row.error.kind(),
+            index + 1,
+        );
     }
 }
 
