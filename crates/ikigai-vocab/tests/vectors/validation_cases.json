@@ -1431,6 +1431,43 @@
           "y"
         ]
       ]
+    },
+    {
+      "name": "capability/input-requires-lacked",
+      "action": {
+        "verb": "Sink",
+        "requires": [
+          "urn:cap:email:send"
+        ],
+        "inputs": [
+          {
+            "name": "to",
+            "summary": "",
+            "required": true
+          },
+          {
+            "name": "attach",
+            "summary": "",
+            "required": false,
+            "requires": [
+              "urn:cap:email:attach"
+            ]
+          }
+        ]
+      },
+      "capability": [
+        "urn:cap:email:send"
+      ],
+      "args": [
+        [
+          "to",
+          "a@example.org"
+        ],
+        [
+          "attach",
+          "report.pdf"
+        ]
+      ]
     }
   ]
 }

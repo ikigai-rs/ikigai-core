@@ -1003,6 +1003,17 @@ pub(crate) struct Floor {
     /// All of a declared verb's inputs, for telling an open set's undeclared argument from
     /// a declared one.
     all_inputs: Vec<(Verb, Readers)>,
+    /// Each declared verb's inputs that declare `requires` (ledger #4814): `(input, scope)`
+    /// in declaration order, the scopes the input ADDS to the verb's own when it is given.
+    gated: Vec<(Verb, Vec<(String, String)>)>,
+    /// Every `(input, scope)` any action declares, deduplicated by scope: what an undeclared
+    /// mutating verb needs beside [`every`](Self::every). Kept apart from `every` so
+    /// [`conceals`](Self::conceals) keeps deciding from the action's scopes only.
+    every_gated: Vec<(String, String)>,
+    /// A declaration the kernel cannot honor: `(verb, input, sentence)`, `None` for the
+    /// verb of a description that declares none. Every non-`Meta` request it concerns is
+    /// refused with the sentence ([`malformed`](Self::malformed)).
+    malformed: Vec<(Option<Verb>, String, String)>,
 }
 
 /// The names of one verb's inputs read as a body, shared like [`Defaults`].
@@ -1273,6 +1284,57 @@ impl Floor {
             .filter(|spec| !spec.arguments.is_closed())
             .map(|spec| spec.verb)
             .collect();
+        let gated_of = |inputs: &[crate::ArgSpec]| -> Vec<(String, String)> {
+            inputs
+                .iter()
+                .filter(|i| i.source == crate::describe::InputSource::Argument)
+                .flat_map(|i| i.requires.iter().map(|s| (i.name.clone(), s.clone())))
+                .collect()
+        };
+        let gated: Vec<(Verb, Vec<(String, String)>)> = specs
+            .iter()
+            .map(|spec| (spec.verb, gated_of(&spec.inputs)))
+            .collect();
+        let mut malformed: Vec<(Option<Verb>, String, String)> = Vec::new();
+        let mut check = |verb: Option<Verb>, inputs: &[crate::ArgSpec]| {
+            for input in inputs {
+                if let Some(rule) = input.requires_conflict() {
+                    malformed.push((
+                        verb,
+                        input.name.clone(),
+                        format!(
+                            "endpoint `{}`: the input `{}` {rule}",
+                            description.id.escape_debug(),
+                            input.name.escape_debug()
+                        ),
+                    ));
+                }
+            }
+        };
+        for spec in &specs {
+            check(Some(spec.verb), &spec.inputs);
+        }
+        if specs.is_empty() {
+            check(None, &description.inputs);
+            for action in &description.actions {
+                check(None, &action.inputs);
+            }
+        }
+        let mut every_gated: Vec<(String, String)> = Vec::new();
+        let mut add_gated = |(input, scope): &(String, String)| {
+            if !every_gated.iter().any(|(_, s)| s == scope) {
+                every_gated.push((input.clone(), scope.clone()));
+            }
+        };
+        gated.iter().flat_map(|(_, g)| g).for_each(&mut add_gated);
+        if specs.is_empty() {
+            gated_of(&description.inputs)
+                .iter()
+                .for_each(&mut add_gated);
+            for action in &description.actions {
+                gated_of(&action.inputs).iter().for_each(&mut add_gated);
+            }
+        }
         let declared: Vec<(Verb, Vec<String>)> = specs
             .into_iter()
             .map(|spec| (spec.verb, spec.requires))
@@ -1304,7 +1366,69 @@ impl Floor {
             value_inputs,
             open_arguments,
             all_inputs,
+            gated,
+            every_gated,
+            malformed,
         }
+    }
+
+    /// The sentence refusing a request with `verb` because the description declares
+    /// something the kernel cannot honor (an input with `requires` and a `default`,
+    /// `required`, a fixed value or a binding), and the input it names. The verb's own
+    /// declaration, `Source`'s for an undeclared `Exists`, and ANY verb's for a verb the
+    /// description does not declare; never `Meta`, which is answered from the description.
+    pub(crate) fn malformed(&self, verb: Verb) -> Option<(&str, &str)> {
+        if self.malformed.is_empty() || verb == Verb::Meta {
+            return None;
+        }
+        let concerns = |v: Option<Verb>| v.is_none() || v == Some(verb);
+        let declares = |verb: Verb| self.declared.iter().any(|(v, _)| *v == verb);
+        let source = verb == Verb::Exists && !declares(verb);
+        // A verb the description does not declare needs "every scope declared anywhere",
+        // which a malformed declaration (its scopes are in no table) falsifies: it is
+        // refused whenever ANY verb's declaration is malformed, never run (fail closed).
+        let undeclared = !declares(verb) && !(source && declares(Verb::Source));
+        self.malformed
+            .iter()
+            .find(|(v, ..)| undeclared || concerns(*v) || (source && *v == Some(Verb::Source)))
+            .map(|(_, input, sentence)| (input.as_str(), sentence.as_str()))
+    }
+
+    /// The `(input, scope)` pairs a request with `verb` adds to [`requirements`](Self::requirements),
+    /// in declaration order: each GIVEN input's for a declared verb (and `Source`'s for an
+    /// undeclared `Exists`); every input's for an undeclared verb that needs "every scope
+    /// declared anywhere"; none for `Meta`.
+    fn input_requirements(&self, verb: Verb, given: &dyn Fn(&str) -> bool) -> Vec<(&str, &str)> {
+        let row = |v: Verb| self.gated.iter().find(|(declared, _)| *declared == v);
+        let own = match verb {
+            Verb::Meta => return Vec::new(),
+            Verb::Exists if row(Verb::Exists).is_none() => row(Verb::Source),
+            _ => row(verb),
+        };
+        match own {
+            Some((_, pairs)) => pairs
+                .iter()
+                .filter(|(input, _)| given(input))
+                .map(|(input, scope)| (input.as_str(), scope.as_str()))
+                .collect(),
+            None => self
+                .every_gated
+                .iter()
+                .map(|(input, scope)| (input.as_str(), scope.as_str()))
+                .collect(),
+        }
+    }
+
+    /// Every scope a request with `verb` that gives the inputs `given` requires: the verb's
+    /// own, then each given input's, deduplicated, in declaration order.
+    pub(crate) fn requirements_for(&self, verb: Verb, given: &dyn Fn(&str) -> bool) -> Vec<String> {
+        let mut scopes: Vec<String> = self.requirements(verb).to_vec();
+        for (_, scope) in self.input_requirements(verb, given) {
+            if !scopes.iter().any(|s| s == scope) {
+                scopes.push(scope.to_string());
+            }
+        }
+        scopes
     }
 
     /// The inputs a request with `verb` takes as a name (ledger #2511), by the rule
@@ -1466,12 +1590,36 @@ impl Floor {
     /// `urn:kernel:validate` use, so what the manifold offers is exactly what the kernel
     /// admits. Empty ⇒ admitted. The refusal names the first in its sentence and carries
     /// them all on the error ([`Error::lacking`], ledger #3840).
-    fn unsatisfied(&self, request: &Request, capability: &Capability) -> Vec<String> {
-        self.requirements(request.verb)
+    ///
+    /// A GIVEN input that declares `requires` adds its scopes after the action's (ledger
+    /// #4814): given is present in `request.args`, after a named request's `fixed` values
+    /// and before declared defaults are injected. The second answer is the input the FIRST
+    /// scope comes from, when it is an input's: what the refusal's sentence names.
+    fn unsatisfied(
+        &self,
+        request: &Request,
+        capability: &Capability,
+    ) -> (Vec<String>, Option<String>) {
+        let mut lacking: Vec<String> = self
+            .requirements(request.verb)
             .iter()
             .filter(|scope| !crate::select::cap_satisfies(capability, scope))
             .cloned()
-            .collect()
+            .collect();
+        let mut first_input = None;
+        for (input, scope) in
+            self.input_requirements(request.verb, &|name| request.args.contains_key(name))
+        {
+            if crate::select::cap_satisfies(capability, scope) || lacking.iter().any(|s| s == scope)
+            {
+                continue;
+            }
+            if lacking.is_empty() {
+                first_input = Some(input.to_string());
+            }
+            lacking.push(scope.to_string());
+        }
+        (lacking, first_input)
     }
 }
 
@@ -1500,6 +1648,12 @@ fn undeclared_failure(
 struct Admission {
     /// Every scope the capability lacks; empty when the floor admits the request.
     lacking: Vec<String>,
+    /// The input the first of `lacking` is declared by, when it is an input's scope and
+    /// not the action's: the refusal's sentence names it (ledger #4814).
+    lacking_input: Option<String>,
+    /// The input and the sentence of a declaration the kernel cannot honor for this
+    /// request's verb ([`Floor::malformed`]): the request is refused with it.
+    malformed: Option<(String, String)>,
     /// Whether the refusal (or, for a `Meta`, the description) must answer as a name
     /// bound nowhere: see [`Floor::conceals`].
     conceal: bool,
@@ -1679,13 +1833,18 @@ impl FloorMemo {
         assign: Option<&dyn Fn(&str) -> u32>,
     ) -> Admission {
         let admission = |floor: &Floor, keep: Keep, row: u32| -> Admission {
+            let (lacking, lacking_input) = floor.unsatisfied(request, capability);
             Admission {
+                lacking_input,
+                malformed: floor
+                    .malformed(request.verb)
+                    .map(|(input, sentence)| (input.to_string(), sentence.to_string())),
                 row,
                 declared: floor.declared_defaults(request.verb).cloned(),
                 readers: floor.body_readers(request.verb),
                 references: floor.references(request.verb),
                 keep,
-                lacking: floor.unsatisfied(request, capability),
+                lacking,
                 conceal: floor.conceals(request.verb, capability),
                 defaults: floor
                     .defaults(request.verb)
@@ -4480,20 +4639,25 @@ impl Kernel {
     fn denial_message(
         &self,
         scope: &str,
+        input: Option<&str>,
         request: &Request,
         capability: &Capability,
         alias: Option<&AliasHop>,
     ) -> String {
         let target = request.target.as_str();
+        // An input's scope names the input (ledger #4814); an action's sentence is unchanged.
+        let by = match input {
+            None => format!("declared by `{target}`"),
+            Some(input) => format!("declared by `{target}` for the input `{input}`"),
+        };
         let mut message = match scope.strip_suffix('*') {
-            None => format!("capability does not grant `{scope}` (declared by `{target}`)"),
-            Some("") => format!(
-                "capability does not grant `{scope}` (declared by `{target}`; any grant at \
-                 all satisfies it)"
-            ),
+            None => format!("capability does not grant `{scope}` ({by})"),
+            Some("") => {
+                format!("capability does not grant `{scope}` ({by}; any grant at all satisfies it)")
+            }
             Some(prefix) => format!(
-                "capability does not grant `{scope}` (declared by `{target}`; any grant \
-                 under `{prefix}` satisfies it)"
+                "capability does not grant `{scope}` ({by}; any grant under `{prefix}` \
+                 satisfies it)"
             ),
         };
         let Some(hop) = alias else {
@@ -6002,6 +6166,8 @@ impl Kernel {
         // `Resolved::canonical`.
         let Admission {
             lacking,
+            lacking_input,
+            malformed,
             conceal,
             defaults,
             binding_defaults,
@@ -6089,11 +6255,22 @@ impl Kernel {
         // #3840), so a host's door can log which capability was missing without parsing
         // the sentence; the sentence and the trace note name the first, as they always
         // have.
+        // A description the kernel cannot honor (an input with `requires` and a `default`,
+        // `required`, a fixed value or a binding, ledger #4814) is refused for the verb it
+        // concerns, and for every verb the description does not declare, before any floor
+        // answer: the endpoint is never entered, and nothing panics.
+        if let Some((input, sentence)) = malformed {
+            return Err(Error::InvalidArgument {
+                name: input,
+                detail: sentence,
+            });
+        }
         if let Some(first) = lacking.first() {
             self.trace_denial(
                 &trace, &request, capability, span, parent, first, alias, answered, levels, &scope,
             );
-            let message = self.denial_message(first, &request, capability, alias);
+            let message =
+                self.denial_message(first, lacking_input.as_deref(), &request, capability, alias);
             return Err(Error::Denied(Denial::lacking(message, lacking)));
         }
 
@@ -7699,6 +7876,9 @@ impl Kernel {
                     // not be a legal IRI in Turtle, and downstream RDF parsers must keep
                     // parsing the whole manifold.
                     let mut body = String::from("@prefix ik: <https://ikigai-rs.dev/ns#> .\n");
+                    // The input nodes a caller's missing scopes are said on (ledger #4814),
+                    // once each: matches that share a contract share its input nodes.
+                    let mut lacks: BTreeMap<String, Vec<String>> = BTreeMap::new();
                     for m in &matches {
                         let named = if Iri::parse(&m.endpoint).is_ok() {
                             format!("ik:endpoint <{}>", m.endpoint)
@@ -7726,6 +7906,21 @@ impl Kernel {
                             let term = crate::iri::scope_term(scope);
                             body.push_str(&format!(" ;\n    ik:requires {term}"));
                         }
+                        // An input the action offers that this caller cannot use: shown, not
+                        // hidden (the contract IRI does not depend on the caller), with the
+                        // scope it lacks on the input's node below.
+                        for (input, scopes) in &m.unavailable {
+                            let node = format!(
+                                "{}:input:{}",
+                                m.action,
+                                crate::contract::encode_name(input)
+                            );
+                            body.push_str(&format!(
+                                " ;\n    ik:unavailableInput <{}>",
+                                crate::escape_iri_fragment(&node)
+                            ));
+                            lacks.entry(node).or_insert_with(|| scopes.clone());
+                        }
                         if m.missing_optional > 0 {
                             body.push_str(&format!(
                                 " ;\n    ik:missingOptional {}",
@@ -7750,6 +7945,17 @@ impl Kernel {
                             Some(crate::describe::Resend::Unsafe) => {
                                 body.push_str(" ;\n    ik:resendSafe false");
                             }
+                        }
+                        body.push_str(" .\n");
+                    }
+                    for (node, scopes) in &lacks {
+                        body.push_str(&format!("\n<{}>", crate::escape_iri_fragment(node)));
+                        for (i, scope) in scopes.iter().enumerate() {
+                            let term = crate::iri::scope_term(scope);
+                            body.push_str(&format!(
+                                "{}ik:lacks {term}",
+                                if i == 0 { "\n    " } else { " ;\n    " }
+                            ));
                         }
                         body.push_str(" .\n");
                     }
@@ -8575,7 +8781,31 @@ fn validation_report(
             ));
         }
     }
-    for violation in spec.check(&crate::check::ProposedArgs::parse(proposed)) {
+    // The scopes an input the call GIVES adds (ledger #4814). Unlike the action's, each has a
+    // path: the input, which it is about. Still no constraint component: authority, not shape.
+    let given = crate::check::ProposedArgs::parse(proposed);
+    for input in &spec.inputs {
+        if input.source != crate::describe::InputSource::Argument
+            || given.get(&input.name).is_none()
+        {
+            continue;
+        }
+        for scope in &input.requires {
+            if !crate::select::cap_satisfies(capability, scope) {
+                violations.push((
+                    format!(
+                        "the capability does not grant `{scope}`, which the input `{}` requires",
+                        input.name
+                    ),
+                    Some(
+                        crate::check::ViolationPath::Input(input.name.clone()).node_iri(action_iri),
+                    ),
+                    None,
+                ));
+            }
+        }
+    }
+    for violation in spec.check(&given) {
         violations.push((
             violation.message.clone(),
             violation.path.as_ref().map(|p| p.node_iri(action_iri)),

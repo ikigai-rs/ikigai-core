@@ -326,7 +326,7 @@ ik:sourceAppendOnly a rdf:Property ;
 ik:requires a rdf:Property ;
     rdfs:range rdfs:Resource ;
     rdfs:label "requires" ;
-    rdfs:comment "A capability scope the subject requires to be invoked — an endpoint, one of its ik:Action nodes, or an ik:Process (the union over its steps, which the plan validator checks before any step runs). A capability IRI such as urn:cap:personal:calendar:write, or the wildcard form urn:cap:net:* (\"holds some grant under this prefix\"). Declared = enforced: the kernel refuses a dispatch whose capability does not satisfy it (ikigai-core 0.1.49+), selection projects a capability-scoped catalog from it, and urn:kernel:validate pre-flights against it — one predicate, three uses. A legacy descriptive label (\"cap:net\") is still emitted, as a literal; it joins nothing." .
+    rdfs:comment "A capability scope the subject requires to be invoked — an endpoint, one of its ik:Action nodes, or an ik:Process (the union over its steps, which the plan validator checks before any step runs). A capability IRI such as urn:cap:personal:calendar:write, or the wildcard form urn:cap:net:* (\"holds some grant under this prefix\"). On an input node, a scope added when that input is given (ikigai-core 0.5.11, ledger #4814): the kernel refuses a call that gives the input without it, and urn:kernel:validate and urn:kernel:actions say so. Declared = enforced: the kernel refuses a dispatch whose capability does not satisfy it (ikigai-core 0.1.49+), selection projects a capability-scoped catalog from it, and urn:kernel:validate pre-flights against it — one predicate, three uses. A legacy descriptive label (\"cap:net\") is still emitted, as a literal; it joins nothing." .
 
 ik:mayFail a rdf:Property ;
     rdfs:range ik:FailureClass ;
@@ -729,7 +729,13 @@ ik:bindingValue a rdf:Property ;
 ik:lacks a rdf:Property ;
     rdfs:range rdfs:Resource ;
     rdfs:label "lacks" ;
-    rdfs:comment "A capability scope the subject requires (one of its ik:requires) that the capability it was asked for does not satisfy — on an ik:DryRun, a scope a real request would be Denied for before the endpoint is entered. Every lacking scope is listed, where a refusal names only the first. Satisfaction is the kernel's own predicate: a plain scope held exactly, a wildcard scope by any grant under its prefix." .
+    rdfs:comment "A capability scope the subject requires (one of its ik:requires) that the capability it was asked for does not satisfy — on an ik:DryRun, a scope a real request would be Denied for before the endpoint is entered; on an input node in a urn:kernel:actions manifold, a scope that input adds (its ik:requires) which the asking capability does not satisfy, so the input is unavailable to it (ik:unavailableInput; ikigai-core 0.5.11, ledger #4814). Every lacking scope is listed, where a refusal names only the first. Satisfaction is the kernel's own predicate: a plain scope held exactly, a wildcard scope by any grant under its prefix." .
+
+ik:unavailableInput a rdf:Property ;
+    rdfs:domain ik:ActionMatch ;
+    rdfs:range rdfs:Resource ;
+    rdfs:label "unavailableInput" ;
+    rdfs:comment "On an ik:ActionMatch in urn:kernel:actions: an input of the matched contract (its input node, under the ik:contract IRI) that the asking capability may not use, because the input adds a scope (ik:requires on the input node) the capability lacks; that node says which, with ik:lacks. The action is still offered, since its own ik:requires are satisfied, and the input is not hidden: the contract IRI does not depend on who asks. Absent for a capability that holds every input's scopes, so its manifold is what it was before the term existed. A text or JSON rendering says it in words (\"needs urn:cap:email:attach\"), never by position or style alone (ikigai-core 0.5.11, ledger #4814)." .
 
 ik:rewrote a rdf:Property ;
     rdfs:domain ik:DryRun ;

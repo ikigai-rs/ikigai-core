@@ -16,7 +16,7 @@
 //!
 //! and commit both files.
 
-use ikigai_core::{ActionSpec, ProposedArgs};
+use ikigai_core::{ActionSpec, Capability, Description, ProposedArgs};
 use serde_json::{json, Map, Value};
 
 const CASES: &str = concat!(
@@ -34,7 +34,10 @@ const ABOUT: &str = "Validation vectors computed by ikigai-core's ActionSpec::ch
      of ikigai_core::ActionSpec; `args` are the proposed (name, value) pairs in order, \
      repeats kept; `violations` are in the checker's order, each a `kind` word and a \
      `path` (`input:{name}`, `group:{kind}:{members}` or `input:{name}:value:{value}`, \
-     null for an undeclared name).";
+     null for an undeclared name). A case that carries `capability` (the scopes the caller \
+     holds) adds one `capability` violation per scope a GIVEN input's `requires` names that \
+     the caller lacks, at that input's path: authority, not shape, so `ActionSpec::check` \
+     never reports it.";
 
 /// Every object's keys in sorted order, so the file's bytes depend on the cases alone.
 fn sorted(value: Value) -> Value {
@@ -52,6 +55,11 @@ fn sorted(value: Value) -> Value {
         Value::Array(items) => Value::Array(items.into_iter().map(sorted).collect()),
         other => other,
     }
+}
+
+/// The `capability` a case names, as it wrote it.
+fn held_scopes(case: &Value) -> Value {
+    case["capability"].clone()
 }
 
 fn compute() -> String {
@@ -76,7 +84,8 @@ fn compute() -> String {
                         pair[1].as_str().expect("a value").to_string(),
                     )
                 });
-            let violations: Vec<Value> = spec
+            let given: Vec<String> = pairs.clone().map(|(name, _)| name).collect();
+            let mut violations: Vec<Value> = spec
                 .check(&ProposedArgs::from_pairs(pairs))
                 .iter()
                 .map(|v| {
@@ -86,13 +95,48 @@ fn compute() -> String {
                     })
                 })
                 .collect();
-            json!({
+            let mut row = json!({
                 "name": name,
                 "action": case["action"],
                 "args": case["args"],
-                "conforms": violations.is_empty(),
-                "violations": violations,
-            })
+            });
+            // A case that names the scopes the caller holds (`capability`, ledger #4814) also
+            // gets the authority violations, which `check` does not: one `capability`
+            // violation per scope a GIVEN input requires that the caller lacks, at that
+            // input's path, after the shape violations. Cases without the key are written
+            // exactly as before.
+            if let Some(held) = case.get("capability") {
+                let held: Vec<String> = held
+                    .as_array()
+                    .expect("`capability` is an array of scopes")
+                    .iter()
+                    .map(|s| s.as_str().expect("a scope").to_string())
+                    .collect();
+                let capability = Capability::scoped(held);
+                let described = Description::new("vectors").action(spec.clone());
+                let at_action = described.unsatisfied_scopes(spec.verb, &capability);
+                for input in &spec.inputs {
+                    if !given.contains(&input.name) {
+                        continue;
+                    }
+                    for scope in described.unsatisfied_scopes_for(
+                        spec.verb,
+                        &[input.name.as_str()],
+                        &capability,
+                    ) {
+                        if !at_action.contains(&scope) {
+                            violations.push(json!({
+                                "kind": "capability",
+                                "path": format!("input:{}", input.name),
+                            }));
+                        }
+                    }
+                }
+                row["capability"] = json!(held_scopes(case));
+            }
+            row["conforms"] = json!(violations.is_empty());
+            row["violations"] = json!(violations);
+            row
         })
         .collect();
     let doc = sorted(json!({"about": ABOUT, "cases": rows}));
@@ -155,6 +199,10 @@ fn the_vectors_pin_the_rules_that_are_easiest_to_get_wrong() {
         [("not-one-of".to_string(), path("input:provider"))]
     );
     assert!(row("open/admits-any-name").is_empty());
+    assert_eq!(
+        row("capability/input-requires-lacked"),
+        [("capability".to_string(), path("input:attach"))]
+    );
     assert_eq!(
         row("envelope/both")[0],
         ("envelope".to_string(), path("input:content"))
