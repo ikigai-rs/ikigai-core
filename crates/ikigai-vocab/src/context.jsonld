@@ -70,6 +70,7 @@
     "Space": "ik:Space",
     "Stage": "ik:Stage",
     "Step": "ik:Step",
+    "SwappableSpace": "ik:SwappableSpace",
     "Symlink": "ik:Symlink",
     "Transreptor": "ik:Transreptor",
     "UncachedEntry": "ik:UncachedEntry",
