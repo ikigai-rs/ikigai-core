@@ -3,7 +3,8 @@
 //! for one request or one session.
 //!
 //! These use the same threading mechanism as [`Threaded`]: a space that resolves through an inner
-//! space and records both hits and misses against one golden thread. Cutting that
+//! space and records both hits and misses against the space's own thread (a dependency
+//! the kernel records, not a declared golden thread). Cutting that
 //! thread invalidates the cached answers that depend on those resolutions, with no
 //! cache-walking code in the space.
 //!
@@ -562,7 +563,9 @@ pub struct SwapStatus {
     pub space: Iri,
     /// Number of swaps since construction.
     pub swaps: u64,
-    /// Time of the last swap; `None` before the first swap or without a clock.
+    /// Time of the last swap: from the space's own clock ([`Swappable::with_clock`]) when
+    /// it has one, else from the clock of the kernel passed to `swap`; `None` before the
+    /// first swap or when neither has a clock.
     pub swapped_at: Option<Time>,
 }
 
@@ -579,6 +582,9 @@ pub struct SwapEvent {
     pub declaration_digest: Option<ContentId>,
 }
 
+// A poisoned lock means a panic while this state was being replaced; the state is
+// still whole (each field is replaced, never left half-written), so every access
+// below enters a poisoned lock with `unwrap_or_else(|e| e.into_inner())`.
 struct SwapState {
     inner: Arc<dyn Space>,
     status: SwapStatus,
@@ -591,6 +597,10 @@ struct SwapState {
 /// binding change to the supplied kernel. If mounted in another kernel, the host
 /// must also cut this thread and call `bindings_changed` in that kernel.
 /// Wrap each named level or confinement frame built inside the space with `frame`.
+///
+/// A level that seals names, swapped in after the kernel is built, refuses every request
+/// through it (it fails closed, with a message about an overlay that does not forward
+/// [`Space::topology`]); `DynamicSpace` refuses such a declaration up front.
 ///
 /// # Authority
 ///
@@ -645,6 +655,7 @@ impl Swappable {
         Arc::get_mut(&mut self.state)
             .expect("unshared builder")
             .get_mut()
+            // A poisoned lock is safe to enter: see `SwapState`.
             .unwrap_or_else(|e| e.into_inner())
             .inner = inner;
         self
@@ -662,6 +673,7 @@ impl Swappable {
     pub fn status(&self) -> SwapStatus {
         self.state
             .read()
+            // A poisoned lock is safe to enter: see `SwapState`.
             .unwrap_or_else(|e| e.into_inner())
             .status
             .clone()
@@ -673,6 +685,7 @@ impl Swappable {
     fn inner(&self) -> Arc<dyn Space> {
         self.state
             .read()
+            // A poisoned lock is safe to enter: see `SwapState`.
             .unwrap_or_else(|e| e.into_inner())
             .inner
             .clone()
@@ -688,8 +701,19 @@ impl Swappable {
         digest: Option<ContentId>,
         after: impl FnOnce(&SwapStatus),
     ) -> Arc<dyn Space> {
-        // Open both affected threads before replacement, and keep them open until
-        // both cuts propagate. On unwind the guard cuts them before closing.
+        // ★ OPEN BOTH THREADS THE SWAP CHANGES, BEFORE IT (ledger #4724): the space's own,
+        // and the bindings thread, which the catalog, the manifold and every description
+        // hang from. Both cuts below land inside this one bracket, and it closes when this
+        // frame ends, after the later of them has propagated: on every path, a panic
+        // included (the bracket then cuts both itself). A caller that refuses a candidate
+        // (`DynamicSpace` validates before it calls this) never opens: nothing changed, so a
+        // slow host check does not hold back readers of either thread.
+        // Then the coarse cut: nothing the old doors served survives, and the faces derived
+        // from the bindings (catalog, manifold, Meta, the floor memo) recompute. A request
+        // already resolved finishes on the old doors; the cache declines to store an
+        // answer computed across the cut. The lock is released before the cut, and the
+        // observer runs last, after the bracket closes. See `SwapState` for why a
+        // poisoned lock is safe to enter.
         let _open = kernel.open_changes_on(vec![self.thread.clone(), Thread::new(BINDINGS_THREAD)]);
         let (old, status) = {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -700,7 +724,11 @@ impl Swappable {
                 dynamic.in_force = digest;
                 dynamic.installs = count;
             }
-            let now = self.clock.as_ref().map(|clock| clock.now());
+            let now = self
+                .clock
+                .as_ref()
+                .map(|clock| clock.now())
+                .or_else(|| kernel.now());
             state.status.swapped_at = now;
             if let Some(dynamic) = &mut state.dynamic {
                 dynamic.installed_at = now;
@@ -894,6 +922,7 @@ impl DynamicSpace {
         swappable
             .state
             .write()
+            // A poisoned lock is safe to enter: see `SwapState`.
             .unwrap_or_else(|e| e.into_inner())
             .dynamic = Some(status);
         DynamicSpace {
@@ -947,6 +976,7 @@ impl DynamicSpace {
         self.swappable
             .state
             .read()
+            // A poisoned lock is safe to enter: see `SwapState`.
             .unwrap_or_else(|e| e.into_inner())
             .dynamic
             .as_ref()
@@ -1098,6 +1128,7 @@ impl DynamicSpace {
             .swappable
             .state
             .write()
+            // A poisoned lock is safe to enter: see `SwapState`.
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.dynamic.as_mut().expect("dynamic status").refusal = Some((refusal.clone(), digest));
         refusal
@@ -1175,6 +1206,7 @@ impl Endpoint for StatusEndpoint {
         let status = self
             .state
             .read()
+            // A poisoned lock is safe to enter: see `SwapState`.
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .dynamic
             .as_ref()

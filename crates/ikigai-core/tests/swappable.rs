@@ -1,3 +1,5 @@
+//! Pins `Swappable`: one `swap` replaces, cuts and reports bindings; the observer sees each swap
+//! (and cannot fail one); the topology node round-trips and a declaration cannot build it.
 use futures::executor::block_on;
 use ikigai_core::*;
 use std::sync::{mpsc, Arc, Mutex};
@@ -92,11 +94,74 @@ fn observer_reports_each_swap_and_survives_a_panic() {
     assert_eq!(events[1].status, space.status());
     assert_eq!(events[1].status.swapped_at, Some(FixedClock::at(123).now()));
     assert_eq!(events[1].declaration_digest, None);
-    drop(events);
+}
+
+#[test]
+fn a_panicking_observer_does_not_undo_the_swap_or_stop_a_replacement_observer() {
+    let space = Arc::new(Swappable::new("panicky").with_initial(doors("old")));
+    let kernel = Kernel::new(space.clone());
     kernel.set_swap_observer(Arc::new(|_| panic!("observer panic")));
+    let old = space.swap(&kernel, doors("new"));
+    assert!(old.entries().is_some());
+    assert_eq!(space.status().swaps, 1);
+    let cap = Capability::root();
+    assert!(block_on(kernel.issue(source("urn:t:new"), &cap)).is_ok());
+    assert!(block_on(kernel.issue(source("urn:t:old"), &cap)).is_err());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    kernel.set_swap_observer(Arc::new(move |e| {
+        captured.lock().unwrap().push(e.status.swaps)
+    }));
     space.swap(&kernel, doors("old"));
-    assert_eq!(space.status().swaps, 3);
-    assert!(block_on(kernel.issue(source("urn:t:old"), &Capability::root())).is_ok());
+    assert_eq!(*seen.lock().unwrap(), vec![2]);
+    assert!(block_on(kernel.issue(source("urn:t:old"), &cap)).is_ok());
+}
+
+/// One swap's instant, as the status and the observer's event report it.
+fn instant_of_one_swap(
+    space: Swappable,
+    kernel_clock: Option<Arc<dyn Clock>>,
+) -> (Option<Time>, Option<Time>) {
+    let space = Arc::new(space);
+    let mut kernel = Kernel::new(space.clone());
+    if let Some(clock) = kernel_clock {
+        kernel = kernel.with_clock(clock);
+    }
+    let seen = Arc::new(Mutex::new(None));
+    let captured = seen.clone();
+    kernel.set_swap_observer(Arc::new(move |e| {
+        *captured.lock().unwrap() = Some(e.status.swapped_at)
+    }));
+    space.swap(&kernel, doors("x"));
+    let observed = seen.lock().unwrap().take().unwrap();
+    (space.status().swapped_at, observed)
+}
+
+#[test]
+fn the_swap_instant_is_the_spaces_own_clock_first() {
+    let (status, event) = instant_of_one_swap(
+        Swappable::new("own").with_clock(Arc::new(FixedClock::at(123))),
+        Some(Arc::new(FixedClock::at(999))),
+    );
+    assert_eq!(status, Some(FixedClock::at(123).now()));
+    assert_eq!(event, status);
+}
+
+#[test]
+fn the_swap_instant_falls_back_to_the_kernels_clock() {
+    let (status, event) = instant_of_one_swap(
+        Swappable::new("kernel"),
+        Some(Arc::new(FixedClock::at(999))),
+    );
+    assert_eq!(status, Some(FixedClock::at(999).now()));
+    assert_eq!(event, status);
+}
+
+#[test]
+fn the_swap_instant_is_none_when_neither_has_a_clock() {
+    let (status, event) = instant_of_one_swap(Swappable::new("none"), None);
+    assert_eq!(status, None);
+    assert_eq!(event, None);
 }
 
 #[cfg(feature = "declare")]

@@ -4,10 +4,26 @@
 
 ### Added
 
-- `Swappable` installs host-built spaces with a cut and binding report, and a kernel
-  observer reports each swap. `DynamicSpace` uses the same mechanism. Topology adds
-  `SpaceKind::Swappable`; consumers matching `SpaceKind` receive the new kind through
-  their wildcard arm. Nothing persisted changes (ledger #4813; patch 0.5.11).
+- **A swappable space for host-built doors, with every swap reported** (ledger #4813).
+  `Swappable` holds a space a host builds in Rust while it runs (gonk's browse roots, a
+  reloaded module, a discovered peer), which `DynamicSpace` cannot, since it builds from a
+  declaration against a registry. `Swappable::swap(&kernel, next)` replaces the inner space,
+  cuts the space's thread and calls `Kernel::bindings_changed`, in that order, and returns
+  the old space; there is no public way to do one step without the others. Its name and
+  thread are `urn:iki:space:swappable:{name}`. `Swappable::with_initial` sets the first
+  doors, `Swappable::frame` wraps a named level or confinement so an answer resolved inside
+  it is cut by a swap, and `Swappable::status` returns a `SwapStatus` (name, swap count,
+  time of the last swap by `with_clock`, else the kernel's clock). A host installs one
+  observer per kernel with `Kernel::set_swap_observer`; it receives a `SwapEvent` for every
+  `Swappable` swap and every successful `DynamicSpace` bind through that kernel, after the
+  cut, outside every lock. `DynamicSpace` is now built on `Swappable`; its behavior is
+  unchanged. Topology gains `SpaceKind::Swappable` and `ik:SwappableSpace`; `build` refuses
+  an `ik:SwappableSpace` node by name with `DeclarationError::Swappable`.
+
+  **Upgrade:** nothing persisted changes. `SpaceKind` and `DeclarationError` are
+  `#[non_exhaustive]`, so a consumer's wildcard arm receives the new variants. The
+  vocabulary gained a class, so the published vocabulary and the namespace deploy move
+  with the release (0.5.11, a patch).
 
 - The `decaying-cost-aware` cache policy is opt-in; `half_life_requests` is
   positive, defaults to 4096, and can be set per partition. All defaults remain

@@ -3702,8 +3702,11 @@ impl Kernel {
     }
 
     /// Install one observer for swaps reported through this kernel, replacing any prior observer.
-    /// The callback runs outside locks after the cut and binding report. It must not block
-    /// or initiate another swap. A panic is caught and cannot undo the swap.
+    /// The callback runs after the cut and binding report, with every lock and the open
+    /// change released, so it may swap again (a re-entrant swap is reported in turn). It
+    /// must not block. Concurrent swaps may be reported out of count order: order by
+    /// `swaps`. A panic is caught and cannot undo the swap where panics unwind; on
+    /// `wasm32-unknown-unknown` and any `panic = "abort"` host the process aborts instead.
     pub fn set_swap_observer(&self, observer: Arc<crate::dynamic::SwapObserver>) {
         *self.swap_observer.lock().unwrap_or_else(|e| e.into_inner()) = Some(observer);
     }

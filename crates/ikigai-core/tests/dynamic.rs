@@ -448,7 +448,7 @@ fn bind_readme(kernel: &Kernel, mount: &Swappable) {
 }
 
 #[test]
-fn threaded_mount_cut_drops_a_composite_that_caught_a_miss() {
+fn swappable_swap_drops_a_composite_that_caught_a_miss() {
     const PAGE: &str = "urn:test:page";
     let page = AsyncFnEndpoint::new("page", |inv| {
         Box::pin(async move {
@@ -473,7 +473,7 @@ fn threaded_mount_cut_drops_a_composite_that_caught_a_miss() {
 }
 
 #[test]
-fn threaded_mount_cut_drops_an_answer_that_fell_through() {
+fn swappable_swap_drops_an_answer_that_fell_through() {
     let (kernel, mount) = mounted_before(EndpointSpace::new().bind_arc(
         Exact::new(NEW_README),
         door("outer", Arc::new(AtomicU32::new(0))),

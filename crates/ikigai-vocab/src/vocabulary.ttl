@@ -495,7 +495,7 @@ ik:Level a rdfs:Class ;
 ik:SwappableSpace a rdfs:Class ;
     rdfs:subClassOf ik:Space ;
     rdfs:label "SwappableSpace" ;
-    rdfs:comment "A named space whose running host can replace its inner space. Its ik:space is the arrangement in force. Each swap cuts its thread and reports changed bindings. A declaration cannot build one." .
+    rdfs:comment "A named space, urn:iki:space:swappable:{name}, whose running host can replace its inner space. Its ik:space is the arrangement in force. Each swap cuts its thread and reports changed bindings. A declaration cannot build one." .
 
 ik:DynamicSpace a rdfs:Class ;
     rdfs:subClassOf ik:Space ;
@@ -519,7 +519,7 @@ ik:layers a rdf:Property ;
 ik:space a rdf:Property ;
     rdfs:range ik:Space ;
     rdfs:label "space" ;
-    rdfs:comment "The one space an ik:Mount, ik:Rewrite, ik:Alias, ik:Confine or ik:Level encloses, or the arrangement an ik:DynamicSpace has in force." .
+    rdfs:comment "The one space an ik:Mount, ik:Rewrite, ik:Alias, ik:Confine or ik:Level encloses, or the arrangement an ik:DynamicSpace or ik:SwappableSpace has in force." .
 
 ik:declaration a rdf:Property ;
     rdfs:domain ik:DynamicSpace ;
