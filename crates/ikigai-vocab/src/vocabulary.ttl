@@ -394,7 +394,6 @@ ik:Failure a rdfs:Class ;
     rdfs:comment "One error a request failed with, as its Turtle face writes it (ikigai_core::Error::to_turtle): its kind, its failure class, its displayed sentence, and its numbers as typed counts. A description, not an encoding: the error's JSON face is the one a client reads it back from (ledger #3386)." .
 
 ik:failureKind a rdf:Property ;
-    rdfs:domain ik:Failure ;
     rdfs:range xsd:string ;
     rdfs:label "failureKind" ;
     rdfs:comment "The error's kind as one stable lowercase word (ikigai_core::Error::kind), for example gave-up, unavailable or denied. It carries nothing from the error's payload." .
@@ -762,16 +761,14 @@ ik:GoldenThread a rdfs:Class ;
     rdfs:comment "A golden thread: a name cached representations hang from, so that cutting it — a write to the resource it names, a filesystem watcher, urn:kernel:cut — makes every entry hanging from it stale at once. Named urn:ikigai:thread:{name}; ik:threadName carries the name itself and ik:cutCount how often it has been cut." .
 
 ik:resolvedFrom a rdf:Property ;
-    rdfs:domain ik:CacheEntry ;
     rdfs:range rdfs:Resource ;
     rdfs:label "resolvedFrom" ;
-    rdfs:comment "The name an ik:CacheEntry was resolved from — the canonical target, after every rewrite, which is also the name of the golden thread a write to it cuts." .
+    rdfs:comment "The name an ik:CacheEntry, ik:UncachedEntry or ik:CachedFailure was resolved from — the canonical target, after every rewrite, which is also the name of the golden thread a write to it cuts." .
 
 ik:entryState a rdf:Property ;
-    rdfs:domain ik:CacheEntry ;
     rdfs:range xsd:string ;
     rdfs:label "entryState" ;
-    rdfs:comment "Whether a read would be served from an ik:CacheEntry right now: \"live\"; \"cut\" (a thread it hangs from was cut since it was stored); or \"expired\" (its deadline passed). A cut is lazy, so a stale entry stays resident until a read evicts it, and the graph states it rather than hiding it. An expired entry that carries an origin validator is not evicted by a read but offered to its endpoint for revalidation, and stays until that read refreshes or replaces it (ikigai-core, ledger #2534)." .
+    rdfs:comment "Whether a read would be served from an ik:CacheEntry or ik:CachedFailure right now: \"live\"; \"cut\" (a thread it hangs from was cut since it was stored); or \"expired\" (its deadline passed). A cut is lazy, so a stale entry stays resident until a read evicts it, and the graph states it rather than hiding it. An expired entry that carries an origin validator is not evicted by a read but offered to its endpoint for revalidation, and stays until that read refreshes or replaces it (ikigai-core, ledger #2534)." .
 
 ik:traceState a rdf:Property ;
     rdfs:range xsd:string ;
@@ -1020,6 +1017,40 @@ ik:count a rdf:Property ;
     rdfs:range xsd:nonNegativeInteger ;
     rdfs:label "count" ;
     rdfs:comment "How many times something was counted. On an ik:notStored reason: how many of the row's computed answers were not stored for that reason." .
+
+# ---- the live log and cached failure footer of urn:kernel:uncached ----
+
+ik:UncachedEntry a rdfs:Class ;
+    rdfs:label "UncachedEntry" ;
+    rdfs:comment "A remembered request and chain in urn:kernel:uncached. It names the resolved resource, the count of uncached computations while remembered, and the latest reason. Order 1 is the most recent. The log forgets its oldest row at capacity." .
+
+ik:uncachedReason a rdf:Property ;
+    rdfs:domain ik:UncachedEntry ;
+    rdfs:range xsd:string ;
+    rdfs:label "uncachedReason" ;
+    rdfs:comment "The latest reason the computation was not cached, exactly as the text readout states it, including any named dependencies and other details." .
+
+ik:uncachedDependency a rdf:Property ;
+    rdfs:domain ik:UncachedEntry ;
+    rdfs:range rdfs:Resource ;
+    rdfs:label "uncachedDependency" ;
+    rdfs:comment "A dependency named in ik:uncachedReason, including a volatile, denied, failed or one-shot sub-request." .
+
+ik:omittedDependencyCount a rdf:Property ;
+    rdfs:domain ik:UncachedEntry ;
+    rdfs:range xsd:nonNegativeInteger ;
+    rdfs:label "omittedDependencyCount" ;
+    rdfs:comment "How many further dependency occurrences the reason counted but did not name. Absent when the reason did not omit any." .
+
+ik:CachedFailure a rdfs:Class ;
+    rdfs:label "CachedFailure" ;
+    rdfs:comment "One row of the cached failure footer of urn:kernel:uncached. It names the resolved resource, failure kind, entry state and deadline. Order 1 has the earliest deadline." .
+
+ik:cachedUntilMillis a rdf:Property ;
+    rdfs:domain ik:CachedFailure ;
+    rdfs:range xsd:nonNegativeInteger ;
+    rdfs:label "cachedUntilMillis" ;
+    rdfs:comment "The deadline up to which the cached failure can be served if its threads have not been cut, in milliseconds on the kernel clock." .
 
 ik:foldedEndpointCount a rdf:Property ;
     rdfs:domain ik:ConstraintTarget ;

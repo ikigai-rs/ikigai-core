@@ -7508,7 +7508,7 @@ impl Kernel {
             // own is not seen (`Kernel::canonical`); ask by the name `explain` reports.
             ("uncached", Verb::Source) => {
                 require_cap("urn:cap:kernel:inspect")?;
-                kernel_single_face(request, "text/plain")?;
+                let turtle = kernel_face(request)?;
                 let asked = match kernel_arg(request, "target").map(str::trim) {
                     None => None,
                     Some(target) => {
@@ -7529,6 +7529,18 @@ impl Kernel {
                         .chain(canonical.as_ref().map(Iri::as_str))
                         .collect()
                 });
+                if turtle {
+                    let mut body = self
+                        .uncached
+                        .lock()
+                        .expect("uncached lock")
+                        .render_turtle(names.as_deref());
+                    crate::uncached::write_failures_turtle(
+                        &mut body,
+                        self.cache.failure_rows_at(self.now_stamp()),
+                    );
+                    return Ok(kernel_turtle(body));
+                }
                 let mut body = self
                     .uncached
                     .lock()

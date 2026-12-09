@@ -4,6 +4,10 @@
 
 ### Added
 
+- `urn:kernel:uncached` now offers a live Turtle face for the bounded uncached
+  computation log and its cached failure footer (ledger #4782). The text face
+  is unchanged. This is a patch-level addition.
+
 - **`ArgSpec::requires`: the capabilities an argument adds** (ledger #4814, steps 1 to 5 of
   `docs/design/argument-capabilities.md`). An input that needs more authority than its action
   declares it: `ArgSpec::new("attach").optional().requires("urn:cap:email:attach")`. The floor
