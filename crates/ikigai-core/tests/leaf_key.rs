@@ -455,6 +455,84 @@ fn a_reload_gets_a_new_identity() {
     assert!(after.contains(".1\n"), "the generation rotated: {after}");
 }
 
+// A reload reaches every answer the instance computed, whatever key stored it (ledger #4844,
+// third review): the first sighting's chain entry, and a composite over the instance.
+#[test]
+fn a_reload_after_first_sighting_in_the_same_scope_is_seen() {
+    let value = Arc::new(Mutex::new("v1".to_string()));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let leaf: Arc<dyn Endpoint> = Arc::new(writable_leaf(&value, &runs));
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind_arc(Exact::new("urn:leaf"), Arc::clone(&leaf)),
+    ))
+    .with_leaf_key(true);
+    assert_eq!(read(&kernel, "urn:leaf"), "v1"); // the first sighting: the root's chain key
+    assert_eq!(read_in(&kernel, "urn:leaf", elsewhere("urn:ctx:x")), "v1"); // a leaf entry
+    *value.lock().unwrap() = "v2".to_string();
+    kernel.endpoint_reloaded(&leaf);
+    assert_eq!(
+        read(&kernel, "urn:leaf"),
+        "v2",
+        "the first sighting's chain entry survived the reload"
+    );
+    assert_eq!(read_in(&kernel, "urn:leaf", elsewhere("urn:ctx:x")), "v2");
+}
+
+#[test]
+fn a_reload_reaches_a_composite_over_the_instance() {
+    let value = Arc::new(Mutex::new("v1".to_string()));
+    let (leaf_runs, reader_runs) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let leaf: Arc<dyn Endpoint> = Arc::new(writable_leaf(&value, &leaf_runs));
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new()
+            .bind_arc(Exact::new("urn:leaf"), Arc::clone(&leaf))
+            .bind(Exact::new("urn:reader"), reader(&reader_runs)),
+    ))
+    .with_leaf_key(true);
+    first_sight(&kernel, "urn:leaf");
+    assert_eq!(read(&kernel, "urn:reader"), "read v1");
+    assert_eq!(read(&kernel, "urn:reader"), "read v1");
+    assert_eq!(reader_runs.load(Ordering::SeqCst), 1);
+    *value.lock().unwrap() = "v2".to_string();
+    kernel.endpoint_reloaded(&leaf);
+    assert_eq!(
+        read(&kernel, "urn:reader"),
+        "read v2",
+        "the composite hung from the instance"
+    );
+    assert_eq!(reader_runs.load(Ordering::SeqCst), 2);
+}
+
+// Off, a reload does nothing, and nothing names an instance: a host cuts a thread as today.
+#[test]
+fn off_a_reload_does_nothing_and_no_answer_hangs_from_an_instance() {
+    let value = Arc::new(Mutex::new("v1".to_string()));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let leaf: Arc<dyn Endpoint> = Arc::new(writable_leaf(&value, &runs));
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind_arc(Exact::new("urn:leaf"), Arc::clone(&leaf)),
+    ));
+    for _ in 0..2 {
+        let answer = block_on(kernel.issue(source("urn:leaf"), &Capability::root())).unwrap();
+        assert!(
+            !answer
+                .threads()
+                .iter()
+                .any(|thread| thread.as_str().starts_with("urn:ikigai:leaf:")),
+            "{:?}",
+            answer.threads()
+        );
+    }
+    *value.lock().unwrap() = "v2".to_string();
+    kernel.endpoint_reloaded(&leaf);
+    assert_eq!(
+        read(&kernel, "urn:leaf"),
+        "v1",
+        "off, a reload is not a cut"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn an_endpoint_is_a_leaf_only_for_the_argument_that_issued_nothing() {
     // `urn:branch:{arg}` answers `plain` by itself, and `composite` by reading

@@ -31,8 +31,10 @@
 //!
 //! Two kinds of instance never take the leaf key, so the switch is never worse than off
 //! for them: one only its own resolution holds (a wrapper built per resolution), and one
-//! seen for the first time (`LeafIdentities::seen`; one built afresh per request never
-//! returns). Both are served and stored under the chain's key.
+//! seen for the first time (`LeafIdentities::identify_once`; one built afresh per request
+//! never returns). Both are served and stored under the chain's key. Every answer an
+//! identified instance computes, under either key, hangs from its [`instance_thread`],
+//! which [`Kernel::endpoint_reloaded`](crate::Kernel::endpoint_reloaded) cuts.
 //!
 //! **Route and resource dependencies are told apart by provenance.** The only wrapper the
 //! kernel sees through is core's own route hop ([`RouteHop`]: a dynamic space's thread,
@@ -118,13 +120,26 @@ pub(crate) struct Peeled {
 
 impl Peeled {
     /// Whether something besides this resolution holds the instance. The resolution
-    /// holds it once (the resolved endpoint, or the innermost hop's field) and this value
-    /// once: a strong count of two means a space built it for this resolution alone (a
-    /// wrapper made per resolution, as an access log does), so it is dropped when the
-    /// resolution ends and no later request can reach an entry keyed by it.
-    pub(crate) fn is_held_elsewhere(&self) -> bool {
-        Arc::strong_count(&self.endpoint) > 2
+    /// holds it once (the resolved endpoint, or the innermost hop's field), this value
+    /// once, and the kernel's `answering` copy once more when it is this allocation (taken
+    /// only when grants are declared, to check a grant against): a strong count of no more
+    /// than that means a space built it for this resolution alone (a wrapper made per
+    /// resolution, as an access log does), so it is dropped when the resolution ends and
+    /// no later request can reach an entry keyed by it.
+    pub(crate) fn is_held_elsewhere(&self, answering: Option<&Arc<dyn Endpoint>>) -> bool {
+        let copied =
+            answering.is_some_and(|answering| address(answering) == address(&self.endpoint));
+        Arc::strong_count(&self.endpoint) > 2 + usize::from(copied)
     }
+}
+
+/// The thread every answer an identified instance computes hangs from, while the leaf key
+/// is on (ledger #4844): [`Kernel::endpoint_reloaded`](crate::Kernel::endpoint_reloaded)
+/// cuts it, so a reload reaches the answers stored under a chain's key too (a first
+/// sighting's, a run that reached out) and every composite built on them. Named from the
+/// token, which no other instance of this kernel ever gets.
+pub(crate) fn instance_thread(token: u64) -> Thread {
+    Thread::new(format!("urn:ikigai:leaf:instance:{token}"))
 }
 
 /// Peel core's route hops off a resolved endpoint.
@@ -241,19 +256,15 @@ fn address(endpoint: &Arc<dyn Endpoint>) -> usize {
 }
 
 impl LeafIdentities {
-    /// The instance's identity if an EARLIER request already saw it; the first time it
-    /// is seen, it is registered (a token assigned) and `None` comes back. The leaf key is
-    /// worth an instance only if it is reached again: one a corridor or a space builds
-    /// afresh for each request never is, and keyed by its instance it would miss where
-    /// the chain's key, keyed by names, hits. So a first sight takes the chain's key,
-    /// exactly as with the switch off, and only a returning instance takes the leaf key.
-    pub(crate) fn seen(&self, endpoint: &Arc<dyn Endpoint>) -> Option<LeafIdentity> {
-        let (identity, earlier) = self.identify_once(endpoint);
-        earlier.then_some(identity)
-    }
-
-    /// The instance's identity, and whether it was registered before this call.
-    fn identify_once(&self, endpoint: &Arc<dyn Endpoint>) -> (LeafIdentity, bool) {
+    /// The instance's identity, and whether an EARLIER request already saw it; the first
+    /// time it is seen, it is registered (a token assigned) and `false` comes back. The leaf
+    /// key is worth an instance only if it is reached again: one a corridor or a space
+    /// builds afresh for each request never is, and keyed by its instance it would miss
+    /// where the chain's key, keyed by names, hits. So a first sight takes the chain's key,
+    /// exactly as with the switch off, and only a returning instance takes the leaf key. A
+    /// first sight is still registered, so its answer hangs from [`instance_thread`] and a
+    /// reload reaches it.
+    pub(crate) fn identify_once(&self, endpoint: &Arc<dyn Endpoint>) -> (LeafIdentity, bool) {
         let key = address(endpoint);
         let named = |entry: &Registered| LeafIdentity {
             endpoint: Arc::clone(&entry.name),
@@ -293,15 +304,17 @@ impl LeafIdentities {
 
     /// Rotate the instance's generation, so nothing stored under the previous one is
     /// served again and an in-flight computation that began under it is not stored.
-    pub(crate) fn reloaded(&self, endpoint: &Arc<dyn Endpoint>) {
+    /// Returns the instance's token, whose [`instance_thread`] the caller cuts, or `None`
+    /// for an instance never identified.
+    pub(crate) fn reloaded(&self, endpoint: &Arc<dyn Endpoint>) -> Option<u64> {
         let key = address(endpoint);
         let mut state = self.state.write().expect("leaf identities lock");
-        if let Some(entry) = state.entries.get_mut(&key) {
-            entry.generation += 1;
-        }
-        // An instance never identified has nothing stored and nothing in flight under
-        // the leaf key: its first identification happens after this call, so it already
+        // An instance never identified has nothing stored and nothing in flight that hangs
+        // from its thread: its first identification happens after this call, so it already
         // observes whatever the reload changed.
+        let entry = state.entries.get_mut(&key)?;
+        entry.generation += 1;
+        Some(entry.token)
     }
 
     /// Whether `identity` is still the instance's current one: checked before a leaf
@@ -367,7 +380,7 @@ mod tests {
         let ids = LeafIdentities::default();
         let a: Arc<dyn Endpoint> = Arc::new(builtins::echo());
         let before = ids.identify(&a);
-        ids.reloaded(&a);
+        assert_eq!(ids.reloaded(&a), Some(before.token));
         let after = ids.identify(&a);
         assert_eq!(after.token, before.token);
         assert_eq!(after.generation, before.generation + 1);
@@ -379,8 +392,9 @@ mod tests {
     fn an_instance_is_seen_only_from_its_second_sighting() {
         let ids = LeafIdentities::default();
         let a: Arc<dyn Endpoint> = Arc::new(builtins::echo());
-        assert_eq!(ids.seen(&a), None);
-        assert_eq!(ids.seen(&a), Some(ids.identify(&a)));
+        let (first, earlier) = ids.identify_once(&a);
+        assert!(!earlier);
+        assert_eq!(ids.identify_once(&a), (first, true));
     }
 
     #[test]

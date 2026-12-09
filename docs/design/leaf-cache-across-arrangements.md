@@ -190,11 +190,13 @@ that does not reach it.
   built for the chain's key.
 - **Instances that keep the chain's key.** The switch is never worse than off for them:
   - one ONLY ITS RESOLUTION HOLDS (its strong count, once core's route hops are peeled
-    off, is the resolution's own reference and the kernel's: two). A space that wraps
+    off, is the resolution's own reference and the kernel's: two, plus the copy the kernel
+    keeps to check a grant against when grants are declared and that copy is this
+    instance, which is discounted). A space that wraps
     every endpoint it resolves in a fresh opaque wrapper, as an access log's timer does,
     yields such an instance; no later request can reach an entry keyed by it, so it never
     enters the leaf key or its registry. Such a space gains nothing from the switch.
-  - one SEEN FOR THE FIRST TIME (`LeafIdentities::seen`): its first request is served and
+  - one SEEN FOR THE FIRST TIME (`LeafIdentities::identify_once`): its first request is served and
     stored under the chain's key, and only a returning instance takes the leaf key. One a
     corridor builds afresh for each request, under a stable name, never returns, and the
     chain's key, keyed by names, still hits for it where an instance key never would. The
@@ -210,7 +212,13 @@ that does not reach it.
   reserves it (the floor memo's pattern), bounded at 4,096 instances with a sweep of dead
   ones first. A generation per instance, rotated by `Kernel::endpoint_reloaded`. The
   identity is captured before the endpoint runs and checked again before the store, so an
-  answer computed across a reload is not stored. ⚠ Behind a stable opaque wrapper the
+  answer computed across a reload is not stored. Every answer an identified instance
+  computes (a leaf answer, a first sighting's, a run that reached out) also records the
+  instance's own thread, `urn:ikigai:leaf:instance:{token}`, and `endpoint_reloaded` cuts
+  it, so a reload reaches what is stored under a chain's key too, and every composite over
+  it through ordinary dependency propagation. The thread is per instance, not per chain,
+  so it never keeps a leaf entry from being shared. With the switch off nothing records
+  it and `endpoint_reloaded` does nothing: a host cuts a thread as it always has. ⚠ Behind a stable opaque wrapper the
   wrapper is the identity, so `endpoint_reloaded` for the instance inside it does nothing.
 - **Seeing through wrappers.** Only core's own route hop, the wrapper a `Threaded` space,
   a missed space or a frame puts around an endpoint (`ThreadedEndpoint`), is seen
@@ -221,7 +229,10 @@ that does not reach it.
   route, where the session answered or the request fell through it, is BOTH route and
   resource: it is in the key, so a leaf computed in a session is not served outside it,
   and recorded on the invocation, so the session's end-cut drops the entry. That keeps
-  the session's promise that nothing is shared across sessions.
+  the session's promise that nothing is shared across sessions. An outer session the
+  request never consulted (an inner one answered first) is not on the route, so it is not
+  in the partition: the entry is shared with the inner session alone, as with the switch
+  off.
 - **Key.** The settled request id, the capability fingerprint, and in place of the
   chain's fingerprint a partition of: the token and generation, the session threads on
   the route, the grammar bindings, and the innermost temporal corridor's name, pinned
@@ -290,23 +301,25 @@ and process state, as any cacheable answer can.
 7. A stale leaf entry is removed and recomputed, never revalidated.
 
 **Measured** (`cargo run --release -p ikigai-core --example leaf_key`, median of 21 runs,
-an Apple M5 Max, 2026-12-09), switch on against off on the same workload, each target
+an Apple M5 Max, 2026-12-09, rerun after the reload thread), switch on against off on the same workload, each target
 first sighted in a corridor of its own:
 
 | read | on | off |
 |---|---|---|
-| leaf hit, root | 639 ns | 501 ns |
-| leaf hit, named corridor | 817 ns | 679 ns |
-| composite hit, root | 666 ns | 522 ns |
-| composite hit, named corridor | 828 ns | 700 ns |
-| miss (never cacheable), root | 877 ns | 734 ns |
-| miss, named corridor | 1.0 µs | 927 ns |
-| hit on an endpoint wrapped afresh per resolution, root | 744 ns | 799 ns |
-| route cut + re-read, leaf costs nothing | 4.1 µs | 4.3 µs |
-| route cut + re-read, leaf costs 2,000 hash rounds | 4.4 µs | 106.9 µs |
+| leaf hit, root | 663 ns | 512 ns |
+| leaf hit, named corridor | 842 ns | 693 ns |
+| composite hit, root | 683 ns | 527 ns |
+| composite hit, named corridor | 853 ns | 708 ns |
+| miss (never cacheable), root | 1.0 µs | 758 ns |
+| miss, named corridor | 1.0 µs | 954 ns |
+| hit on an endpoint wrapped afresh per resolution, root | 767 ns | 757 ns |
+| route cut + re-read, leaf costs nothing | 4.4 µs | 4.5 µs |
+| route cut + re-read, leaf costs 2,000 hash rounds | 4.5 µs | 112.0 µs |
 
-So every eligible read of a returning instance pays about 130 to 145 ns with the switch on:
+So every eligible hit on a returning instance pays about 145 to 155 ns with the switch on:
 the identity lookup, the partition hash, and on anything but a leaf hit a second lookup.
+A run the instance computes pays about 100 ns more (a miss, about 240 ns over off): it
+records the instance's thread, so that `endpoint_reloaded` reaches it under either key.
 An instance wrapped afresh per resolution pays nothing measurable (within noise; it never
 reaches the identity). What it buys is the computation a shared or surviving leaf does not
 repeat: the last row, per composite, after a route cut over 1,000 of them.

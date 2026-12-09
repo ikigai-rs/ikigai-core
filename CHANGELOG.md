@@ -19,15 +19,19 @@
   survives; a session's thread is also recorded on the entry, so the session's end-cut drops
   it. A run that reached out is stored under the chain's key as before, and so is an
   instance seen for the first time (sharing starts at its second sighting) or one only its
-  own resolution holds (a wrapper built per resolution): for those the switch does no worse
-  than off. One request counts once across its two lookups. Readouts: `urn:kernel:cache`
+  own resolution holds (a wrapper built per resolution, discounting the copy the kernel keeps
+  when grants are declared): for those the switch does no worse than off. Every answer an
+  identified instance computes, under either key, hangs from the instance's own thread,
+  which `endpoint_reloaded` cuts, so a reload reaches first sightings, runs that reached out
+  and composites over them; off, nothing records it and `endpoint_reloaded` does nothing.
+  One request counts once across its two lookups. Readouts: `urn:kernel:cache`
   marks leaf entries (`ik:leafEndpoint`, `ik:leafToken`, `ik:leafGeneration` in the Turtle
   face, which omits `ik:chain` for them), counts leaf hits and stores apart
   (`CacheCounts::leaf_hits`, `leaf_stores`, read by the new `Kernel::cache_counts`), and a
   traced leaf step carries `LEAF_NOTE`. `Invocation::grant` and `Invocation::issue_granted`
   now mark the run as reaching out (observable only with the switch on). Measured
-  (`--example leaf_key`, Apple M5 Max): every eligible read of a returning instance pays
-  about 130 to 145 ns with the switch on.
+  (`--example leaf_key`, Apple M5 Max): every eligible hit on a returning instance pays
+  about 145 to 155 ns with the switch on, and a computed run about 240 ns.
 
   **Upgrade:** nothing persisted changes: the cache is in memory. `CacheCounts` and
   `CacheRow` gained fields and are `#[non_exhaustive]`, so no consumer can have built one
