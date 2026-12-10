@@ -290,6 +290,10 @@ of `Invocation`, the only handle an endpoint gets from the kernel during a run:
 Beyond the invocation, an endpoint can read its own state (its instance is the identity)
 and process state, as any cacheable answer can.
 
+The `pinned_now`/`clock_pinned` and `grant` rows are handled by hand: the corridor is in every
+leaf key, and a grant read gives up the leaf key. [context-reads.md](context-reads.md) designs
+recording both reads instead, so that an answer varies only on what its run read.
+
 **Other departures from the design above, each on the side of caution:**
 
 1. Streams are not leaf answers (the design left them unspecified): a replayable stream is
