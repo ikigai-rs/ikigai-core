@@ -1,6 +1,6 @@
 # An application as one document, loaded live — design
 
-**Status:** design spike, proposed (ledger #4776, arc 3 of the platform stories, ledger #4772). One note;
+**Status:** design spike, DECIDED by Brian 2026-12-09 (ledger #4776, arc 3 of the platform stories, ledger #4772). One note;
 no implementation beyond `crates/ikigai-core/tests/application_document.rs`, which pins the worked
 example below. It extends [`space-declarations.md`](space-declarations.md): that note makes ONE
 space data; this one makes a whole application data. Names, vocabulary terms and bounds here are
@@ -16,7 +16,8 @@ application, WebAssembly-component ones included; **D-c** the loader is a librar
 `ikigai-module` that more than one host calls; **D-d** a document that arrives from elsewhere
 lands as a DRAFT, only a person publishes it, nothing loads on arrival.
 
-Open, each with a recommendation:
+Decided by Brian, 2026-12-09: 1–12 as recommended, with 8 choosing the loader's principal; 13 as
+(c); 14 and 15 as each states below. The recommendations stay as the reasoning.
 
 1. **Embed the arrangement; do not fork it.** The document holds the existing topology Turtle
    unchanged, and the loader hands the subgraph reachable from `app:arrangement` to
@@ -45,7 +46,8 @@ Open, each with a recommendation:
    ceiling's principal ([`principal-capability.md`](principal-capability.md), ledger #879). Recommend the
    effective capability carries the LOADER's principal, so what a published application does is
    attributed to the person who published it. Needs an owner choice: the alternative is a
-   principal of its own, `urn:application:id:{name}`, which needs a minting rule.
+   principal of its own, `urn:app:application:id:{name}`, which needs a minting rule.
+   **Decided: the loader's principal is carried.**
 9. **The s-expression subset is deliberately tiny** (§7): no booleans, floats, vectors, quote forms
    or keywords. IRIs and text are strings. *Recommend yes;* widening later is additive.
 10. **A live edit is a new draft, then a publish; the swap is atomic and the previous version
@@ -72,18 +74,25 @@ Open, each with a recommendation:
     effective authority, so no program can hold it whatever it declares; (c) both. *Recommend
     (c):* (b) alone stops an application's programs but not some other program a person
     delegated to; (a) alone depends on every door checking. Whichever is chosen, §5's rule below
-    holds.
-14. **Are the per-version resources partitions or types?** `urn:application:version:…`,
-    `…:part:…`, `…:need:…`, `…:authority:…` and `…:status:…` (§8) are written as partitions of
-    the application set. The house rule puts the type first, which could instead make each its
-    own type (`urn:application-version:…` or similar). Owner's question; no recommendation.
-15. **Should node IRIs name their keys?** The example's `…:need:1`, `…:request:new-game` and
-    `…:program:winner` partition by position, not by a named key (`…:need:index:1`,
-    `…:request:name:new-game`). Owner's question; no recommendation.
+    holds. **Decided: (c).**
+14. **Are the per-version resources partitions or types?** **Decided: types, in an `app`
+    namespace**, the shape of `urn:iki:ledger:item` beside `urn:iki:ledger:comment`. A partition
+    of a set answers members of that set; a version's parts, needs, authority and status are not
+    applications, and written as partitions of the application set they read as keys (`need`,
+    `part`) partitioning applications, with nothing to tell a type from a key or stop a later key
+    from colliding. So each is its own type after the namespace: `urn:app:application`,
+    `urn:app:version`, `urn:app:part`, `urn:app:need`, `urn:app:authority`, `urn:app:status`
+    (§8). The namespace matches the vocabulary prefix `app:` (decision 11).
+15. **Should node IRIs name their keys?** **Decided: yes.** A request, program or screen is
+    keyed by its name (`…:request:name:new-game`, `…:program:name:winner`,
+    `…:screen:name:board`). A need is keyed by what it needs (`…:need:kind:{kind}:name:{name}`,
+    the name last so it may itself be an IRI), never by position: `need:1` renames every need when
+    two are reordered, which breaks diffing two versions and the stable IRIs decision 2 relies on.
+    Where a need has no natural key, a content digest of the need (`…:need:digest:{digest}`).
 
 ## 1. What the document is
 
-One Turtle graph, one root node `<urn:application:id:{name}> a app:Application`. It states:
+One Turtle graph, one root node `<urn:app:application:id:{name}> a app:Application`. It states:
 
 | part | node kind | what it says |
 |---|---|---|
@@ -162,7 +171,7 @@ narrower where their own node declares less (`app:authority` on a part, again a 
 
 ## 4. Identity, versions, signing
 
-- **Application id:** `urn:application:id:{name}`; the name is the document's `app:name`, one
+- **Application id:** `urn:app:application:id:{name}`; the name is the document's `app:name`, one
   segment, no `:` (same grammar as other keys).
 - **Version:** the `ContentId` (decision 3) of the canonical form: every triple as N-Triples with
   full IRIs, minus any triple whose predicate is `app:signature` or `app:status`, sorted bytewise,
@@ -245,14 +254,14 @@ Singular, type first, every partition by a named key (names proposed; the house 
 
 | resource | what | verbs |
 |---|---|---|
-| `urn:application` | the set: names, each with its loaded and newest versions | source |
-| `urn:application:id:{name}` | one application | source (the loaded version's document), delete (retire all) |
-| `urn:application:version:app:{name}` | the versions of one application | source |
-| `urn:application:version:digest:{digest}` | one version's document, as Turtle (s-expression by negotiation) | source; sink creates a DRAFT of the posted document |
-| `urn:application:part:kind:{kind}:version:{digest}` | a version's parts of one kind (`space`, `request`, `program`, `screen`, `lens`) | source |
-| `urn:application:need:version:{digest}` | needs, stated and derived, each marked met or unmet on this host | source |
-| `urn:application:authority:version:{digest}` | declared, loader's, ceiling and the effective meet | source |
-| `urn:application:status:app:{name}` | draft/published/loaded/retired per version, who and when | source; sink publishes or retires |
+| `urn:app:application` | the set: names, each with its loaded and newest versions | source |
+| `urn:app:application:id:{name}` | one application | source (the loaded version's document), delete (retire all) |
+| `urn:app:version:application:{name}` | the versions of one application | source |
+| `urn:app:version:digest:{digest}` | one version's document, as Turtle (s-expression by negotiation) | source; sink creates a DRAFT of the posted document |
+| `urn:app:part:kind:{kind}:version:digest:{digest}` | a version's parts of one kind (`space`, `request`, `program`, `screen`, `lens`) | source |
+| `urn:app:need:version:digest:{digest}` | needs, stated and derived, each marked met or unmet on this host | source |
+| `urn:app:authority:version:digest:{digest}` | declared, loader's, ceiling and the effective meet | source |
+| `urn:app:status:application:{name}` | draft/published/loaded/retired per version, who and when | source; sink publishes or retires |
 
 Versions are immutable, so their answers are cacheable forever; status and the set are not.
 
@@ -283,30 +292,30 @@ id is the real hash of the text. The test reads this block from this file.
 @prefix ik:  <https://ikigai-rs.dev/ns#> .
 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 
-<urn:application:id:tic-tac-toe> a app:Application ;
+<urn:app:application:id:tic-tac-toe> a app:Application ;
     app:name "tic-tac-toe" ;
     app:format 1 ;
     app:arrangement <urn:ikigai:space:_:1> ;
-    app:needs <urn:application:id:tic-tac-toe:need:1> , <urn:application:id:tic-tac-toe:need:2> ;
+    app:needs <urn:app:application:id:tic-tac-toe:need:kind:evaluator:name:urn:ikigai:lang:scheme> , <urn:app:application:id:tic-tac-toe:need:kind:capability:name:urn:cap:store:write> ;
     app:authority "urn:cap:store:read" , "urn:cap:store:write" ;
-    app:requests <urn:application:id:tic-tac-toe:request:new-game> ;
-    app:programs <urn:application:id:tic-tac-toe:program:winner> ;
-    app:screens <urn:application:id:tic-tac-toe:screen:board> .
+    app:requests <urn:app:application:id:tic-tac-toe:request:name:new-game> ;
+    app:programs <urn:app:application:id:tic-tac-toe:program:name:winner> ;
+    app:screens <urn:app:application:id:tic-tac-toe:screen:name:board> .
 
-<urn:application:id:tic-tac-toe:need:1> a app:Need ;
+<urn:app:application:id:tic-tac-toe:need:kind:evaluator:name:urn:ikigai:lang:scheme> a app:Need ;
     app:needKind "evaluator" ;
     app:needName "urn:ikigai:lang:scheme" .
 
-<urn:application:id:tic-tac-toe:need:2> a app:Need ;
+<urn:app:application:id:tic-tac-toe:need:kind:capability:name:urn:cap:store:write> a app:Need ;
     app:needKind "capability" ;
     app:needName "urn:cap:store:write" .
 
-<urn:application:id:tic-tac-toe:request:new-game> a app:Request ;
+<urn:app:application:id:tic-tac-toe:request:name:new-game> a app:Request ;
     app:requestName "new-game" ;
     app:verb "sink" ;
     app:target "urn:ttt:board" .
 
-<urn:application:id:tic-tac-toe:program:winner> a app:Program ;
+<urn:app:application:id:tic-tac-toe:program:name:winner> a app:Program ;
     app:language "urn:ikigai:lang:scheme" ;
     app:answers "urn:ttt:winner" ;
     app:contentId "b3:15ec7e82111fa620f8ac4f8e576fc6f959c0aa129b96b3cdd62eb4fd0a22fd4a" ;
@@ -314,7 +323,7 @@ id is the real hash of the text. The test reads this block from this file.
   (let ((a (car cells)) (b (cadr cells)) (c (caddr cells)))
     (if (and (not (equal? a "")) (equal? a b) (equal? b c)) a "")))""" .
 
-<urn:application:id:tic-tac-toe:screen:board> a app:Screen ;
+<urn:app:application:id:tic-tac-toe:screen:name:board> a app:Screen ;
     app:screenName "board" ;
     app:source """(screen "board" (grid 3 3 (cell "urn:ttt:cell:{x}:{y}")) (text "urn:ttt:winner"))""" .
 
@@ -415,6 +424,6 @@ Accept decisions 1–12 as recommended, in this order: land the vocabulary (`app
 reader in `ikigai-module` with needs, authority and the draft/publish status, since they carry
 every refusal; then identity and signing; then the live edit, which depends on
 [`leaf-cache-across-arrangements.md`](leaf-cache-across-arrangements.md) for how little it can cut.
-The s-expression front end can come last: the stored form does not wait for it. Decision 8
-(principal), the signing trust roots (4) and what makes a publish a person's act (13) need the
-owner before anything ships; 14 and 15 are naming questions for the owner.
+The s-expression front end can come last: the stored form does not wait for it. Every decision
+is now taken (2026-12-09): 8 carries the loader's principal, 4 stands as recommended, 13 is (c), and
+the names follow 14 and 15.
