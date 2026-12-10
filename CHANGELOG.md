@@ -120,6 +120,13 @@
 
 ### Fixed
 
+- **`declare` builds for browsers with a fresh dependency resolution** (ledger #4850).
+  Enable the `wasm_js` backend for getrandom 0.4 as well as 0.3 on
+  `wasm32-unknown-unknown`. This is a patch.
+
+  **Upgrade:** once consumers require this release, they may drop their own getrandom 0.4
+  `wasm_js` workaround for `declare`.
+
 - Requests made from a self-delegating mapper and directly from the same level now share
   a cache entry when the mapper's found path differs only by consecutive copies of that
   level (ledger #4766). This is a patch-level change.
