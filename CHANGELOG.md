@@ -29,6 +29,107 @@
   non-zero wait is refused. A wake is a hint, never proof: read again. This is a patch-level
   addition.
 
+## 0.5.11 (2026-12-09)
+
+### Added
+
+- **An opt-in leaf key: an answer computed without a sub-request is shared across scopes and
+  survives a route cut** (ledger #4844, design `docs/design/leaf-cache-across-arrangements.md`).
+  `Kernel::with_leaf_key(true)`, off by default; off, no answer, entry, count, trace note or
+  readout line changes. On, a successful cacheable `Source` answer whose run issued no
+  sub-request, read no chain through selection and did not read its grant is keyed by the
+  settled request, the capability, the endpoint INSTANCE (a token the kernel assigns, never
+  reused, and a generation `Kernel::endpoint_reloaded` rotates), its grammar bindings, the
+  session threads on its route and the innermost temporal corridor (or live), and nothing
+  else of the chain. Leafness is observed per request, never declared: an endpoint can be a
+  leaf for one argument and a composite for another. The route's threads (a `Threaded`
+  space's, a missed space's, a frame's) hang from each delivery, never from the stored entry,
+  so a composite over a leaf is still cut when its route changes while the leaf's answer
+  survives; a session's thread is also recorded on the entry, so the session's end-cut drops
+  it. A run that reached out is stored under the chain's key as before, and so is an
+  instance seen for the first time (sharing starts at its second sighting) or one only its
+  own resolution holds (a wrapper built per resolution, discounting the copy the kernel keeps
+  when grants are declared): for those the switch does no worse than off. Every answer an
+  identified instance computes, under either key, hangs from the instance's own thread,
+  which `endpoint_reloaded` cuts, so a reload reaches first sightings, runs that reached out
+  and composites over them; off, nothing records it and `endpoint_reloaded` does nothing.
+  The instance registry is bounded at 4,096; a sweep that drops a LIVE instance cuts its
+  thread too, so nothing it computed outlives its identity (a recompute, paid only past
+  about 3,000 live instances).
+  One request counts once across its two lookups. Readouts: `urn:kernel:cache`
+  marks leaf entries (`ik:leafEndpoint`, `ik:leafToken`, `ik:leafGeneration` in the Turtle
+  face, which omits `ik:chain` for them), counts leaf hits and stores apart
+  (`CacheCounts::leaf_hits`, `leaf_stores`, read by the new `Kernel::cache_counts`), and a
+  traced leaf step carries `LEAF_NOTE`. `Invocation::grant` and `Invocation::issue_granted`
+  now mark the run as reaching out (observable only with the switch on). Measured
+  (`--example leaf_key`, Apple M5 Max): every eligible hit on a returning instance pays
+  about 145 to 155 ns with the switch on, and a computed run about 240 ns.
+
+  **Upgrade:** nothing persisted changes: the cache is in memory. `CacheCounts` and
+  `CacheRow` gained fields and are `#[non_exhaustive]`, so no consumer can have built one
+  with a literal. The vocabulary gained three properties, so the published vocabulary and
+  the namespace deploy move with the release (a patch).
+
+- Trace spans record their verb in a `verb` note (ledger #4773).
+  With `Tracer::wants_dependencies`, a tracer opts in to one `depends-on` note
+  per name in the answer's dependency set, up to 32, plus a `depends-on-more`
+  count if any were omitted. Cache hits use the stored set.
+  `Invocation::trace_note` drops the reserved keys `verb`, `depends-on`, and
+  `depends-on-more`. The `TraceEvent` fields and wire layout are unchanged.
+
+- `urn:kernel:uncached` now offers a live Turtle face for the bounded uncached
+  computation log and its cached failure footer (ledger #4782). The text face
+  is unchanged. This is a patch-level addition.
+
+- **`ArgSpec::requires`: the capabilities an argument adds** (ledger #4814, steps 1 to 5 of
+  `docs/design/argument-capabilities.md`). An input that needs more authority than its action
+  declares it: `ArgSpec::new("attach").optional().requires("urn:cap:email:attach")`. The floor
+  adds the scopes of each GIVEN input to the action's, before the cache and before dispatch, so
+  a holder of the action's scope alone is `Denied` for the input and the endpoint is never
+  entered. The sentence is ``denied: capability does not grant `urn:cap:email:attach` (declared
+  by `urn:email:send` for the input `attach`)``; `Error::lacking` lists the action's scopes,
+  then the inputs'. The action-level sentence is unchanged. `urn:kernel:validate` refuses the
+  same call at the input's `sh:resultPath`; `urn:kernel:actions` still offers the action and
+  says `ik:unavailableInput` (with `ik:lacks`) for an input the caller cannot use. `ActionMatch`
+  gains `unavailable: Vec<(String, Vec<String>)>`; `Description::required_scopes_for` and
+  `unsatisfied_scopes_for` take the given inputs.
+  An input present on every call cannot add authority, so `requires` is refused on one that
+  has a `default`, is `required`, is fixed, or is a binding: every request for that verb, and
+  for every verb the description does not declare, fails with `InvalidArgument` naming the
+  endpoint, the input and the rule (`Meta` is still answered), and `Description::validate`
+  refuses it. Declare such a scope on the action. A named request that fixes a gated input, or
+  declares one it always gives (`required`, a `default`), lifts its scopes onto its own action;
+  a name that declares an input the target gates keeps the target's scopes on it.
+  New term `ik:unavailableInput`; `ik:requires` and `ik:lacks` gain input-node readings. A
+  contract with no input `requires` keeps its JSON, Turtle and contract IRI. A patch (0.5.11).
+  **Upgrade:** nothing persisted changes shape. An endpoint that adopts the field keeps its own
+  run-time check for one release, because an older kernel ignores the field and would admit the
+  call; its contract IRI changes once, because the input node gains `ik:requires`, so a host that
+  pins contract IRIs re-reads them. `ArgSpecWire` does not deny unknown fields, so an older
+  kernel still deserializes a newer peer's JSON and drops `requires`: the limit is old kernel,
+  new peer. A host that builds `ActionMatch` by literal adds `unavailable: Vec::new()`.
+
+- **A swappable space for host-built doors, with every swap reported** (ledger #4813).
+  `Swappable` holds a space a host builds in Rust while it runs (gonk's browse roots, a
+  reloaded module, a discovered peer), which `DynamicSpace` cannot, since it builds from a
+  declaration against a registry. `Swappable::swap(&kernel, next)` replaces the inner space,
+  cuts the space's thread and calls `Kernel::bindings_changed`, in that order, and returns
+  the old space; there is no public way to do one step without the others. Its name and
+  thread are `urn:iki:space:swappable:{name}`. `Swappable::with_initial` sets the first
+  doors, `Swappable::frame` wraps a named level or confinement so an answer resolved inside
+  it is cut by a swap, and `Swappable::status` returns a `SwapStatus` (name, swap count,
+  time of the last swap by `with_clock`, else the kernel's clock). A host installs one
+  observer per kernel with `Kernel::set_swap_observer`; it receives a `SwapEvent` for every
+  `Swappable` swap and every successful `DynamicSpace` bind through that kernel, after the
+  cut, outside every lock. `DynamicSpace` is now built on `Swappable`; its behavior is
+  unchanged. Topology gains `SpaceKind::Swappable` and `ik:SwappableSpace`; `build` refuses
+  an `ik:SwappableSpace` node by name with `DeclarationError::Swappable`.
+
+  **Upgrade:** nothing persisted changes. `SpaceKind` and `DeclarationError` are
+  `#[non_exhaustive]`, so a consumer's wildcard arm receives the new variants. The
+  vocabulary gained a class, so the published vocabulary and the namespace deploy move
+  with the release (0.5.11, a patch).
+
 - The `decaying-cost-aware` cache policy is opt-in; `half_life_requests` is
   positive, defaults to 4096, and can be set per partition. All defaults remain
   unchanged (ledger #4764). This is a patch-level addition.

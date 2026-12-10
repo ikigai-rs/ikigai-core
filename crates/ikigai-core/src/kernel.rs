@@ -66,6 +66,7 @@ use crate::request::Request;
 use crate::seal::{SealError, SealOwner, Seals};
 use crate::select::{ActionMatch, TransreptionPolicy, TransreptionStep};
 use crate::space::{Fallback, LevelPath, Resolution, Scope, Space, SpaceEntry};
+use crate::thread_set::ThreadSet;
 use crate::uncached::{Declined, Uncached, UncachedLog};
 use crate::verb::Verb;
 
@@ -201,13 +202,79 @@ pub struct TraceEvent {
     /// a grant boundary — is visible in the tree, node by node: "under which
     /// capability" alongside "against which cache state".
     pub capability: Option<Vec<String>>,
-    /// Facts the endpoint attached to its own span via
-    /// [`Invocation::trace_note`](crate::Invocation::trace_note) — e.g. the LLM
-    /// facade noting which `model`/`provider` it resolved to, or the HTTP client
-    /// noting the redirect hops it followed. Empty unless the endpoint annotated.
-    /// (Wire note: adding this field changes the postcard layout — a host shipping
-    /// `TraceEvent`s over the wire must bump its protocol version when adopting.)
+    /// Kernel facts (including [`VERB_NOTE`] and opt-in [`DEPENDS_ON_NOTE`]) and
+    /// facts the endpoint attached via [`Invocation::trace_note`]. Notes from a
+    /// remote subtree are preserved when it is stitched into the caller's trace.
     pub notes: Vec<(String, String)>,
+}
+
+/// The [`TraceEvent::notes`] key for the span's verb: `source`, `sink`,
+/// `exists`, `delete`, or `meta`. Every locally recorded span has one.
+///
+/// ```
+/// use ikigai_core::{DEPENDS_ON_MORE_NOTE, DEPENDS_ON_NOTE, VERB_NOTE};
+///
+/// assert_eq!(VERB_NOTE, "verb");
+/// assert_eq!(DEPENDS_ON_NOTE, "depends-on");
+/// assert_eq!(DEPENDS_ON_MORE_NOTE, "depends-on-more");
+/// ```
+pub const VERB_NOTE: &str = "verb";
+
+/// The [`TraceEvent::notes`] key for a name in the answer's dependency set.
+/// When the tracer [opts in](Tracer::wants_dependencies), a span has one note
+/// per name, up to 32, using the same spelling as the text face of
+/// `urn:kernel:threads`. A cache hit uses the stored set. An empty set produces
+/// no dependency notes. Order is not part of the contract.
+pub const DEPENDS_ON_NOTE: &str = "depends-on";
+
+/// The [`TraceEvent::notes`] key for the decimal number of dependencies omitted
+/// when the span's set exceeds the 32-note limit.
+pub const DEPENDS_ON_MORE_NOTE: &str = "depends-on-more";
+
+const TRACE_DEPENDENCY_LIMIT: usize = 32;
+
+/// Borrow the set in the form the answer already holds it. Resolve its names
+/// only after both the tracing and dependency gates, without flattening it.
+enum TraceDependencies<'a> {
+    Answer(&'a Answer),
+    Threads(&'a ThreadSet),
+    Failure(&'a BTreeSet<Thread>),
+    None,
+}
+
+fn append_dependency_notes<'a>(
+    notes: &mut Vec<(String, String)>,
+    count: usize,
+    threads: impl Iterator<Item = &'a Thread>,
+) {
+    notes.extend(
+        threads
+            .take(TRACE_DEPENDENCY_LIMIT)
+            .map(|thread| (DEPENDS_ON_NOTE.to_string(), thread.as_str().to_string())),
+    );
+    if count > TRACE_DEPENDENCY_LIMIT {
+        notes.push((
+            DEPENDS_ON_MORE_NOTE.to_string(),
+            (count - TRACE_DEPENDENCY_LIMIT).to_string(),
+        ));
+    }
+}
+
+impl TraceDependencies<'_> {
+    fn append(self, notes: &mut Vec<(String, String)>) {
+        let threads = match self {
+            Self::Answer(answer) => answer.thread_set(),
+            Self::Threads(threads) => threads,
+            Self::Failure(threads) => {
+                append_dependency_notes(notes, threads.len(), threads.iter());
+                return;
+            }
+            Self::None => return,
+        };
+        if !threads.is_empty() {
+            append_dependency_notes(notes, threads.len(), threads.iter().map(|t| t.thread()));
+        }
+    }
 }
 
 /// The [`TraceEvent::notes`] key under which the kernel reports a CAPABILITY
@@ -554,6 +621,14 @@ pub const LEVEL_NOTE: &str = "level";
 /// ```
 pub const UNCACHED_NOTE: &str = "uncached";
 
+/// The [`TraceEvent::notes`] key under which the kernel marks a step keyed by the **leaf
+/// key** (ledger #4844, [`Kernel::with_leaf_key`]), paired with the leaf identity as
+/// `{endpoint} #{token}.{generation}`: on a hit served from a leaf entry (the event's
+/// `cache_hit` is true) and on a computation that issued no sub-request, whose answer is
+/// stored or meant to be stored under it. Never on a kernel with the leaf key off, so its
+/// events are byte-identical to before.
+pub const LEAF_NOTE: &str = "leaf";
+
 /// The [`TraceEvent::notes`] key under which the kernel marks a **revalidated** step
 /// (ledger #2534), paired with the deadline the endpoint gave in milliseconds since the
 /// epoch, e.g. `("revalidated", "1000000")`: the request's cache entry had expired by
@@ -674,6 +749,12 @@ pub const BINDINGS_THREAD: &str = "urn:kernel:bindings";
 pub trait Tracer: Send + Sync {
     /// Record one resolved invocation.
     fn record(&self, event: TraceEvent);
+
+    /// Whether to include recorded dependency names in this resolution's spans.
+    /// Defaults to `false`. A tracer should answer consistently for a resolution.
+    fn wants_dependencies(&self) -> bool {
+        false
+    }
 }
 
 /// The tracer behind [`TraceScope::delegated`].
@@ -684,6 +765,10 @@ struct Delegated {
 }
 
 impl Tracer for Delegated {
+    fn wants_dependencies(&self) -> bool {
+        self.inner.wants_dependencies()
+    }
+
     fn record(&self, mut event: TraceEvent) {
         if event.parent == self.parent {
             event.notes.extend(self.notes.iter().cloned());
@@ -743,6 +828,18 @@ impl TraceScope {
 
     fn record(&self, event: TraceEvent) {
         self.tracer.record(event);
+    }
+
+    fn record_local(&self, verb: Verb, mut event: TraceEvent) {
+        let verb = match verb {
+            Verb::Source => "source",
+            Verb::Sink => "sink",
+            Verb::Exists => "exists",
+            Verb::Delete => "delete",
+            Verb::Meta => "meta",
+        };
+        event.notes.push((VERB_NOTE.to_string(), verb.to_string()));
+        self.record(event);
     }
 }
 
@@ -812,6 +909,7 @@ pub struct Kernel {
     /// compatibility path; concurrent tracing uses the per-call
     /// [`issue_traced`](Self::issue_traced), which never consults it.
     tracer: Mutex<Option<Arc<dyn Tracer>>>,
+    swap_observer: Mutex<Option<Arc<crate::dynamic::SwapObserver>>>,
     tracing: AtomicBool,
     /// Monotonic span-id source for GLOBAL-slot traces (shared into their
     /// [`TraceScope`]s so successive one-shot traces keep unique ids). Per-call
@@ -865,6 +963,13 @@ pub struct Kernel {
     /// Whether the cone decides cache validity ([`with_cone_validity`](Self::with_cone_validity)).
     /// Off by default (ledger #4681).
     cone_validity: bool,
+    /// Whether an answer computed without a sub-request is keyed by its endpoint instance
+    /// instead of the chain ([`with_leaf_key`](Self::with_leaf_key)). Off by default
+    /// (ledger #4844).
+    leaf_key: bool,
+    /// The leaf identities this kernel assigned (ledger #4844): one token per endpoint
+    /// instance, never reused. Empty unless the leaf key is on.
+    leaf_ids: crate::leaf::LeafIdentities,
     /// Validate-and-retry at the top, with open changes (ledger #4724): `None` unless a host
     /// calls [`with_cut_retries`](Self::with_cut_retries), and then the retry bound.
     cut_retries: Option<u32>,
@@ -1007,6 +1112,17 @@ pub(crate) struct Floor {
     /// All of a declared verb's inputs, for telling an open set's undeclared argument from
     /// a declared one.
     all_inputs: Vec<(Verb, Readers)>,
+    /// Each declared verb's inputs that declare `requires` (ledger #4814): `(input, scope)`
+    /// in declaration order, the scopes the input ADDS to the verb's own when it is given.
+    gated: Vec<(Verb, Vec<(String, String)>)>,
+    /// Every `(input, scope)` any action declares, deduplicated by scope: what an undeclared
+    /// mutating verb needs beside [`every`](Self::every). Kept apart from `every` so
+    /// [`conceals`](Self::conceals) keeps deciding from the action's scopes only.
+    every_gated: Vec<(String, String)>,
+    /// A declaration the kernel cannot honor: `(verb, input, sentence)`, `None` for the
+    /// verb of a description that declares none. Every non-`Meta` request it concerns is
+    /// refused with the sentence ([`malformed`](Self::malformed)).
+    malformed: Vec<(Option<Verb>, String, String)>,
 }
 
 /// The names of one verb's inputs read as a body, shared like [`Defaults`].
@@ -1277,6 +1393,57 @@ impl Floor {
             .filter(|spec| !spec.arguments.is_closed())
             .map(|spec| spec.verb)
             .collect();
+        let gated_of = |inputs: &[crate::ArgSpec]| -> Vec<(String, String)> {
+            inputs
+                .iter()
+                .filter(|i| i.source == crate::describe::InputSource::Argument)
+                .flat_map(|i| i.requires.iter().map(|s| (i.name.clone(), s.clone())))
+                .collect()
+        };
+        let gated: Vec<(Verb, Vec<(String, String)>)> = specs
+            .iter()
+            .map(|spec| (spec.verb, gated_of(&spec.inputs)))
+            .collect();
+        let mut malformed: Vec<(Option<Verb>, String, String)> = Vec::new();
+        let mut check = |verb: Option<Verb>, inputs: &[crate::ArgSpec]| {
+            for input in inputs {
+                if let Some(rule) = input.requires_conflict() {
+                    malformed.push((
+                        verb,
+                        input.name.clone(),
+                        format!(
+                            "endpoint `{}`: the input `{}` {rule}",
+                            description.id.escape_debug(),
+                            input.name.escape_debug()
+                        ),
+                    ));
+                }
+            }
+        };
+        for spec in &specs {
+            check(Some(spec.verb), &spec.inputs);
+        }
+        if specs.is_empty() {
+            check(None, &description.inputs);
+            for action in &description.actions {
+                check(None, &action.inputs);
+            }
+        }
+        let mut every_gated: Vec<(String, String)> = Vec::new();
+        let mut add_gated = |(input, scope): &(String, String)| {
+            if !every_gated.iter().any(|(_, s)| s == scope) {
+                every_gated.push((input.clone(), scope.clone()));
+            }
+        };
+        gated.iter().flat_map(|(_, g)| g).for_each(&mut add_gated);
+        if specs.is_empty() {
+            gated_of(&description.inputs)
+                .iter()
+                .for_each(&mut add_gated);
+            for action in &description.actions {
+                gated_of(&action.inputs).iter().for_each(&mut add_gated);
+            }
+        }
         let declared: Vec<(Verb, Vec<String>)> = specs
             .into_iter()
             .map(|spec| (spec.verb, spec.requires))
@@ -1308,7 +1475,69 @@ impl Floor {
             value_inputs,
             open_arguments,
             all_inputs,
+            gated,
+            every_gated,
+            malformed,
         }
+    }
+
+    /// The sentence refusing a request with `verb` because the description declares
+    /// something the kernel cannot honor (an input with `requires` and a `default`,
+    /// `required`, a fixed value or a binding), and the input it names. The verb's own
+    /// declaration, `Source`'s for an undeclared `Exists`, and ANY verb's for a verb the
+    /// description does not declare; never `Meta`, which is answered from the description.
+    pub(crate) fn malformed(&self, verb: Verb) -> Option<(&str, &str)> {
+        if self.malformed.is_empty() || verb == Verb::Meta {
+            return None;
+        }
+        let concerns = |v: Option<Verb>| v.is_none() || v == Some(verb);
+        let declares = |verb: Verb| self.declared.iter().any(|(v, _)| *v == verb);
+        let source = verb == Verb::Exists && !declares(verb);
+        // A verb the description does not declare needs "every scope declared anywhere",
+        // which a malformed declaration (its scopes are in no table) falsifies: it is
+        // refused whenever ANY verb's declaration is malformed, never run (fail closed).
+        let undeclared = !declares(verb) && !(source && declares(Verb::Source));
+        self.malformed
+            .iter()
+            .find(|(v, ..)| undeclared || concerns(*v) || (source && *v == Some(Verb::Source)))
+            .map(|(_, input, sentence)| (input.as_str(), sentence.as_str()))
+    }
+
+    /// The `(input, scope)` pairs a request with `verb` adds to [`requirements`](Self::requirements),
+    /// in declaration order: each GIVEN input's for a declared verb (and `Source`'s for an
+    /// undeclared `Exists`); every input's for an undeclared verb that needs "every scope
+    /// declared anywhere"; none for `Meta`.
+    fn input_requirements(&self, verb: Verb, given: &dyn Fn(&str) -> bool) -> Vec<(&str, &str)> {
+        let row = |v: Verb| self.gated.iter().find(|(declared, _)| *declared == v);
+        let own = match verb {
+            Verb::Meta => return Vec::new(),
+            Verb::Exists if row(Verb::Exists).is_none() => row(Verb::Source),
+            _ => row(verb),
+        };
+        match own {
+            Some((_, pairs)) => pairs
+                .iter()
+                .filter(|(input, _)| given(input))
+                .map(|(input, scope)| (input.as_str(), scope.as_str()))
+                .collect(),
+            None => self
+                .every_gated
+                .iter()
+                .map(|(input, scope)| (input.as_str(), scope.as_str()))
+                .collect(),
+        }
+    }
+
+    /// Every scope a request with `verb` that gives the inputs `given` requires: the verb's
+    /// own, then each given input's, deduplicated, in declaration order.
+    pub(crate) fn requirements_for(&self, verb: Verb, given: &dyn Fn(&str) -> bool) -> Vec<String> {
+        let mut scopes: Vec<String> = self.requirements(verb).to_vec();
+        for (_, scope) in self.input_requirements(verb, given) {
+            if !scopes.iter().any(|s| s == scope) {
+                scopes.push(scope.to_string());
+            }
+        }
+        scopes
     }
 
     /// The inputs a request with `verb` takes as a name (ledger #2511), by the rule
@@ -1470,12 +1699,36 @@ impl Floor {
     /// `urn:kernel:validate` use, so what the manifold offers is exactly what the kernel
     /// admits. Empty ⇒ admitted. The refusal names the first in its sentence and carries
     /// them all on the error ([`Error::lacking`], ledger #3840).
-    fn unsatisfied(&self, request: &Request, capability: &Capability) -> Vec<String> {
-        self.requirements(request.verb)
+    ///
+    /// A GIVEN input that declares `requires` adds its scopes after the action's (ledger
+    /// #4814): given is present in `request.args`, after a named request's `fixed` values
+    /// and before declared defaults are injected. The second answer is the input the FIRST
+    /// scope comes from, when it is an input's: what the refusal's sentence names.
+    fn unsatisfied(
+        &self,
+        request: &Request,
+        capability: &Capability,
+    ) -> (Vec<String>, Option<String>) {
+        let mut lacking: Vec<String> = self
+            .requirements(request.verb)
             .iter()
             .filter(|scope| !crate::select::cap_satisfies(capability, scope))
             .cloned()
-            .collect()
+            .collect();
+        let mut first_input = None;
+        for (input, scope) in
+            self.input_requirements(request.verb, &|name| request.args.contains_key(name))
+        {
+            if crate::select::cap_satisfies(capability, scope) || lacking.iter().any(|s| s == scope)
+            {
+                continue;
+            }
+            if lacking.is_empty() {
+                first_input = Some(input.to_string());
+            }
+            lacking.push(scope.to_string());
+        }
+        (lacking, first_input)
     }
 }
 
@@ -1504,6 +1757,12 @@ fn undeclared_failure(
 struct Admission {
     /// Every scope the capability lacks; empty when the floor admits the request.
     lacking: Vec<String>,
+    /// The input the first of `lacking` is declared by, when it is an input's scope and
+    /// not the action's: the refusal's sentence names it (ledger #4814).
+    lacking_input: Option<String>,
+    /// The input and the sentence of a declaration the kernel cannot honor for this
+    /// request's verb ([`Floor::malformed`]): the request is refused with it.
+    malformed: Option<(String, String)>,
     /// Whether the refusal (or, for a `Meta`, the description) must answer as a name
     /// bound nowhere: see [`Floor::conceals`].
     conceal: bool,
@@ -1683,13 +1942,18 @@ impl FloorMemo {
         assign: Option<&dyn Fn(&str) -> u32>,
     ) -> Admission {
         let admission = |floor: &Floor, keep: Keep, row: u32| -> Admission {
+            let (lacking, lacking_input) = floor.unsatisfied(request, capability);
             Admission {
+                lacking_input,
+                malformed: floor
+                    .malformed(request.verb)
+                    .map(|(input, sentence)| (input.to_string(), sentence.to_string())),
                 row,
                 declared: floor.declared_defaults(request.verb).cloned(),
                 readers: floor.body_readers(request.verb),
                 references: floor.references(request.verb),
                 keep,
-                lacking: floor.unsatisfied(request, capability),
+                lacking,
                 conceal: floor.conceals(request.verb, capability),
                 defaults: floor
                     .defaults(request.verb)
@@ -2144,6 +2408,9 @@ struct Computed<'c, 'f> {
     cacheable_verb: bool,
     attempt: Option<u32>,
     failed: Option<&'f mut Dependencies>,
+    /// The leaf key's plan, when the switch is on and the request is eligible
+    /// (ledger #4844); stored under it only if the computation issued no sub-request.
+    leaf: Option<Box<crate::leaf::LeafPlan>>,
 }
 
 /// Where one request sits in a resolution, beyond the request and its capability:
@@ -2265,6 +2532,7 @@ impl Kernel {
             spawner: None,
             self_ref: None,
             tracer: Mutex::new(None),
+            swap_observer: Mutex::new(None),
             tracing: AtomicBool::new(false),
             span_counter: Arc::new(AtomicU64::new(0)),
             scheduler: None,
@@ -2277,6 +2545,8 @@ impl Kernel {
             max_depth: DEFAULT_MAX_DEPTH,
             clean_reuse: true,
             cone_validity: crate::cache::forced_shadow(),
+            leaf_key: false,
+            leaf_ids: crate::leaf::LeafIdentities::default(),
             cut_retries: None,
             failure_ceiling: DEFAULT_FAILURE_CEILING,
             retry: None,
@@ -3323,6 +3593,135 @@ impl Kernel {
         self
     }
 
+    /// Key an answer computed WITHOUT A SUB-REQUEST by its endpoint instance (builder;
+    /// ledger #4844, `docs/design/leaf-cache-across-arrangements.md`). **Off by default**,
+    /// and off it changes nothing: every answer, entry, count and trace is what it was.
+    ///
+    /// On, leafness is decided per REQUEST, from the run itself: a successful cacheable
+    /// `Source` answer whose computation issued no sub-request (and did not read its chain
+    /// through selection) is stored under a key of the settled request, the capability,
+    /// the endpoint instance (a token this kernel assigns it, and its generation, see
+    /// [`endpoint_reloaded`](Self::endpoint_reloaded)), the bindings it reads and the
+    /// innermost temporal corridor's name and pinned instant (or live), and nothing else of
+    /// the chain. Nothing is declared: one endpoint can be a leaf for one argument and a
+    /// composite for another. An answer that did issue a sub-request, or read chain context
+    /// the key does not hold ([`Invocation::grant`](crate::Invocation::grant)), is stored
+    /// under the chain's key, as without the switch. A session's thread on the route
+    /// ([`Threaded::session`](crate::Threaded::session)) is in the key and recorded on the
+    /// entry, so a leaf computed in a session is not served outside it and the session's
+    /// end-cut drops it. The trust is the one the cache already places in an answer marked
+    /// cacheable: it depends only on its request, its capability and the dependencies the
+    /// kernel recorded.
+    ///
+    /// **Two kinds of instance keep the chain's key**, so the switch is never worse than
+    /// off for them:
+    ///
+    /// - one ONLY ITS RESOLUTION HOLDS: a space that wraps every endpoint it resolves in a
+    ///   fresh opaque wrapper (an access log's timer, say) yields an instance no later
+    ///   request can reach, so it never enters the leaf key or its registry. Such a space
+    ///   gains nothing from the switch; it pays only the check.
+    /// - one SEEN FOR THE FIRST TIME: its first request is served and stored under the
+    ///   chain's key, and only a returning instance takes the leaf key. One a corridor
+    ///   builds afresh for each request never returns, and the chain's key, keyed by
+    ///   names, still hits for it. The cost is one computation per instance: sharing
+    ///   starts at its second sighting.
+    ///
+    /// So one instance reached from several chains is computed once from its second
+    /// sighting, and an arrangement change
+    /// that cuts the route above it keeps its answer: the route's threads hang from each
+    /// DELIVERY, never from the stored answer, so a composite that reads the leaf is still
+    /// cut when the route changes, and a rebinding that selects another endpoint never
+    /// reaches the old one's answer. A write to the leaf's own resource, or a cut of a
+    /// thread it declared, still cuts it and everything that read it.
+    ///
+    /// Resolution, the capability floor and the declared defaults run first, as for every
+    /// request; then the leaf key is tried, then the chain's. Not eligible: `Meta`,
+    /// `Exists`, writes, a forwarder (a view or named request), a request carrying a
+    /// by-reference or content-id argument, a stream, a stale entry offered for
+    /// revalidation. A failure is cached under the chain's key, as without the switch.
+    ///
+    /// Readouts: `urn:kernel:cache` marks each leaf entry with its identity and counts
+    /// leaf hits and stores apart ([`CacheCounts::leaf_hits`](crate::CacheCounts::leaf_hits),
+    /// [`leaf_stores`](crate::CacheCounts::leaf_stores)); a traced step keyed by it carries
+    /// [`LEAF_NOTE`]. ⚠ [`is_cached`](Self::is_cached) and [`is_cached_in`](Self::is_cached_in)
+    /// resolve nothing, so they cannot name an instance and answer for the chain's key only.
+    ///
+    /// **The registry is bounded** at 4,096 instances. A sweep drops dead instances first,
+    /// then live ones down to 3,072; an identity is never forgotten while answers that hang
+    /// from it are still cached, so each live instance it drops has its thread cut, and
+    /// everything it computed (under either key, and every composite over it) recomputes
+    /// under its next identity. That cost is paid only past about 3,000 live instances.
+    ///
+    /// ```
+    /// use std::sync::atomic::{AtomicUsize, Ordering};
+    /// use std::sync::Arc;
+    /// use futures::executor::block_on;
+    /// use ikigai_core::{
+    ///     Capability, EndpointSpace, Exact, FnEndpoint, Iri, Kernel, ReprType,
+    ///     Representation, Request, Scope, Verb,
+    /// };
+    ///
+    /// let runs = Arc::new(AtomicUsize::new(0));
+    /// let counted = Arc::clone(&runs);
+    /// let leaf = FnEndpoint::new("upper", move |_| {
+    ///     counted.fetch_add(1, Ordering::SeqCst);
+    ///     Ok(Representation::new(ReprType::new("text/plain"), b"HI".to_vec()).cacheable())
+    /// });
+    /// let kernel = Kernel::new(Arc::new(EndpointSpace::new().bind(Exact::new("urn:up"), leaf)))
+    ///     .with_leaf_key(true);
+    /// let cap = Capability::root();
+    /// let up = || Request::new(Verb::Source, Iri::parse("urn:up").unwrap());
+    /// let named = |name: &str| {
+    ///     Scope::empty().with_named(Iri::parse(name).unwrap(), Arc::new(EndpointSpace::new()))
+    /// };
+    /// // The first sighting takes the chain's key, as with the switch off.
+    /// block_on(kernel.issue(up(), &cap)).unwrap();
+    /// // Then two more chains reach the same instance, which issued no sub-request: one
+    /// // computation between them.
+    /// block_on(kernel.issue_in(up(), &cap, named("urn:ctx:a"))).unwrap();
+    /// block_on(kernel.issue_in(up(), &cap, named("urn:ctx:b"))).unwrap();
+    /// assert_eq!(runs.load(Ordering::SeqCst), 2);
+    /// assert_eq!(kernel.cache_counts().leaf_hits, 1);
+    /// ```
+    pub fn with_leaf_key(mut self, on: bool) -> Self {
+        self.leaf_key = on;
+        self
+    }
+
+    /// Say that `endpoint` changed its behavior IN PLACE (ledger #4844): a reload or a
+    /// reconfiguration that keeps the same instance. Its leaf identity's generation
+    /// rotates and the instance's own thread is cut, so nothing it computed before is
+    /// served again, whatever key stored it (a leaf entry, a first sighting's or a run's
+    /// under a chain's key, a composite over any of them), and an answer computed across
+    /// the call is not stored. A NEW instance needs no call: it gets its own token. Pass
+    /// the instance the host bound, not a wrapper a space put around it.
+    ///
+    /// It acts only with the leaf key on: off, no answer hangs from an instance, and this
+    /// is a no-op (as it is for an instance the kernel has not seen). A host with the
+    /// switch off says a change in place by cutting a thread its answers depend on, as
+    /// before.
+    ///
+    /// ⚠ The identity is the instance under core's own route hops only: behind any other
+    /// wrapper that a space keeps (a stable opaque wrapper), the WRAPPER is the identity, and
+    /// this call for the instance inside it does nothing. Pass the wrapper, or cut a thread
+    /// the answer depends on.
+    pub fn endpoint_reloaded(&self, endpoint: &Arc<dyn Endpoint>) {
+        self.cut_retired_instances();
+        if let Some(token) = self.leaf_ids.reloaded(endpoint) {
+            self.cut_thread(crate::leaf::instance_thread(token));
+        }
+    }
+
+    /// Cut the thread of every live instance the leaf registry's sweep evicted (ledger
+    /// #4844): its answers drop and recompute under its next identity, so a later reload,
+    /// which reaches only the new token, misses none of them. Called after the registry's
+    /// lock is released, so no cache lock is taken inside it.
+    fn cut_retired_instances(&self) {
+        for token in self.leaf_ids.take_retired() {
+            self.cut_thread(crate::leaf::instance_thread(token));
+        }
+    }
+
     /// Set the **failure ceiling** (builder; ledger #2657): the longest this kernel
     /// caches a failure an endpoint answered with a stated expiry
     /// ([`Invocation::failure_expires_at`](crate::Invocation::failure_expires_at)).
@@ -3733,6 +4132,27 @@ impl Kernel {
         self
     }
 
+    /// Install one observer for swaps reported through this kernel, replacing any prior observer.
+    /// The callback runs after the cut and binding report, with every lock and the open
+    /// change released, so it may swap again (a re-entrant swap is reported in turn). It
+    /// must not block. Concurrent swaps may be reported out of count order: order by
+    /// `swaps`. A panic is caught and cannot undo the swap where panics unwind; on
+    /// `wasm32-unknown-unknown` and any `panic = "abort"` host the process aborts instead.
+    pub fn set_swap_observer(&self, observer: Arc<crate::dynamic::SwapObserver>) {
+        *self.swap_observer.lock().unwrap_or_else(|e| e.into_inner()) = Some(observer);
+    }
+
+    pub(crate) fn report_swap(&self, event: crate::dynamic::SwapEvent) {
+        let observer = self
+            .swap_observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(observer) = observer {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer(event)));
+        }
+    }
+
     /// Install a [`Tracer`] to record each invocation of the *next* resolution. The
     /// `trace` command sets one around a single real `source`, then calls
     /// [`clear_tracer`](Self::clear_tracer). Takes `&self` (interior-mutable), so it
@@ -3768,8 +4188,9 @@ impl Kernel {
     #[allow(clippy::type_complexity)] // the lookup's facts, grouped in tuples; a named type would serve one call
     fn served_from_cache<'a>(
         &'a self,
-        (key, buffer, incoming, miss, run, depth): (
+        (key, leaf, buffer, incoming, miss, run, depth): (
             &'a CacheKey,
+            Option<(&'a CacheKey, &crate::leaf::LeafPlan)>,
             bool,
             Option<&Provenance>,
             &mut Miss<'a>,
@@ -3813,7 +4234,7 @@ impl Kernel {
         };
         if self.cache.has_failures() {
             if let Some(cached) = self.cache.get_failure(key, started, incoming, admit) {
-                if trace.is_some() {
+                if let Some(recording) = trace {
                     let mut notes = vec![
                         (FAILED_NOTE.to_string(), cached.error.kind().to_string()),
                         (
@@ -3823,7 +4244,16 @@ impl Kernel {
                     ];
                     notes.extend(hit.provenance());
                     self.trace_record(
-                        trace, request, capability, span, parent, started, true, notes, scope,
+                        recording,
+                        request,
+                        capability,
+                        span,
+                        parent,
+                        started,
+                        true,
+                        notes,
+                        scope,
+                        TraceDependencies::Failure(&cached.threads),
                     );
                 }
                 self.record_resolution(request, started, Outcome::Cached, credited(cached.row));
@@ -3839,9 +4269,43 @@ impl Kernel {
                 return Some(Err(cached.error));
             }
         }
-        let (cached, consumed, stored_row, clean) = self
-            .cache
-            .get_or_offer(key, started, buffer, incoming, miss, admit)?;
+        // A leaf is looked up under its own key and tag only (ledger #4844), and served with
+        // the route that reached it this time: a reader hangs from the current route.
+        // The leaf key first, then the chain's (ledger #4844): leafness is observed per
+        // request, so a request that issued a sub-request on its last run is under the
+        // chain's key. The two lookups count the request once (`cache::Pass`). An offer the
+        // second makes turns the request back into an ordinary one (`issue_answer`).
+        let (cached, consumed, stored_row, clean, leaf_hit) = match leaf {
+            Some((leaf_key, plan)) => match self.cache.get_leaf(
+                leaf_key,
+                &plan.identity,
+                started,
+                buffer,
+                incoming,
+                miss,
+                admit,
+            ) {
+                crate::cache::LeafLookup::Hit((cached, consumed, row, clean)) => {
+                    let cached = cached.with_route(&plan.route, |set| {
+                        self.cache
+                            .cone_set(plan.route.clone(), vec![Arc::clone(set)])
+                    });
+                    (cached, consumed, row, clean, true)
+                }
+                crate::cache::LeafLookup::Miss(cause) => {
+                    let (cached, consumed, row, clean) = self.cache.get_or_offer_after_leaf(
+                        key, cause, started, buffer, incoming, miss, admit,
+                    )?;
+                    (cached, consumed, row, clean, false)
+                }
+            },
+            None => {
+                let (cached, consumed, row, clean) = self
+                    .cache
+                    .get_or_offer(key, started, buffer, incoming, miss, admit)?;
+                (cached, consumed, row, clean, false)
+            }
+        };
         // A hit at depth `d` for an entry that consumed δ reaches `d + δ`: what the
         // issuing invocation's own δ counts (ledger #3792). And it is clean exactly when
         // the stored computation was (ledger #4581).
@@ -3857,17 +4321,24 @@ impl Kernel {
                 .memory_budget()
                 .cloned()
         });
-        self.trace_record(
-            trace,
-            request,
-            capability,
-            span,
-            parent,
-            started,
-            true,
-            hit.provenance(),
-            scope,
-        );
+        if let Some(recording) = trace {
+            let mut notes = hit.provenance();
+            if let (Some((_, plan)), true) = (leaf, leaf_hit) {
+                notes.push((LEAF_NOTE.to_string(), plan.identity.label()));
+            }
+            self.trace_record(
+                recording,
+                request,
+                capability,
+                span,
+                parent,
+                started,
+                true,
+                notes,
+                scope,
+                TraceDependencies::Answer(&cached),
+            );
+        }
         self.record_resolution(request, started, Outcome::Cached, credited(stored_row));
         Some(Ok(cached))
     }
@@ -3902,7 +4373,9 @@ impl Kernel {
 
     /// What a failed invocation depended on ([`Invocation::failure_dependencies`]),
     /// with the failure cached when its endpoint stated an expiry and `key` is given (a
-    /// cacheable verb): its expiry is then the time it is served until.
+    /// cacheable verb): its expiry is then the time it is served until. Return the
+    /// stored set separately for tracing, without changing the dependencies reported
+    /// to the issuing invocation.
     #[inline(never)]
     fn failed_dependencies(
         &self,
@@ -3911,14 +4384,14 @@ impl Kernel {
         error: &Error,
         taken: crate::cache::CutSnapshot,
         incoming: Option<&Provenance>,
-    ) -> Dependencies {
+    ) -> (Dependencies, Option<BTreeSet<Thread>>) {
         let request = invocation.request;
         let mut depended = invocation.failure_dependencies(&request.target);
-        if let Some((key, row)) = key {
+        let cached = if let Some((key, row)) = key {
             let stated = invocation
                 .stated_failure_expiry()
                 .map(|until| self.on_kernel_clock(until, invocation.scope().now()));
-            depended.failure_until = self.cache_failure(
+            self.cache_failure(
                 key,
                 request,
                 error,
@@ -3932,16 +4405,20 @@ impl Kernel {
                     clean: depended.clean,
                 },
                 row,
-            );
-        }
-        if let Some(until) = depended.failure_until {
+            )
+        } else {
+            None
+        };
+        let stored_threads = cached.map(|(until, threads)| {
+            depended.failure_until = Some(until);
             depended.expiry = Expiry::At(until);
-        }
-        depended
+            threads
+        });
+        (depended, stored_threads)
     }
 
     /// Store a failure its endpoint answered with a stated expiry (ledger #2657), and
-    /// say until when — `None` when it is not cached, which is every failure but one
+    /// return its deadline and stored set. Returns `None` for every failure but one
     /// that: stated an expiry; is not a denial or a miss; was answered on a kernel with
     /// a clock, before its expiry; depended on nothing volatile; and was not raced by a
     /// cut. The expiry is clamped to `now + failure_ceiling` and met with what the
@@ -3958,7 +4435,7 @@ impl Kernel {
         incoming: Option<&Provenance>,
         depth: crate::cache::DepthFacts,
         row: u32,
-    ) -> Option<Time> {
+    ) -> Option<(Time, BTreeSet<Thread>)> {
         let stated = stated?;
         // A denial has no thread to cut; a miss already hangs one; a depth refusal is
         // never cached (B.7): it is answered for the depth it was refused at, and a
@@ -4013,7 +4490,7 @@ impl Kernel {
                 row,
             )
             .ok()?;
-        Some(until)
+        Some((until, threads))
     }
 
     /// The cached failures (ledger #2657) as the `urn:kernel:cache` and
@@ -4216,13 +4693,13 @@ impl Kernel {
         }
     }
 
-    /// Report one resolved invocation into its resolution's [`TraceScope`], if the
-    /// resolution is being traced — tagged with its own `span` and its issuer's
+    /// Report one resolved invocation into its resolution's [`TraceScope`],
+    /// tagged with its own `span` and its issuer's
     /// `parent` span, so the events form a tree.
     #[allow(clippy::too_many_arguments)]
     fn trace_record(
         &self,
-        trace: &Option<TraceScope>,
+        recording: &TraceScope,
         request: &Request,
         capability: &Capability,
         span: Option<u64>,
@@ -4231,15 +4708,16 @@ impl Kernel {
         cache_hit: bool,
         mut notes: Vec<(String, String)>,
         scope: &Scope,
+        dependencies: TraceDependencies<'_>,
     ) {
-        let Some(recording) = trace else {
-            return;
-        };
         // The chain is disclosed on every event of a non-empty-chain resolution;
         // rendered here, inside the tracing gate, so an untraced issue never pays
         // for the string.
         notes.extend(scope_notes(scope));
-        recording.record(TraceEvent {
+        if recording.tracer.wants_dependencies() {
+            dependencies.append(&mut notes);
+        }
+        let event = TraceEvent {
             target: request.target.as_str().to_string(),
             thread: thread_label(),
             started,
@@ -4252,7 +4730,8 @@ impl Kernel {
             // hot path.
             capability: capability.scopes().map(|s| s.iter().cloned().collect()),
             notes,
-        });
+        };
+        recording.record_local(request.verb, event);
     }
 
     /// Report a CAPABILITY DENIAL into the resolution's [`TraceScope`] — the
@@ -4296,7 +4775,7 @@ impl Kernel {
         let mut notes = vec![(DENIED_NOTE.to_string(), lacking.to_string())];
         notes.extend(provenance_notes(trace, alias, answered, levels, &[], &[]));
         notes.extend(scope_notes(scope));
-        trace_scope.record(TraceEvent {
+        let event = TraceEvent {
             target: request.target.as_str().to_string(),
             thread: thread_label(),
             // Nothing ran: no start, no end.
@@ -4309,7 +4788,8 @@ impl Kernel {
             // beside the scope named in the note.
             capability: capability.scopes().map(|s| s.iter().cloned().collect()),
             notes,
-        });
+        };
+        trace_scope.record_local(request.verb, event);
     }
 
     /// Report a `Meta` the endpoint answered with [`Endpoint::meta_failure`] (ledger #4079)
@@ -4339,7 +4819,7 @@ impl Kernel {
         let mut notes = vec![(FAILED_NOTE.to_string(), error.kind().to_string())];
         notes.extend(provenance_notes(trace, alias, answered, levels, &[], &[]));
         notes.extend(scope_notes(scope));
-        trace_scope.record(TraceEvent {
+        let event = TraceEvent {
             target: request.target.as_str().to_string(),
             thread: thread_label(),
             started: None,
@@ -4349,7 +4829,8 @@ impl Kernel {
             parent,
             capability: capability.scopes().map(|s| s.iter().cloned().collect()),
             notes,
-        });
+        };
+        trace_scope.record_local(request.verb, event);
     }
 
     /// Report a NESTING-BUDGET refusal into the resolution's [`TraceScope`] — the
@@ -4377,7 +4858,7 @@ impl Kernel {
         let mut notes = vec![(DEPTH_NOTE.to_string(), depth.to_string())];
         notes.extend(alias_notes(alias));
         notes.extend(scope_notes(scope));
-        trace_scope.record(TraceEvent {
+        let event = TraceEvent {
             target: request.target.as_str().to_string(),
             thread: thread_label(),
             // Nothing ran: no start, no end.
@@ -4388,7 +4869,8 @@ impl Kernel {
             parent,
             capability: capability.scopes().map(|s| s.iter().cloned().collect()),
             notes,
-        });
+        };
+        trace_scope.record_local(request.verb, event);
     }
 
     /// Record a resolution that MISSED where the miss is not the whole story: after
@@ -4396,12 +4878,13 @@ impl Kernel {
     /// or inside a non-empty chain (the name may well be bound in the root, and the
     /// chain is why it was not reached). Nothing ran, so — like a denial — no
     /// observer inside an endpoint can ever report it. A plain miss in the empty
-    /// chain records nothing, unchanged.
+    /// chain records nothing, unchanged. Miss spans omit dependency notes so a
+    /// concealed refusal and a miss have the same notes.
     #[allow(clippy::too_many_arguments)]
     fn trace_miss(
         &self,
         trace: &Option<TraceScope>,
-        target: &Iri,
+        (target, verb): (&Iri, Verb),
         capability: &Capability,
         span: Option<u64>,
         parent: Option<u64>,
@@ -4422,7 +4905,7 @@ impl Kernel {
         if !scope.is_empty() {
             notes.push((SCOPE_MISS_NOTE.to_string(), target.as_str().to_string()));
         }
-        trace_scope.record(TraceEvent {
+        let event = TraceEvent {
             target: target.as_str().to_string(),
             thread: thread_label(),
             started: None,
@@ -4432,7 +4915,8 @@ impl Kernel {
             parent,
             capability: capability.scopes().map(|s| s.iter().cloned().collect()),
             notes,
-        });
+        };
+        trace_scope.record_local(verb, event);
     }
 
     /// Record a resolution that landed on a LIMITER: the request is about to be
@@ -4463,7 +4947,7 @@ impl Kernel {
         )];
         notes.extend(provenance_notes(trace, alias, answered, levels, &[], &[]));
         notes.extend(scope_notes(scope));
-        trace_scope.record(TraceEvent {
+        let event = TraceEvent {
             target: request.target.as_str().to_string(),
             thread: thread_label(),
             started: None,
@@ -4473,7 +4957,8 @@ impl Kernel {
             parent,
             capability: capability.scopes().map(|s| s.iter().cloned().collect()),
             notes,
-        });
+        };
+        trace_scope.record_local(request.verb, event);
     }
 
     /// The denial message for an unmet capability floor. When the target arrived
@@ -4491,20 +4976,25 @@ impl Kernel {
     fn denial_message(
         &self,
         scope: &str,
+        input: Option<&str>,
         request: &Request,
         capability: &Capability,
         alias: Option<&AliasHop>,
     ) -> String {
         let target = request.target.as_str();
+        // An input's scope names the input (ledger #4814); an action's sentence is unchanged.
+        let by = match input {
+            None => format!("declared by `{target}`"),
+            Some(input) => format!("declared by `{target}` for the input `{input}`"),
+        };
         let mut message = match scope.strip_suffix('*') {
-            None => format!("capability does not grant `{scope}` (declared by `{target}`)"),
-            Some("") => format!(
-                "capability does not grant `{scope}` (declared by `{target}`; any grant at \
-                 all satisfies it)"
-            ),
+            None => format!("capability does not grant `{scope}` ({by})"),
+            Some("") => {
+                format!("capability does not grant `{scope}` ({by}; any grant at all satisfies it)")
+            }
             Some(prefix) => format!(
-                "capability does not grant `{scope}` (declared by `{target}`; any grant \
-                 under `{prefix}` satisfies it)"
+                "capability does not grant `{scope}` ({by}; any grant under `{prefix}` \
+                 satisfies it)"
             ),
         };
         let Some(hop) = alias else {
@@ -5247,14 +5737,14 @@ impl Kernel {
         // operation issues no sub-requests), so a denial, which `issue_kernel`
         // records itself, takes exactly one span as before. Still absent from the
         // constraint window: these are introspection, not throughput.
-        let record = |cache_hit: bool, mut notes: Vec<(String, String)>| {
-            if trace.is_some() {
+        let record = |cache_hit: bool, mut notes: Vec<(String, String)>, dependencies| {
+            if let Some(recording) = &trace {
                 let mut all = alias_notes(alias.as_ref());
                 all.extend(defaulted_note(&defaulted));
                 all.append(&mut notes);
-                let span = trace.as_ref().map(TraceScope::next_span);
+                let span = Some(recording.next_span());
                 self.trace_record(
-                    &trace,
+                    recording,
                     &request,
                     capability,
                     span,
@@ -5263,6 +5753,7 @@ impl Kernel {
                     cache_hit,
                     all,
                     event_chain,
+                    dependencies,
                 );
             }
         };
@@ -5272,7 +5763,7 @@ impl Kernel {
                 self.cache
                     .get_answer(&key, started, buffer, incoming.as_ref(), &mut miss)
             {
-                record(true, Vec::new());
+                record(true, Vec::new(), TraceDependencies::Answer(&cached));
                 return Ok(cached);
             }
         }
@@ -5285,6 +5776,7 @@ impl Kernel {
                     record(
                         false,
                         vec![(FAILED_NOTE.to_string(), error.kind().to_string())],
+                        TraceDependencies::None,
                     );
                     return Err(error);
                 }
@@ -5346,7 +5838,11 @@ impl Kernel {
         } else {
             vec![(UNCACHED_NOTE.to_string(), why.to_string())]
         };
-        record(false, notes);
+        record(
+            false,
+            notes,
+            TraceDependencies::Threads(representation.thread_set()),
+        );
         Ok(Answer::Body(representation))
     }
 
@@ -5420,15 +5916,15 @@ impl Kernel {
             }
         }
         .await;
-        if trace.is_some() {
+        if let Some(recording) = &trace {
             let mut notes = alias_notes(alias.as_ref());
             notes.extend(defaulted_note(&defaulted));
             if let Err(error) = &result {
                 notes.push((FAILED_NOTE.to_string(), error.kind().to_string()));
             }
-            let span = trace.as_ref().map(TraceScope::next_span);
+            let span = Some(recording.next_span());
             self.trace_record(
-                &trace,
+                recording,
                 &request,
                 capability,
                 span,
@@ -5437,6 +5933,7 @@ impl Kernel {
                 false,
                 notes,
                 &Scope::empty(),
+                TraceDependencies::None,
             );
         }
         result.map(|repr| Answer::Body(repr.into_body()))
@@ -5528,6 +6025,25 @@ impl Kernel {
         // The whole chain's fingerprint guarantees that (over-partitioned, sound);
         // the empty chain's is 0, so this key is unchanged for plain `issue`.
         let key = CacheKey::new(id, capability_key(capability)).in_scope(scope.fingerprint());
+        // ★ THE LEAF KEY, opt-in (ledger #4844): a `Source` answer computed without a
+        // sub-request is keyed by its endpoint instance instead of the chain, with the
+        // route's threads attached to each delivery rather than stored (`crate::leaf`).
+        // Leafness is the REQUEST's, observed on the run, never declared. Boxed, so a
+        // kernel with the switch off pays one pointer of frame for it. Failures stay under
+        // `key`.
+        let (leaf, instance) = if self.leaf_key && cacheable_verb {
+            self.leaf_plan(
+                (&resolved.endpoint, answering.as_ref()),
+                (&request, id, bindings),
+                capability,
+                &scope,
+                references.is_some(),
+            )
+        } else {
+            (None, None)
+        };
+        // The leaf key, copied out: the lookup's miss guard borrows it for this frame.
+        let leaf_key = leaf.as_ref().map(|plan| plan.key);
         // ★ A STALE ANSWER OFFERED, NOT EVICTED (ledger #2534). An entry that expired by
         // time only and carries an origin validator comes back as an offer: the endpoint
         // is invoked as usual with it in hand (`Invocation::stale`), through `Revalidate`,
@@ -5540,7 +6056,7 @@ impl Kernel {
         // it hung from (`served_from_cache`).
         if cacheable_verb {
             if let Some(served) = self.cached_answer(
-                &key,
+                (&key, leaf_key.as_ref().zip(leaf.as_deref())),
                 &request,
                 capability,
                 (&trace, &scope, &run),
@@ -5554,6 +6070,9 @@ impl Kernel {
                 return served;
             }
         }
+        // An offer of a stale entry under the chain's key is revalidated the ordinary way
+        // (ledger #2534): this request is no longer a leaf's (ledger #4844).
+        let mut leaf = if miss.offer.is_some() { None } else { leaf };
 
         // Facts the endpoint attaches to its own span via `Invocation::trace_note`
         // (hoisted out of the invocation arm — Meta does not invoke the described endpoint).
@@ -5624,12 +6143,30 @@ impl Kernel {
             // body follows above: see `SettleReferences`. Only when an argument is a
             // reference the contract says how to settle; the identity above is the
             // reference, so the referent's thread is what invalidates the answer.
-            let endpoint = settle_references(
-                &resolved.endpoint,
-                &request,
-                references,
-                miss.offer.as_ref(),
-            );
+            // Under the leaf plan the endpoint is invoked under its route hops, whose threads
+            // are attached to the delivery instead (`crate::leaf`); such a request takes no
+            // reference and no offer.
+            // Every answer an identified instance computes hangs from its thread, whatever
+            // key it is stored under, so `endpoint_reloaded` reaches it (`leaf::instance_thread`).
+            if let Some(thread) = &instance {
+                invocation.depends_on(thread.clone());
+            }
+            let endpoint = match leaf.as_deref() {
+                Some(plan) => {
+                    // A session's thread is the resource's too: recorded, so its end-cut
+                    // drops the entry (`LeafPlan::held`).
+                    for thread in &plan.held {
+                        invocation.depends_on(thread.clone());
+                    }
+                    Arc::clone(&plan.endpoint)
+                }
+                None => settle_references(
+                    &resolved.endpoint,
+                    &request,
+                    references,
+                    miss.offer.as_ref(),
+                ),
+            };
             let representation = match endpoint.invoke_body(&invocation).await {
                 Ok(representation) => {
                     reach = invocation.reach();
@@ -5650,6 +6187,12 @@ impl Kernel {
                 // it may carry a path or a host), timed like any invocation that ran,
                 // with whatever the endpoint noted before it failed. `FAILED_NOTE`.
                 Err(error) => {
+                    // A failure carries the route a leaf's hops would have added.
+                    if let Some(plan) = leaf.as_deref() {
+                        for thread in &plan.route {
+                            invocation.depends_on(thread.clone());
+                        }
+                    }
                     return Err(self.invoke_failed(
                         error,
                         &invocation,
@@ -5667,6 +6210,16 @@ impl Kernel {
                     ));
                 }
             };
+            // ★ LEAFNESS IS OBSERVED, PER REQUEST (ledger #4844): a computation that issued
+            // a sub-request (or read its chain through selection) is not a leaf on this run,
+            // whatever it does for other arguments. It goes back to the chain's key, its
+            // route recorded as its hops would have recorded it.
+            if let (Some(plan), true) = (leaf.as_deref(), invocation.reached_out()) {
+                for thread in &plan.route {
+                    invocation.depends_on(thread.clone());
+                }
+                leaf = None;
+            }
             // A `revalidated` answer `Revalidate` did not turn into a stored body answered
             // an invocation that was offered nothing (ledger #2534).
             let (representation, notes, wrote_nothing) = self.invoked(
@@ -5727,6 +6280,7 @@ impl Kernel {
             cacheable_verb,
             attempt,
             failed,
+            leaf,
         })
     }
 
@@ -5958,7 +6512,7 @@ impl Kernel {
                     let mut notes = vec![(SEALED_NOTE.to_string(), message.clone())];
                     notes.extend(alias_notes(alias.as_ref()));
                     notes.extend(scope_notes(&scope));
-                    recording.record(TraceEvent {
+                    let event = TraceEvent {
                         target: request.target.as_str().to_string(),
                         thread: thread_label(),
                         started: None,
@@ -5968,7 +6522,8 @@ impl Kernel {
                         parent,
                         capability: capability.scopes().map(|s| s.iter().cloned().collect()),
                         notes,
-                    });
+                    };
+                    recording.record_local(request.verb, event);
                 }
                 return Err(Error::Endpoint(message));
             }
@@ -5989,7 +6544,7 @@ impl Kernel {
                 }
                 self.trace_miss(
                     &trace,
-                    &request.target,
+                    (&request.target, request.verb),
                     capability,
                     span,
                     parent,
@@ -6123,6 +6678,8 @@ impl Kernel {
         // `Resolved::canonical`.
         let Admission {
             lacking,
+            lacking_input,
+            malformed,
             conceal,
             defaults,
             binding_defaults,
@@ -6157,7 +6714,15 @@ impl Kernel {
             } else {
                 alias
             };
-            self.trace_miss(&trace, target, capability, span, parent, hop, &scope);
+            self.trace_miss(
+                &trace,
+                (target, request.verb),
+                capability,
+                span,
+                parent,
+                hop,
+                &scope,
+            );
             return Err(Error::Unresolved(target.clone()));
         }
         // What the cache-status probe will prefill this name with, so it keys the next
@@ -6210,11 +6775,22 @@ impl Kernel {
         // #3840), so a host's door can log which capability was missing without parsing
         // the sentence; the sentence and the trace note name the first, as they always
         // have.
+        // A description the kernel cannot honor (an input with `requires` and a `default`,
+        // `required`, a fixed value or a binding, ledger #4814) is refused for the verb it
+        // concerns, and for every verb the description does not declare, before any floor
+        // answer: the endpoint is never entered, and nothing panics.
+        if let Some((input, sentence)) = malformed {
+            return Err(Error::InvalidArgument {
+                name: input,
+                detail: sentence,
+            });
+        }
         if let Some(first) = lacking.first() {
             self.trace_denial(
                 &trace, &request, capability, span, parent, first, alias, answered, levels, &scope,
             );
-            let message = self.denial_message(first, &request, capability, alias);
+            let message =
+                self.denial_message(first, lacking_input.as_deref(), &request, capability, alias);
             return Err(Error::Denied(Denial::lacking(message, lacking)));
         }
 
@@ -6266,6 +6842,61 @@ impl Kernel {
         Ok(None)
     }
 
+    /// The leaf key's plan for one request (ledger #4844, [`with_leaf_key`](Self::with_leaf_key)):
+    /// `None` when it is not eligible, and the request then takes the chain's key as on a
+    /// kernel with the switch off. Called after resolution, the floor and the defaults,
+    /// for every cacheable verb; whether the answer is stored under it is decided after the
+    /// run, by whether the run issued a sub-request.
+    #[cold]
+    #[allow(clippy::type_complexity)] // the plan and the instance's thread, for one caller
+    fn leaf_plan(
+        &self,
+        (resolved, answering): (&Arc<dyn Endpoint>, Option<&Arc<dyn Endpoint>>),
+        (request, id, bindings): (&Request, crate::request::RequestId, &Bindings),
+        capability: &Capability,
+        scope: &Scope,
+        references: bool,
+    ) -> (Option<Box<crate::leaf::LeafPlan>>, Option<Thread>) {
+        let peeled = crate::leaf::peel(resolved);
+        // A forwarder issues its target's request, whose instance records its own thread.
+        // An instance only this resolution holds is never reached again: it is never
+        // registered, and nothing can reload it.
+        if peeled.endpoint.forwards().is_some() || !peeled.is_held_elsewhere(answering) {
+            return (None, None);
+        }
+        let (identity, earlier) = self.leaf_ids.identify_once(&peeled.endpoint);
+        // Only a new registration sweeps, so only then can there be tokens to cut.
+        if !earlier {
+            self.cut_retired_instances();
+        }
+        let thread = crate::leaf::instance_thread(identity.token);
+        // A `Source` only; never with the cone deciding validity (its sets are built for the
+        // chain's key, ledger #4681). A reference or an interned body is read through the
+        // chain or the run, not the request's bytes: such a request is keyed by its chain.
+        // And an instance seen for the first time may never be seen again
+        // (`LeafIdentities::seen`): the chain's key, as off.
+        if request.verb != Verb::Source
+            || self.cone_validity
+            || references
+            || !earlier
+            || request
+                .args
+                .values()
+                .any(|arg| !matches!(arg, crate::arg::ArgRef::Inline(_)))
+        {
+            return (None, Some(thread));
+        }
+        let partition = crate::leaf::partition(&identity, &peeled.held, bindings, scope);
+        let plan = crate::leaf::LeafPlan {
+            key: CacheKey::new(id, capability_key(capability)).in_scope(partition),
+            endpoint: peeled.endpoint,
+            route: peeled.route,
+            held: peeled.held,
+            identity,
+        };
+        (Some(Box::new(plan)), Some(thread))
+    }
+
     /// The representation-cache lookup of [`issue_answer`](Self::issue_answer): a stored
     /// answer served for `request`, or a stale one left in `offer` (see
     /// [`served_from_cache`](Self::served_from_cache)), with `served_hit` set when one was.
@@ -6276,7 +6907,7 @@ impl Kernel {
     #[allow(clippy::type_complexity)] // the same facts, grouped in tuples; a named type would serve one call
     fn cached_answer<'a>(
         &'a self,
-        key: &'a CacheKey,
+        (key, leaf): (&'a CacheKey, Option<(&'a CacheKey, &crate::leaf::LeafPlan)>),
         request: &Request,
         capability: &Capability,
         (trace, scope, run): (&Option<TraceScope>, &Scope, &crate::run::IssueContext),
@@ -6316,7 +6947,7 @@ impl Kernel {
             row,
         };
         let served =
-            self.served_from_cache((key, buffer, incoming, miss, run, depth), failed, hit)?;
+            self.served_from_cache((key, leaf, buffer, incoming, miss, run, depth), failed, hit)?;
         if let Some(served_hit) = served_hit {
             *served_hit = true;
         }
@@ -6516,11 +7147,13 @@ impl Kernel {
             why.deps = invocation.take_volatile_dependencies();
             why.upstream = upstream == Expiry::Always;
         }
-        let mut trace_notes = invocation.take_trace_notes();
-        // The rewrite and the answering space are provenance of the invocation,
-        // so they lead the endpoint's own notes rather than being appended after.
-        let mut notes = provenance_notes(trace, alias, answered, levels, defaulted, collected);
-        notes.append(&mut trace_notes);
+        let mut notes = Vec::new();
+        if trace.is_some() {
+            // The rewrite and the answering space lead the endpoint's own notes.
+            // No tracer means no notes to drain and no reason to take their lock.
+            notes = provenance_notes(trace, alias, answered, levels, defaulted, collected);
+            notes.append(&mut invocation.take_trace_notes());
+        }
         // ★ AN OPEN-ENDED BODY ENDS AT THE RUN'S DEADLINE (ledger #2237). A one-shot
         // stream read past `not_after` ends with `OverBudget` at the first chunk that
         // arrives late, never as a clean end: a live feed with no deadline would
@@ -6590,7 +7223,7 @@ impl Kernel {
             &[String],
         ),
     ) -> Error {
-        let depended = self.failed_dependencies(
+        let (depended, stored_threads) = self.failed_dependencies(
             invocation,
             cacheable_verb.then_some((key, row)),
             &error,
@@ -6598,9 +7231,6 @@ impl Kernel {
             incoming,
         );
         let cached_until = depended.failure_until;
-        if let Some(failed) = failed {
-            *failed = depended;
-        }
         // Facts the endpoint noted before it failed, and why the failure was not cached.
         let mut trace_notes = Vec::new();
         let live_clock = cacheable_verb && invocation.read_live_clock();
@@ -6620,7 +7250,7 @@ impl Kernel {
                 why,
             );
         }
-        if trace.is_some() {
+        if let Some(recording) = trace {
             let mut notes = vec![(FAILED_NOTE.to_string(), error.kind().to_string())];
             notes.append(&mut trace_notes);
             if let Some(until) = cached_until {
@@ -6643,8 +7273,20 @@ impl Kernel {
             ));
             notes.append(&mut invocation.take_trace_notes());
             self.trace_record(
-                trace, request, capability, span, parent, started, false, notes, scope,
+                recording,
+                request,
+                capability,
+                span,
+                parent,
+                started,
+                false,
+                notes,
+                scope,
+                TraceDependencies::Failure(stored_threads.as_ref().unwrap_or(&depended.threads)),
             );
+        }
+        if let Some(failed) = failed {
+            *failed = depended;
         }
         // ★ A WRITE THAT RAN AND FAILED CUTS BY DEFAULT (ledger #1105). The
         // endpoint was entered, so it may have changed state before it
@@ -6710,7 +7352,19 @@ impl Kernel {
             cacheable_verb,
             attempt,
             failed,
+            leaf,
         } = computed;
+        // ★ A STREAM IS NOT A LEAF ANSWER (ledger #4844): only a buffered answer is stored
+        // under the leaf key. A replayable stream takes the chain's key as it would with the
+        // switch off, so it carries its route in the entry too, as the hops would have put
+        // it.
+        let (leaf, representation) = match leaf {
+            Some(plan) if matches!(representation.bytes, crate::Body::Replay(_)) => {
+                let threads = representation.thread_set().with_names(&plan.route);
+                (None, representation.with_threads(threads))
+            }
+            leaf => (leaf, representation),
+        };
         let consumed = (reach - depth).max(offer.as_ref().map_or(0, |offer| offer.consumed));
         // …and is clean only if the offered computation was too (ledger #4581).
         let clean = clean && offer.as_ref().is_none_or(|offer| offer.clean);
@@ -6747,7 +7401,30 @@ impl Kernel {
             // replaces it, and a refreshed one is stored afresh below, through the same
             // lost-cut check as any store (ledger #2534).
             self.cache.discard(&key, &offer);
-            if why.is_empty() {
+            if let (true, Some(plan)) = (why.is_empty(), leaf.as_deref()) {
+                // ★ THE LEAF STORE (ledger #4844): under the leaf key, with only what the
+                // invocation recorded, so the route's threads hang from each delivery and
+                // never from the entry. Through the same lost-cut check as any store; and an
+                // answer computed across a reload of its instance is stale on arrival too.
+                let stored = if self.leaf_ids.is_current(&plan.endpoint, &plan.identity) {
+                    self.cache.store_leaf_outcome(
+                        plan.key,
+                        plan.identity.clone(),
+                        request.target.as_str().to_string(),
+                        &representation,
+                        taken,
+                        self.elapsed_since(started),
+                        incoming.as_ref(),
+                        row,
+                    )
+                } else {
+                    Err(Declined::CutInFlight)
+                };
+                match stored {
+                    Ok(()) => tally.stored = true,
+                    Err(declined) => why.declined = Some(declined),
+                }
+            } else if why.is_empty() {
                 // The store may still decline: `taken` predates the invocation, so a
                 // cut that landed while it ran means this representation is already
                 // stale; and the policy may not admit it.
@@ -6797,18 +7474,27 @@ impl Kernel {
             failed.clean = clean;
         }
 
+        // A leaf's delivery hangs from the route that reached it (ledger #4844).
+        let route: &[Thread] = leaf.as_deref().map_or(&[], |plan| &plan.route);
+        if let (Some(plan), true) = (leaf.as_deref(), trace.is_some()) {
+            trace_notes.push((LEAF_NOTE.to_string(), plan.identity.label()));
+        }
+
         // Computed (not served from cache) — record after the invocation completes.
-        self.trace_record(
-            &trace,
-            &request,
-            capability,
-            span,
-            parent,
-            started,
-            false,
-            trace_notes,
-            &scope,
-        );
+        if let Some(recording) = &trace {
+            self.trace_record(
+                recording,
+                &request,
+                capability,
+                span,
+                parent,
+                started,
+                false,
+                trace_notes,
+                &scope,
+                TraceDependencies::Threads(representation.thread_set()),
+            );
+        }
         self.record_resolution(&request, started, Outcome::Computed, tally);
 
         // A mutating verb normally invalidates its target: cut the thread named
@@ -6821,7 +7507,10 @@ impl Kernel {
         if request.verb.is_mutating() && !nothing_written {
             self.cut_thread(request.target.as_str());
         }
-        Ok(Answer::Body(representation).budgeted(|| pool))
+        let answer = Answer::Body(representation).with_route(route, |set| {
+            self.cache.cone_set(route.to_vec(), vec![Arc::clone(set)])
+        });
+        Ok(answer.budgeted(|| pool))
     }
 
     /// Cut a golden thread: invalidate every cached representation that depends on
@@ -7359,6 +8048,14 @@ impl Kernel {
                     c.miss_evicted,
                     c.miss_unusable
                 ));
+                // Leaf hits and stores (ledger #4844), counted apart from the scoped ones
+                // above; printed only with the switch on, so the face is unchanged off.
+                if self.leaf_key {
+                    body.push_str(&format!(
+                        "  leaf  hits {}, stores {}\n",
+                        c.leaf_hits, c.leaf_stores
+                    ));
+                }
                 if overlap_counting {
                     let misses = c.miss_never
                         + c.miss_expired
@@ -7387,9 +8084,11 @@ impl Kernel {
                         format!("{} threads", row.threads)
                     };
                     let size = human_size(row.bytes);
-                    let scope = match row.scope {
-                        0 => "root".to_string(),
-                        fingerprint => names
+                    let scope = match (&row.leaf, row.scope) {
+                        // A leaf entry's key holds no chain: name its identity instead.
+                        (Some(leaf), _) => format!("leaf {}", leaf.label()),
+                        (None, 0) => "root".to_string(),
+                        (None, fingerprint) => names
                             .get(&fingerprint)
                             .cloned()
                             .unwrap_or_else(|| format!("{fingerprint:016x}")),
@@ -7452,7 +8151,7 @@ impl Kernel {
             // own is not seen (`Kernel::canonical`); ask by the name `explain` reports.
             ("uncached", Verb::Source) => {
                 require_cap("urn:cap:kernel:inspect")?;
-                kernel_single_face(request, "text/plain")?;
+                let turtle = kernel_face(request)?;
                 let asked = match kernel_arg(request, "target").map(str::trim) {
                     None => None,
                     Some(target) => {
@@ -7473,6 +8172,18 @@ impl Kernel {
                         .chain(canonical.as_ref().map(Iri::as_str))
                         .collect()
                 });
+                if turtle {
+                    let mut body = self
+                        .uncached
+                        .lock()
+                        .expect("uncached lock")
+                        .render_turtle(names.as_deref());
+                    crate::uncached::write_failures_turtle(
+                        &mut body,
+                        self.cache.failure_rows_at(self.now_stamp()),
+                    );
+                    return Ok(kernel_turtle(body));
+                }
                 let mut body = self
                     .uncached
                     .lock()
@@ -7820,6 +8531,9 @@ impl Kernel {
                     // not be a legal IRI in Turtle, and downstream RDF parsers must keep
                     // parsing the whole manifold.
                     let mut body = String::from("@prefix ik: <https://ikigai-rs.dev/ns#> .\n");
+                    // The input nodes a caller's missing scopes are said on (ledger #4814),
+                    // once each: matches that share a contract share its input nodes.
+                    let mut lacks: BTreeMap<String, Vec<String>> = BTreeMap::new();
                     for m in &matches {
                         let named = if Iri::parse(&m.endpoint).is_ok() {
                             format!("ik:endpoint <{}>", m.endpoint)
@@ -7847,6 +8561,21 @@ impl Kernel {
                             let term = crate::iri::scope_term(scope);
                             body.push_str(&format!(" ;\n    ik:requires {term}"));
                         }
+                        // An input the action offers that this caller cannot use: shown, not
+                        // hidden (the contract IRI does not depend on the caller), with the
+                        // scope it lacks on the input's node below.
+                        for (input, scopes) in &m.unavailable {
+                            let node = format!(
+                                "{}:input:{}",
+                                m.action,
+                                crate::contract::encode_name(input)
+                            );
+                            body.push_str(&format!(
+                                " ;\n    ik:unavailableInput <{}>",
+                                crate::escape_iri_fragment(&node)
+                            ));
+                            lacks.entry(node).or_insert_with(|| scopes.clone());
+                        }
                         if m.missing_optional > 0 {
                             body.push_str(&format!(
                                 " ;\n    ik:missingOptional {}",
@@ -7871,6 +8600,17 @@ impl Kernel {
                             Some(crate::describe::Resend::Unsafe) => {
                                 body.push_str(" ;\n    ik:resendSafe false");
                             }
+                        }
+                        body.push_str(" .\n");
+                    }
+                    for (node, scopes) in &lacks {
+                        body.push_str(&format!("\n<{}>", crate::escape_iri_fragment(node)));
+                        for (i, scope) in scopes.iter().enumerate() {
+                            let term = crate::iri::scope_term(scope);
+                            body.push_str(&format!(
+                                "{}ik:lacks {term}",
+                                if i == 0 { "\n    " } else { " ;\n    " }
+                            ));
                         }
                         body.push_str(" .\n");
                     }
@@ -8088,6 +8828,13 @@ impl Kernel {
     /// The number of representations currently cached (diagnostics/tests).
     pub fn cache_len(&self) -> usize {
         self.cache.len()
+    }
+
+    /// The cache's lookup totals by cause since the kernel started (ledger #4740), the
+    /// counts `urn:kernel:cache` prints: what a harness reads to count hits, leaf hits
+    /// (ledger #4844) and misses from outside without parsing the readout.
+    pub fn cache_counts(&self) -> crate::CacheCounts {
+        self.cache.counts()
     }
 
     /// Whether issuing `request` right now would be served from the cache — a
@@ -8696,7 +9443,31 @@ fn validation_report(
             ));
         }
     }
-    for violation in spec.check(&crate::check::ProposedArgs::parse(proposed)) {
+    // The scopes an input the call GIVES adds (ledger #4814). Unlike the action's, each has a
+    // path: the input, which it is about. Still no constraint component: authority, not shape.
+    let given = crate::check::ProposedArgs::parse(proposed);
+    for input in &spec.inputs {
+        if input.source != crate::describe::InputSource::Argument
+            || given.get(&input.name).is_none()
+        {
+            continue;
+        }
+        for scope in &input.requires {
+            if !crate::select::cap_satisfies(capability, scope) {
+                violations.push((
+                    format!(
+                        "the capability does not grant `{scope}`, which the input `{}` requires",
+                        input.name
+                    ),
+                    Some(
+                        crate::check::ViolationPath::Input(input.name.clone()).node_iri(action_iri),
+                    ),
+                    None,
+                ));
+            }
+        }
+    }
+    for violation in spec.check(&given) {
         violations.push((
             violation.message.clone(),
             violation.path.as_ref().map(|p| p.node_iri(action_iri)),
@@ -12918,7 +13689,10 @@ mod tests {
         // which scope was missing, and the authority it was missing from.
         assert_eq!(
             event.notes,
-            vec![(DENIED_NOTE.to_string(), "urn:cap:demo:read".to_string())],
+            vec![
+                (DENIED_NOTE.to_string(), "urn:cap:demo:read".to_string()),
+                (VERB_NOTE.to_string(), "source".to_string()),
+            ],
         );
         assert_eq!(
             event.capability,
@@ -12937,9 +13711,7 @@ mod tests {
     #[test]
     fn a_denied_kernel_builtin_reports_the_refusal_too() {
         // A denied `urn:kernel:cut` is the same kind of security fact as a denied
-        // endpoint. Note the deliberate asymmetry documented at `issue_kernel`: a
-        // SUCCESSFUL builtin records nothing, so the denial is the only event this
-        // namespace ever produces.
+        // endpoint. The refusal is recorded once, without entering the operation.
         let kernel = Kernel::new(Arc::new(EndpointSpace::new()));
         let narrow = Capability::root().attenuate(["urn:cap:other".to_string()]);
         let rec = Rec::new();
@@ -12956,7 +13728,10 @@ mod tests {
         assert_eq!(events[0].target, "urn:kernel:cut");
         assert_eq!(
             events[0].notes,
-            vec![(DENIED_NOTE.to_string(), "urn:cap:kernel:cut".to_string())],
+            vec![
+                (DENIED_NOTE.to_string(), "urn:cap:kernel:cut".to_string()),
+                (VERB_NOTE.to_string(), "sink".to_string()),
+            ],
         );
         assert!(events[0].started.is_none() && events[0].ended.is_none());
     }
@@ -12991,12 +13766,15 @@ mod tests {
         assert_eq!(denials.len(), 1, "exactly the refused hop: {events:?}");
         assert_eq!(
             denials[0].notes,
-            vec![(DENIED_NOTE.to_string(), "urn:cap:demo:read".to_string())],
+            vec![
+                (DENIED_NOTE.to_string(), "urn:cap:demo:read".to_string()),
+                (VERB_NOTE.to_string(), "source".to_string()),
+            ],
         );
         // The permitted hop ran, so it is the one with a span the tree can hang
         // off and no denial note.
         assert_eq!(invokes.load(Ordering::SeqCst), 1);
-        assert!(events[0].notes.is_empty(), "{:?}", events[0]);
+        assert_eq!(events[0].notes, [(VERB_NOTE.into(), "source".into())]);
     }
 
     #[test]
@@ -13150,6 +13928,7 @@ mod tests {
                 ("model".to_string(), "llama3.2:3b".to_string()),
                 ("provider".to_string(), "ollama".to_string()),
                 (UNCACHED_NOTE.to_string(), "declared".to_string()),
+                (VERB_NOTE.to_string(), "source".to_string()),
             ]
         );
 
@@ -14790,14 +15569,20 @@ mod tests {
             assert_eq!(ran.parent, span.checked_sub(1), "{ran:?}");
             assert_eq!(
                 ran.notes,
-                vec![(FAILED_NOTE.to_string(), "depth-exceeded".to_string())]
+                vec![
+                    (FAILED_NOTE.to_string(), "depth-exceeded".to_string()),
+                    (VERB_NOTE.to_string(), "source".to_string()),
+                ]
             );
         }
         let refusal = events.iter().find(|e| e.span == 4).expect("the refusal");
         assert_eq!(refusal.target, "urn:self");
         assert_eq!(
             refusal.notes,
-            vec![(DEPTH_NOTE.to_string(), "4".to_string())]
+            vec![
+                (DEPTH_NOTE.to_string(), "4".to_string()),
+                (VERB_NOTE.to_string(), "source".to_string()),
+            ]
         );
         assert!(refusal.started.is_none() && refusal.ended.is_none());
         assert!(!refusal.cache_hit);
@@ -16192,5 +16977,260 @@ mod overlapping_miss_tests {
         assert_eq!(kernel.cache.counts().miss_overlapping, 0);
         second_gate.send(()).unwrap();
         block_on(second).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod leaf_registry_tests {
+    use super::*;
+
+    /// An opaque wrapper, built afresh for every resolution (an access log's shape).
+    struct Wrap(Arc<dyn Endpoint>);
+
+    #[async_trait::async_trait]
+    impl Endpoint for Wrap {
+        async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+            self.0.invoke(inv).await
+        }
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+    }
+
+    struct Fresh(Arc<dyn Space>);
+
+    impl Space for Fresh {
+        fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+            self.0
+                .resolve(request, scope)
+                .map_endpoint(|e| Arc::new(Wrap(e)) as Arc<dyn Endpoint>)
+        }
+    }
+
+    const CELLS: usize = 200;
+
+    /// A cell's changeable answer.
+    type Value = Arc<std::sync::Mutex<&'static str>>;
+
+    /// `CELLS` instances at `urn:leaf:{i}`, each answering its own changeable value, and
+    /// `urn:filler:{i}` made once each and kept live. The sweep evicts whichever entries
+    /// come first in the registry's map order, so a test watches many cells and acts on
+    /// those the sweep forgot (at a quarter of the registry per sweep, some always are).
+    struct Cells {
+        cells: Vec<(Arc<dyn Endpoint>, Value)>,
+        made: std::sync::Mutex<std::collections::HashMap<String, Arc<dyn Endpoint>>>,
+    }
+
+    impl Cells {
+        fn new() -> Arc<Self> {
+            let cells = (0..CELLS)
+                .map(|_| {
+                    let value = Arc::new(std::sync::Mutex::new("v1"));
+                    let v = Arc::clone(&value);
+                    let cell: Arc<dyn Endpoint> =
+                        Arc::new(crate::FnEndpoint::new("cell", move |_| {
+                            Ok(Representation::new(
+                                crate::ReprType::new("text/plain"),
+                                v.lock().unwrap().as_bytes().to_vec(),
+                            )
+                            .cacheable())
+                        }));
+                    (cell, value)
+                })
+                .collect();
+            Arc::new(Cells {
+                cells,
+                made: Default::default(),
+            })
+        }
+    }
+
+    impl Space for Cells {
+        fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+            let target = request.target.as_str();
+            let endpoint = match target.strip_prefix("urn:leaf:") {
+                Some(i) => Arc::clone(&self.cells[i.parse::<usize>().unwrap()].0),
+                None => Arc::clone(
+                    self.made
+                        .lock()
+                        .unwrap()
+                        .entry(target.to_string())
+                        .or_insert_with(|| {
+                            // Uncacheable, so the fillers fill the leaf registry and
+                            // never push the cells' entries out of the cache.
+                            Arc::new(crate::FnEndpoint::new("filler", |_| {
+                                Ok(Representation::new(
+                                    crate::ReprType::new("text/plain"),
+                                    b"f".to_vec(),
+                                ))
+                            }))
+                        }),
+                ),
+            };
+            crate::EndpointSpace::new()
+                .bind_arc(crate::Exact::new(target), endpoint)
+                .resolve(request, scope)
+        }
+    }
+
+    fn read(kernel: &Kernel, target: &str) -> Vec<u8> {
+        futures::executor::block_on(kernel.issue(
+            Request::new(Verb::Source, Iri::parse(target).unwrap()),
+            &Capability::root(),
+        ))
+        .unwrap()
+        .bytes
+    }
+
+    #[test]
+    fn a_sweep_that_evicts_a_live_instance_cuts_what_hangs_from_its_old_token() {
+        // An identity is never forgotten while answers that hang from it are still cached:
+        // a reload after the instance is re-identified under a new token reaches only the
+        // new token's thread, so the sweep's evictions are cut too (`Registry::retired`).
+        // Here the registry is filled directly, so the cut waits for the reload.
+        let cells = Cells::new();
+        let kernel = Kernel::new(Arc::clone(&cells) as Arc<dyn Space>).with_leaf_key(true);
+        for i in 0..CELLS {
+            // The first sighting: a chain key, hanging from the cell's first token.
+            assert_eq!(read(&kernel, &format!("urn:leaf:{i}")), b"v1");
+        }
+        let mut fillers: Vec<Arc<dyn Endpoint>> = Vec::new();
+        while cells
+            .cells
+            .iter()
+            .all(|(cell, _)| kernel.leaf_ids.knows(cell))
+        {
+            for _ in 0..1100 {
+                let f: Arc<dyn Endpoint> = Arc::new(crate::builtins::echo());
+                kernel.leaf_ids.identify_once(&f);
+                fillers.push(f);
+            }
+            assert!(fillers.len() < 20 * 1100, "never evicted");
+        }
+        let mut evicted = 0;
+        for (i, (cell, value)) in cells.cells.iter().enumerate() {
+            if kernel.leaf_ids.knows(cell) {
+                continue;
+            }
+            evicted += 1;
+            kernel.leaf_ids.identify_once(cell); // re-identified under a new token
+            *value.lock().unwrap() = "v2";
+            kernel.endpoint_reloaded(cell);
+            assert!(
+                kernel.leaf_ids.take_retired().is_empty(),
+                "the reload cut them"
+            );
+            assert_eq!(
+                read(&kernel, &format!("urn:leaf:{i}")),
+                b"v2",
+                "what the instance computed before the sweep is not served after a reload"
+            );
+        }
+        assert!(evicted > 0);
+    }
+
+    #[test]
+    fn a_sweep_that_evicts_a_live_instance_cuts_its_old_token_through_the_kernel() {
+        // The same, with every identification made by the kernel's own reads: the cut
+        // happens when the sweep does, so an evicted instance changed in place recomputes
+        // even before any reload says so.
+        let cells = Cells::new();
+        let kernel = Kernel::new(Arc::clone(&cells) as Arc<dyn Space>).with_leaf_key(true);
+        for i in 0..CELLS {
+            assert_eq!(read(&kernel, &format!("urn:leaf:{i}")), b"v1");
+        }
+        let mut filler = 0;
+        while cells
+            .cells
+            .iter()
+            .all(|(cell, _)| kernel.leaf_ids.knows(cell))
+        {
+            for _ in 0..1100 {
+                read(&kernel, &format!("urn:filler:{filler}"));
+                filler += 1;
+            }
+            assert!(filler < 20 * 1100, "never evicted");
+        }
+        assert!(
+            kernel.leaf_ids.take_retired().is_empty(),
+            "the kernel took and cut them"
+        );
+        let mut evicted = 0;
+        for (i, (cell, value)) in cells.cells.iter().enumerate() {
+            if kernel.leaf_ids.knows(cell) {
+                // Not forgotten, so not cut: still served from the cache.
+                *value.lock().unwrap() = "v2";
+                assert_eq!(read(&kernel, &format!("urn:leaf:{i}")), b"v1");
+                continue;
+            }
+            evicted += 1;
+            *value.lock().unwrap() = "v2";
+            assert_eq!(read(&kernel, &format!("urn:leaf:{i}")), b"v2");
+        }
+        assert!(evicted > 0);
+    }
+
+    #[test]
+    fn a_declared_grant_does_not_register_an_instance_only_its_resolution_holds() {
+        // The kernel's `answering` copy, taken only when grants are declared, is one more
+        // strong count on the same instance: it is discounted (`Peeled::is_held_elsewhere`),
+        // or every request would register a fresh wrapper and churn the registry.
+        let leaf = crate::FnEndpoint::new("leaf", |_| {
+            Ok(Representation::new(crate::ReprType::new("text/plain"), b"v".to_vec()).cacheable())
+        });
+        let doors: Arc<dyn Space> =
+            Arc::new(crate::EndpointSpace::new().bind(crate::Exact::new("urn:leaf"), leaf));
+        let kernel = Kernel::new(Arc::new(Fresh(Arc::clone(&doors))) as Arc<dyn Space>)
+            .with_leaf_key(true)
+            .with_grants(&Capability::root(), [("urn:other:", ["urn:cap:x"])]);
+        for i in 0..50 {
+            let scope = Scope::empty().with_named(
+                Iri::parse(format!("urn:ctx:{i}")).unwrap(),
+                Arc::new(crate::EndpointSpace::new()),
+            );
+            futures::executor::block_on(kernel.issue_in(
+                Request::new(Verb::Source, Iri::parse("urn:leaf").unwrap()),
+                &Capability::root(),
+                scope,
+            ))
+            .unwrap();
+        }
+        assert_eq!(kernel.leaf_ids.len(), 0);
+    }
+
+    #[test]
+    fn an_instance_only_its_resolution_holds_never_enters_the_leaf_registry() {
+        // Ledger #4844: such an instance is gone when the resolution ends, so registering
+        // it would only grow the registry (and take its write lock) once per request.
+        let leaf = crate::FnEndpoint::new("leaf", |_| {
+            Ok(Representation::new(crate::ReprType::new("text/plain"), b"v".to_vec()).cacheable())
+        });
+        let doors: Arc<dyn Space> =
+            Arc::new(crate::EndpointSpace::new().bind(crate::Exact::new("urn:leaf"), leaf));
+        for root in [
+            Arc::new(Fresh(Arc::clone(&doors))) as Arc<dyn Space>,
+            Arc::new(crate::Threaded::new(
+                Arc::new(Fresh(Arc::clone(&doors))),
+                "urn:route",
+            )),
+        ] {
+            let kernel = Kernel::new(root).with_leaf_key(true);
+            for _ in 0..3 {
+                futures::executor::block_on(kernel.issue(
+                    Request::new(Verb::Source, Iri::parse("urn:leaf").unwrap()),
+                    &Capability::root(),
+                ))
+                .unwrap();
+            }
+            assert_eq!(kernel.leaf_ids.len(), 0);
+        }
+        // A bound instance does enter it.
+        let kernel = Kernel::new(doors).with_leaf_key(true);
+        futures::executor::block_on(kernel.issue(
+            Request::new(Verb::Source, Iri::parse("urn:leaf").unwrap()),
+            &Capability::root(),
+        ))
+        .unwrap();
+        assert_eq!(kernel.leaf_ids.len(), 1);
     }
 }

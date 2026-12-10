@@ -1695,7 +1695,19 @@ impl Endpoint for ViewEndpoint {
         for input in self.parts.iter().flat_map(|part| &part.inputs) {
             if !declared.contains(&input.name.as_str()) {
                 declared.push(&input.name);
-                description = description.input(input.clone());
+                let mut input = input.clone();
+                // An input the caller always supplies (`required`, a `default`) is given on
+                // every call, so the scopes it adds are the name's own (ledger #4814): lifted
+                // to the action and cleared from the input, as the projection does, so the
+                // floor never reads the malformed pair and the name enforces what it declares.
+                if input.required || input.default.is_some() {
+                    for scope in std::mem::take(&mut input.requires) {
+                        if !description.requires.contains(&scope) {
+                            description = description.requires(scope);
+                        }
+                    }
+                }
+                description = description.input(input);
             }
         }
         description

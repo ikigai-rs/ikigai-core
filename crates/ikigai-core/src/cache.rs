@@ -69,6 +69,7 @@ use serde::{Deserialize, Serialize};
 use crate::body::Body;
 use crate::cone::{Cone, ConeSet};
 use crate::error::Error;
+use crate::leaf::LeafIdentity;
 use crate::repr::{Expiry, Provenance, Representation, Stale, Thread, Time};
 use crate::request::RequestId;
 use crate::thread_set::{lookup, Handle, Interned, ThreadSet};
@@ -353,6 +354,10 @@ struct Slot {
     row: u32,
     /// Its cone set (ledger #4681), when cone validity was on at the store.
     cone: Option<Arc<ConeSet>>,
+    /// The leaf identity it was stored under (ledger #4844), when it is a leaf entry: a
+    /// leaf lookup serves only an entry marked with the identity it asks for, and every
+    /// other lookup only an unmarked one, so the two kinds of key are told apart by tag.
+    leaf: Option<LeafIdentity>,
 }
 
 /// One failure the cache holds until a stated time (ledger #2657).
@@ -396,6 +401,7 @@ pub(crate) struct CachedFailure {
 /// the IRI that failed, the error it answered, and the time it is served until.
 #[derive(Clone, Debug)]
 pub(crate) struct FailureRow {
+    pub(crate) key: CacheKey,
     pub(crate) target: String,
     pub(crate) error: Error,
     pub(crate) until: Time,
@@ -421,6 +427,38 @@ impl Answer {
         match self {
             Answer::Body(r) | Answer::Streamed(r, _) => r.thread_set(),
             Answer::Buffer(r) => r.thread_set(),
+        }
+    }
+
+    /// This answer also hanging from `route` (ledger #4844): a leaf's stored answer,
+    /// delivered with the route dependencies of the resolution that reached it. With the
+    /// cone on, its set is wrapped in one that adds the route (`recone`), so a reader's
+    /// cone hangs from the route too.
+    pub(crate) fn with_route(
+        self,
+        route: &[Thread],
+        recone: impl Fn(&Arc<ConeSet>) -> Arc<ConeSet>,
+    ) -> Answer {
+        if route.is_empty() {
+            return self;
+        }
+        fn hang<B>(
+            r: Representation<B>,
+            route: &[Thread],
+            recone: &dyn Fn(&Arc<ConeSet>) -> Arc<ConeSet>,
+        ) -> Representation<B> {
+            let threads = r.thread_set().with_names(route);
+            let cone = r.cone().map(recone);
+            let r = r.with_threads(threads);
+            match cone {
+                Some(set) => r.with_cone(set),
+                None => r,
+            }
+        }
+        match self {
+            Answer::Body(r) => Answer::Body(hang(r, route, &recone)),
+            Answer::Streamed(r, pool) => Answer::Streamed(hang(r, route, &recone), pool),
+            Answer::Buffer(r) => Answer::Buffer(hang(r, route, &recone)),
         }
     }
 
@@ -468,6 +506,61 @@ enum Lookup {
     Offer(Arc<Offer>),
     /// Nothing to serve or offer.
     Miss,
+    /// A [`Pass::LeafFirst`] lookup that did not hit, counted nowhere: `None` when there
+    /// was no entry, else why the entry could not serve. The chain's-key lookup that
+    /// follows counts the request once.
+    LeafMiss(Option<MissCause>),
+}
+
+/// Why a lookup did not serve: which [`CacheCounts`] miss counter it adds to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MissCause {
+    Never,
+    Evicted,
+    Expired,
+    Cut,
+    Unusable,
+}
+
+impl MissCause {
+    fn count(self, counts: &mut CacheCounts) {
+        match self {
+            MissCause::Never => counts.miss_never += 1,
+            MissCause::Evicted => counts.miss_evicted += 1,
+            MissCause::Expired => counts.miss_expired += 1,
+            MissCause::Cut => counts.miss_cut += 1,
+            MissCause::Unusable => counts.miss_unusable += 1,
+        }
+    }
+}
+
+/// Which lookup of a request this is (ledger #4844). A request on a kernel with the leaf
+/// key on looks under the leaf key first and then under the chain's key; between them it
+/// is counted ONCE (a leaf hit, a hit, or one miss by one cause), registers its miss once,
+/// and advances the request tick once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pass {
+    /// The request's only lookup: everything as it always was.
+    Only,
+    /// The leaf key, first: a hit is a leaf hit; anything else is counted nowhere and
+    /// reported to the second lookup. A stale leaf entry is removed (a leaf entry is
+    /// never offered for revalidation, so nothing would ever read it again), an unusable
+    /// live one left.
+    LeafFirst,
+    /// The chain's key after a leaf lookup that did not hit, without a second tick: a hit
+    /// is counted as a hit; a miss is counted once, by the leaf entry's cause when there
+    /// was one (the request's own entry), else by the chain's key's.
+    AfterLeaf(Option<MissCause>),
+}
+
+/// What a leaf lookup found (ledger #4844).
+pub(crate) enum LeafLookup {
+    /// A live leaf entry.
+    Hit((Answer, u32, u32, bool)),
+    /// No hit, counted nowhere: `None` when there was no entry, else why the entry could
+    /// not serve. Pass it to
+    /// [`get_or_offer_after_leaf`](ReprCache::get_or_offer_after_leaf).
+    Miss(Option<MissCause>),
 }
 
 /// A stale answer offered for revalidation: what the endpoint is told
@@ -525,6 +618,7 @@ enum Served<T> {
     Hit(T),
     Offer(Arc<Offer>),
     Miss,
+    LeafMiss(Option<MissCause>),
 }
 
 /// Resident payload charged to the byte bound; unknown sizes are conservative.
@@ -623,6 +717,11 @@ pub struct CacheRow {
     /// Whether the entry would be served right now — the same predicate serving and
     /// [`ReprCache::probe`] use (ledger #612).
     pub state: EntryState,
+    /// The leaf identity it was stored under, when it is a leaf entry (ledger #4844,
+    /// [`Kernel::with_leaf_key`](crate::Kernel::with_leaf_key)); `None` for every entry
+    /// keyed by its chain. A leaf entry's `scope` is the leaf key's partition, not a
+    /// chain's fingerprint.
+    pub leaf: Option<LeafIdentity>,
 }
 
 /// Whether a resident entry would be served, and if not, why not.
@@ -1745,9 +1844,16 @@ impl ReprCache {
         incoming: Option<&Provenance>,
         miss: &mut Miss<'a>,
     ) -> Option<Answer> {
-        match self.lookup(key, now, buffer, incoming, (false, miss), Admit::ANYWHERE) {
+        match self.lookup(
+            (key, None, Pass::Only),
+            now,
+            buffer,
+            incoming,
+            (false, miss),
+            Admit::ANYWHERE,
+        ) {
             Lookup::Hit((answer, ..)) => Some(answer),
-            Lookup::Offer(_) | Lookup::Miss => None,
+            Lookup::Offer(_) | Lookup::Miss | Lookup::LeafMiss(_) => None,
         }
     }
 
@@ -1772,19 +1878,95 @@ impl ReprCache {
         miss: &mut Miss<'a>,
         admit: Admit,
     ) -> Option<(Answer, u32, u32, bool)> {
-        match self.lookup(key, now, buffer, incoming, (true, miss), admit) {
+        self.get_or_offer_as(key, Pass::Only, now, buffer, incoming, miss, admit)
+    }
+
+    /// [`get_or_offer`](Self::get_or_offer) as the SECOND lookup of a request whose leaf
+    /// lookup did not hit (ledger #4844, [`Pass::AfterLeaf`]), with what that lookup found.
+    #[allow(clippy::too_many_arguments)] // `get_or_offer`'s facts and what the leaf lookup found
+    pub(crate) fn get_or_offer_after_leaf<'a>(
+        &'a self,
+        key: &'a CacheKey,
+        leaf: Option<MissCause>,
+        now: Option<Time>,
+        buffer: bool,
+        incoming: Option<&Provenance>,
+        miss: &mut Miss<'a>,
+        admit: Admit,
+    ) -> Option<(Answer, u32, u32, bool)> {
+        self.get_or_offer_as(
+            key,
+            Pass::AfterLeaf(leaf),
+            now,
+            buffer,
+            incoming,
+            miss,
+            admit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // `get_or_offer`'s facts and which pass this is
+    fn get_or_offer_as<'a>(
+        &'a self,
+        key: &'a CacheKey,
+        pass: Pass,
+        now: Option<Time>,
+        buffer: bool,
+        incoming: Option<&Provenance>,
+        miss: &mut Miss<'a>,
+        admit: Admit,
+    ) -> Option<(Answer, u32, u32, bool)> {
+        match self.lookup(
+            (key, None, pass),
+            now,
+            buffer,
+            incoming,
+            (true, miss),
+            admit,
+        ) {
             Lookup::Hit(answer) => Some(answer),
             Lookup::Offer(stale) => {
                 miss.offer = Some(stale);
                 None
             }
-            Lookup::Miss => None,
+            Lookup::Miss | Lookup::LeafMiss(_) => None,
         }
     }
 
-    fn lookup<'a>(
+    /// The leaf-key lookup of a request (ledger #4844), first of its two ([`Pass`]): only
+    /// an entry marked with `leaf` is served, a hit is counted in
+    /// [`CacheCounts::leaf_hits`], and nothing is offered (a stale leaf entry is removed
+    /// and recomputed, never revalidated, for now). Anything but a hit is counted nowhere.
+    #[allow(clippy::too_many_arguments)] // `get_or_offer`'s facts and the identity asked for
+    pub(crate) fn get_leaf<'a>(
         &'a self,
         key: &'a CacheKey,
+        leaf: &LeafIdentity,
+        now: Option<Time>,
+        buffer: bool,
+        incoming: Option<&Provenance>,
+        miss: &mut Miss<'a>,
+        admit: Admit,
+    ) -> LeafLookup {
+        match self.lookup(
+            (key, Some(leaf), Pass::LeafFirst),
+            now,
+            buffer,
+            incoming,
+            (false, miss),
+            admit,
+        ) {
+            Lookup::Hit(answer) => LeafLookup::Hit(answer),
+            Lookup::LeafMiss(cause) => LeafLookup::Miss(cause),
+            // A leaf lookup neither offers nor misses: it reports.
+            Lookup::Offer(_) | Lookup::Miss => LeafLookup::Miss(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // the key and its tag, the face, the offer rule, the depth rule
+    fn lookup<'a>(
+        &'a self,
+        (key, leaf, pass): (&'a CacheKey, Option<&LeafIdentity>, Pass),
         now: Option<Time>,
         buffer: bool,
         incoming: Option<&Provenance>,
@@ -1799,6 +1981,7 @@ impl ReprCache {
                 // be reused under a different upstream, even when the bytes match.
                 // Nor at a depth the admission rule does not reuse it at.
                 if entry.incoming.as_ref() != incoming
+                    || entry.leaf.as_ref() != leaf
                     || !admit.admits(entry.consumed, entry.at, entry.clean)
                 {
                     return None;
@@ -1823,6 +2006,7 @@ impl ReprCache {
                 // and only where it fits.
                 if !offer
                     || entry.incoming.as_ref() != incoming
+                    || entry.leaf.as_ref() != leaf
                     || !admit.admits(entry.consumed, entry.at, entry.clean)
                 {
                     return None;
@@ -1845,11 +2029,13 @@ impl ReprCache {
                     miss.register(self, key, in_flight, &mut state.counts.miss_overlapping);
                 }
             },
+            pass,
         );
         match served {
             Served::Hit(answer) => Lookup::Hit(answer),
             Served::Offer(offer) => Lookup::Offer(offer),
             Served::Miss => Lookup::Miss,
+            Served::LeafMiss(cause) => Lookup::LeafMiss(cause),
         }
     }
 
@@ -1903,9 +2089,10 @@ impl ReprCache {
                     state.counts.miss_overlapping += 1;
                 }
             },
+            Pass::Only,
         ) {
             Served::Hit(answer) => Some(answer),
-            Served::Offer(_) | Served::Miss => None,
+            Served::Offer(_) | Served::Miss | Served::LeafMiss(_) => None,
         }
     }
 
@@ -1917,26 +2104,50 @@ impl ReprCache {
         face: impl FnOnce(&Slot) -> Option<T>,
         offer: impl FnOnce(&Slot) -> Option<Arc<Offer>>,
         on_miss: impl FnOnce(&mut CacheState),
+        pass: Pass,
     ) -> Served<T> {
         let mut state = self.state.lock().expect("cache lock");
-        state.request_tick = state.request_tick.saturating_add(1);
+        // One tick, one count and one registered miss per request, across its two lookups
+        // (ledger #4844): the leaf lookup counts only its hit, and the chain's-key lookup
+        // counts the rest, by the leaf entry's cause when there was one.
+        let leaf_first = pass == Pass::LeafFirst;
+        let prior = match pass {
+            Pass::AfterLeaf(cause) => cause,
+            _ => None,
+        };
+        if !matches!(pass, Pass::AfterLeaf(_)) {
+            state.request_tick = state.request_tick.saturating_add(1);
+        }
+        let missed =
+            |state: &mut CacheState, own: MissCause| prior.unwrap_or(own).count(&mut state.counts);
         let Some(entry) = state.entries.get(key) else {
-            if state.evicted_keys.remove(key) {
-                state.counts.miss_evicted += 1;
-            } else {
-                state.counts.miss_never += 1;
+            if leaf_first {
+                return Served::LeafMiss(None);
             }
+            let own = if state.evicted_keys.remove(key) {
+                MissCause::Evicted
+            } else {
+                MissCause::Never
+            };
+            missed(&mut state, own);
             on_miss(&mut state);
             return Served::Miss;
         };
         match state.state_of(entry, now) {
             EntryState::Live => {
                 let Some(answer) = face(entry) else {
-                    state.counts.miss_unusable += 1;
+                    if leaf_first {
+                        return Served::LeafMiss(Some(MissCause::Unusable));
+                    }
+                    missed(&mut state, MissCause::Unusable);
                     on_miss(&mut state);
                     return Served::Miss;
                 };
-                state.counts.hits += 1;
+                if leaf_first {
+                    state.counts.leaf_hits += 1;
+                } else {
+                    state.counts.hits += 1;
+                }
                 state.tick += 1;
                 let tick = state.tick;
                 let seq = state.valid_point();
@@ -1958,20 +2169,29 @@ impl ReprCache {
                 Served::Hit(answer)
             }
             stale @ (EntryState::Expired | EntryState::Cut) => {
-                let offered = (stale == EntryState::Expired
+                let own = match stale {
+                    EntryState::Cut => MissCause::Cut,
+                    _ => MissCause::Expired,
+                };
+                // A leaf entry is never offered for revalidation, so a stale one is removed
+                // whatever it carries: nothing would read it again.
+                let offered = (!leaf_first
+                    && stale == EntryState::Expired
                     && entry.representation.origin_validator().is_some())
                 .then(|| offer(entry));
-                match stale {
-                    EntryState::Cut => state.counts.miss_cut += 1,
-                    _ => state.counts.miss_expired += 1,
+                if !leaf_first {
+                    missed(&mut state, own);
+                    on_miss(&mut state);
                 }
-                on_miss(&mut state);
                 if let Some(offered) = offered {
                     return offered.map_or(Served::Miss, Served::Offer);
                 }
                 if let Some(evicted) = state.entries.remove(key) {
                     state.bytes = state.bytes.saturating_sub(evicted.bytes());
                     state.evictions = state.evictions.saturating_add(1);
+                }
+                if leaf_first {
+                    return Served::LeafMiss(Some(own));
                 }
                 Served::Miss
             }
@@ -2046,6 +2266,58 @@ impl ReprCache {
     pub(crate) fn store_outcome(
         &self,
         key: CacheKey,
+        target: String,
+        representation: &Representation<Body>,
+        taken: CutSnapshot,
+        cost_millis: Option<u64>,
+        incoming: Option<&Provenance>,
+        depth: DepthFacts,
+        row: u32,
+    ) -> Result<(), Declined> {
+        self.store_marked(
+            (key, None),
+            target,
+            representation,
+            taken,
+            cost_millis,
+            incoming,
+            depth,
+            row,
+        )
+    }
+
+    /// [`store_outcome`](Self::store_outcome) under the leaf key (ledger #4844): the entry
+    /// is marked with `leaf`, so only a leaf lookup for that identity serves it, and the
+    /// store is counted in [`CacheCounts::leaf_stores`].
+    #[allow(clippy::too_many_arguments)] // the key, the answer, its facts, its race check
+    pub(crate) fn store_leaf_outcome(
+        &self,
+        key: CacheKey,
+        leaf: LeafIdentity,
+        target: String,
+        representation: &Representation<Body>,
+        taken: CutSnapshot,
+        cost_millis: Option<u64>,
+        incoming: Option<&Provenance>,
+        row: u32,
+    ) -> Result<(), Declined> {
+        // A leaf issued nothing: it consumed no depth, and nothing in it was refused.
+        self.store_marked(
+            (key, Some(leaf)),
+            target,
+            representation,
+            taken,
+            cost_millis,
+            incoming,
+            DepthFacts::ISSUED_NOTHING,
+            row,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // the key, the answer, its facts, its race check
+    fn store_marked(
+        &self,
+        (key, leaf): (CacheKey, Option<LeafIdentity>),
         target: String,
         representation: &Representation<Body>,
         taken: CutSnapshot,
@@ -2157,7 +2429,9 @@ impl ReprCache {
             clean: depth.clean,
             row,
             cone,
+            leaf,
         };
+        let counted_leaf = entry.leaf.is_some();
         let bytes = entry.bytes();
         // An answer supersedes a failure cached under the same key (ledger #2657).
         state.failures.remove(&key);
@@ -2166,6 +2440,9 @@ impl ReprCache {
             state.bytes = state.bytes.saturating_sub(replaced.bytes());
         }
         state.bytes = state.bytes.saturating_add(bytes);
+        if counted_leaf {
+            state.counts.leaf_stores += 1;
+        }
         self.enforce_bound(&mut state);
         state.sweep_last_cuts(self.policy.capacity().max_entries);
         Ok(())
@@ -2281,8 +2558,9 @@ impl ReprCache {
         let state = self.state.lock().expect("cache lock");
         let mut rows: Vec<FailureRow> = state
             .failures
-            .values()
-            .map(|slot| FailureRow {
+            .iter()
+            .map(|(&key, slot)| FailureRow {
+                key,
                 target: slot.target.clone(),
                 error: slot.error.clone(),
                 until: slot.until,
@@ -2472,6 +2750,7 @@ impl ReprCache {
                 threads: entry.representation.thread_set().len(),
                 scope: key.scope,
                 state: state.state_of(entry, now),
+                leaf: entry.leaf.clone(),
             })
             .collect()
     }
@@ -2493,6 +2772,7 @@ impl ReprCache {
                     threads: entry.representation.thread_set().len(),
                     scope: key.scope,
                     state: state.state_of(entry, now),
+                    leaf: entry.leaf.clone(),
                 },
                 threads: entry
                     .representation
@@ -2708,6 +2988,12 @@ pub struct CacheCounts {
     /// Misses observed while another computation of the same key was in flight.
     /// Zero unless the kernel opts in with [`Kernel::with_overlap_counting`](crate::Kernel::with_overlap_counting).
     pub miss_overlapping: u64,
+    /// Lookups served from a LEAF entry (ledger #4844), counted here and not in
+    /// [`hits`](Self::hits). Zero unless the kernel opts in with
+    /// [`Kernel::with_leaf_key`](crate::Kernel::with_leaf_key).
+    pub leaf_hits: u64,
+    /// Answers stored under the leaf key (ledger #4844). Zero unless the kernel opts in.
+    pub leaf_stores: u64,
 }
 
 /// One resident entry with its key and its golden threads by name — the graph

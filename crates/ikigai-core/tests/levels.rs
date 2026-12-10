@@ -193,27 +193,28 @@ fn a_kernel_without_a_level_is_byte_identical_in_answers_cache_keys_and_traces()
 /// workload above. Do not regenerate this to make a failing run pass: a difference
 /// IS the regression this test exists to catch.
 ///
-/// Deliberate edits since, only to the `urn:kernel:cache` block: ledger #612
+/// Deliberate edits to the `urn:kernel:cache` block: ledger #612
 /// gave the readout a stale count in its header and a `live`/`cut`/`expired` column
 /// after each target. Ledger #2682 adds the lifetime eviction total (zero for
-/// this workload). Every entry here is live and nothing else moved.
+/// this workload). Every entry here is live. Ledger #4773 adds one verb note
+/// to each span; the rest of the trace and the cache keys stay unchanged.
 const NO_LEVEL_GOLDEN: &str = r#"inner
-urn:mod:inner hit=false span=1 parent=Some(0) cap=None notes=[("answered-by", "urn:example:space:mod")]
-urn:mod:outer hit=false span=0 parent=None cap=None notes=[("answered-by", "urn:example:space:mod")]
+urn:mod:inner hit=false span=1 parent=Some(0) cap=None notes=[("answered-by", "urn:example:space:mod"), ("verb", "source")]
+urn:mod:outer hit=false span=0 parent=None cap=None notes=[("answered-by", "urn:example:space:mod"), ("verb", "source")]
 inner
-urn:mod:outer hit=true span=0 parent=None cap=None notes=[("answered-by", "urn:example:space:mod")]
+urn:mod:outer hit=true span=0 parent=None cap=None notes=[("answered-by", "urn:example:space:mod"), ("verb", "source")]
 pinned
-urn:mod:inner hit=false span=1 parent=Some(0) cap=None notes=[("answered-by", "urn:ctx:time:2026-09-28"), ("scope", "urn:ctx:time:2026-09-28 root")]
-urn:mod:outer hit=false span=0 parent=None cap=None notes=[("answered-by", "urn:example:space:mod"), ("scope", "urn:ctx:time:2026-09-28 root")]
+urn:mod:inner hit=false span=1 parent=Some(0) cap=None notes=[("answered-by", "urn:ctx:time:2026-09-28"), ("scope", "urn:ctx:time:2026-09-28 root"), ("verb", "source")]
+urn:mod:outer hit=false span=0 parent=None cap=None notes=[("answered-by", "urn:example:space:mod"), ("scope", "urn:ctx:time:2026-09-28 root"), ("verb", "source")]
 doc
-urn:c:doc hit=false span=1 parent=Some(0) cap=None notes=[("answered-by", "urn:ctx:c"), ("scope", "urn:ctx:c severed")]
-urn:plain:confined hit=false span=0 parent=None cap=None notes=[("answered-by", "urn:example:space:root")]
+urn:c:doc hit=false span=1 parent=Some(0) cap=None notes=[("answered-by", "urn:ctx:c"), ("scope", "urn:ctx:c severed"), ("verb", "source")]
+urn:plain:confined hit=false span=0 parent=None cap=None notes=[("answered-by", "urn:example:space:root"), ("verb", "source")]
 leaf
-urn:plain:leaf hit=false span=2 parent=None cap=None notes=[("answered-by", "urn:example:space:root"), ("scope", "urn:ctx:time:2026-09-28 root")]
+urn:plain:leaf hit=false span=2 parent=None cap=None notes=[("answered-by", "urn:example:space:root"), ("scope", "urn:ctx:time:2026-09-28 root"), ("verb", "source")]
 error: no endpoint resolved for urn:nowhere
-urn:nowhere hit=false span=3 parent=None cap=None notes=[("scope", "urn:ctx:time:2026-09-28 root"), ("scope-unresolved", "urn:nowhere")]
+urn:nowhere hit=false span=3 parent=None cap=None notes=[("scope", "urn:ctx:time:2026-09-28 root"), ("scope-unresolved", "urn:nowhere"), ("verb", "source")]
 error: no endpoint resolved for urn:c:doc
-urn:c:doc hit=false span=4 parent=None cap=None notes=[("scope", "urn:ctx:time:2026-09-28 severed"), ("scope-unresolved", "urn:c:doc")]
+urn:c:doc hit=false span=4 parent=None cap=None notes=[("scope", "urn:ctx:time:2026-09-28 severed"), ("scope-unresolved", "urn:c:doc"), ("verb", "source")]
 outer: root 0000000000000000
 outer: urn:ctx:time:2026-09-28 root c96f742eeb49fb34
 confined: urn:ctx:c severed 1904a77fcaa47f66

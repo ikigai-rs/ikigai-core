@@ -12,6 +12,7 @@
     "BlindedPrincipal": "ik:BlindedPrincipal",
     "Brief": "ik:Brief",
     "CacheEntry": "ik:CacheEntry",
+    "CachedFailure": "ik:CachedFailure",
     "Chain": "ik:Chain",
     "Collaboration": "ik:Collaboration",
     "Confine": "ik:Confine",
@@ -69,8 +70,10 @@
     "Space": "ik:Space",
     "Stage": "ik:Stage",
     "Step": "ik:Step",
+    "SwappableSpace": "ik:SwappableSpace",
     "Symlink": "ik:Symlink",
     "Transreptor": "ik:Transreptor",
+    "UncachedEntry": "ik:UncachedEntry",
     "about": {
       "@id": "ik:about",
       "@type": "@id"
@@ -158,6 +161,10 @@
     },
     "cachedPercent": {
       "@id": "ik:cachedPercent",
+      "@type": "xsd:nonNegativeInteger"
+    },
+    "cachedUntilMillis": {
+      "@id": "ik:cachedUntilMillis",
       "@type": "xsd:nonNegativeInteger"
     },
     "calendar": "ik:calendar",
@@ -427,6 +434,15 @@
     },
     "layerModel": "ik:layerModel",
     "layers": "ik:layers",
+    "leafEndpoint": "ik:leafEndpoint",
+    "leafGeneration": {
+      "@id": "ik:leafGeneration",
+      "@type": "xsd:nonNegativeInteger"
+    },
+    "leafToken": {
+      "@id": "ik:leafToken",
+      "@type": "xsd:nonNegativeInteger"
+    },
     "listSeparator": "ik:listSeparator",
     "logical": "ik:logical",
     "lossless": {
@@ -487,6 +503,10 @@
     "offeredItems": {
       "@id": "ik:offeredItems",
       "@type": "xsd:integer"
+    },
+    "omittedDependencyCount": {
+      "@id": "ik:omittedDependencyCount",
+      "@type": "xsd:nonNegativeInteger"
     },
     "oneOf": "ik:oneOf",
     "opaque": {
@@ -782,14 +802,23 @@
     "traceState": "ik:traceState",
     "transreptsFrom": "ik:transreptsFrom",
     "transreptsTo": "ik:transreptsTo",
+    "unavailableInput": {
+      "@id": "ik:unavailableInput",
+      "@type": "@id"
+    },
     "uncachedCallCount": {
       "@id": "ik:uncachedCallCount",
       "@type": "xsd:nonNegativeInteger"
+    },
+    "uncachedDependency": {
+      "@id": "ik:uncachedDependency",
+      "@type": "@id"
     },
     "uncachedMillis": {
       "@id": "ik:uncachedMillis",
       "@type": "xsd:nonNegativeInteger"
     },
+    "uncachedReason": "ik:uncachedReason",
     "underlineLinks": {
       "@id": "ik:underlineLinks",
       "@type": "xsd:boolean"

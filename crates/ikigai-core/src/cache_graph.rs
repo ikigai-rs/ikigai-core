@@ -62,7 +62,7 @@ pub(crate) fn thread_iri(name: &str) -> String {
 }
 
 /// The `ik:Chain` IRI of a chain fingerprint, as `urn:kernel:topology` names it.
-fn chain_iri(scope: u64) -> String {
+pub(crate) fn chain_iri(scope: u64) -> String {
     match scope {
         0 => "urn:ikigai:chain:root".to_string(),
         fingerprint => format!("urn:ikigai:chain:{fingerprint:016x}"),
@@ -111,14 +111,30 @@ fn write_entry(out: &mut String, entry: &EntryEdges) {
     let _ = write!(
         out,
         "\n<{}> a ik:CacheEntry ;\n    ik:resolvedFrom <{}> ;\n    ik:entryState \"{}\" ;\n    \
-         ik:mediaType \"{}\" ;\n    ik:sizeBytes \"{}\"^^xsd:nonNegativeInteger ;\n    ik:chain <{}>",
+         ik:mediaType \"{}\" ;\n    ik:sizeBytes \"{}\"^^xsd:nonNegativeInteger",
         entry_iri(entry),
         escape_iri_fragment(&row.target),
         row.state.word(),
         escape_literal(&row.media_type),
         row.bytes,
-        chain_iri(row.scope),
     );
+    match &row.leaf {
+        // A leaf entry's key holds no chain (ledger #4844): it names the endpoint instance
+        // it was stored under instead. Its IRI is still skolemized from the whole key.
+        Some(leaf) => {
+            let _ = write!(
+                out,
+                " ;\n    ik:leafEndpoint \"{}\" ;\n    ik:leafToken \"{}\"^^xsd:nonNegativeInteger ;\n    \
+                 ik:leafGeneration \"{}\"^^xsd:nonNegativeInteger",
+                escape_literal(&leaf.endpoint),
+                leaf.token,
+                leaf.generation,
+            );
+        }
+        None => {
+            let _ = write!(out, " ;\n    ik:chain <{}>", chain_iri(row.scope));
+        }
+    }
     let mut threads: Vec<&String> = entry.threads.iter().collect();
     threads.sort();
     for thread in threads {

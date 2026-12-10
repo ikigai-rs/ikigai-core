@@ -322,6 +322,60 @@ fn the_readouts_name_a_cached_failure_and_its_expiry() {
 }
 
 #[test]
+fn uncached_turtle_mirrors_the_cached_failure_footer() {
+    use oxrdf::{NamedOrBlankNode, Term};
+
+    let f = fixture(Stated::In(Duration::from_secs(60)));
+    f.read();
+    assert_eq!(
+        f.readout("urn:kernel:uncached"),
+        concat!(
+            "uncached (why a computed read was not cached; the last 64, most recent first)\n",
+            "  (nothing computed uncached)\n",
+            "failures (cached until a stated expiry)\n",
+            "  entries  1 (0 stale)\n",
+            "  urn:feed:down  live     until 61000  failed unavailable\n",
+        )
+    );
+    let graph = |target: Option<&str>| {
+        let mut request = source("urn:kernel:uncached")
+            .with_arg("as", ikigai_core::ArgRef::Inline(b"text/turtle".to_vec()));
+        if let Some(target) = target {
+            request = request.with_arg(
+                "target",
+                ikigai_core::ArgRef::Inline(target.as_bytes().to_vec()),
+            );
+        }
+        let answer = block_on(f.kernel.issue(request, &Capability::root())).unwrap();
+        oxttl::TurtleParser::new()
+            .for_slice(&answer.bytes)
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+    };
+    let live = graph(None);
+    assert_eq!(live, graph(Some("urn:not:the:failure")));
+    let node = &live[0].subject;
+    assert!(matches!(node, NamedOrBlankNode::NamedNode(_)));
+    assert!(live.iter().all(|triple| &triple.subject == node));
+    assert!(live.iter().any(|t| {
+        t.predicate.as_str() == "https://ikigai-rs.dev/ns#resolvedFrom"
+            && matches!(&t.object, Term::NamedNode(n) if n.as_str() == "urn:feed:down")
+    }));
+    let assert_property = |graph: &[oxrdf::Triple], property, expected| {
+        assert!(graph.iter().any(|t| {
+            &t.subject == node
+                && t.predicate.as_str() == format!("https://ikigai-rs.dev/ns#{property}")
+                && matches!(&t.object, Term::Literal(l) if l.value() == expected)
+        }));
+    };
+    assert_property(&live, "entryState", "live");
+    assert_property(&live, "cachedUntilMillis", "61000");
+    assert_property(&live, "failureKind", "unavailable");
+    f.kernel.cut("urn:feed:down");
+    assert_property(&graph(None), "entryState", "cut");
+}
+
+#[test]
 fn a_denial_a_miss_a_depth_refusal_or_a_clock_free_kernel_caches_no_failure() {
     for error in [
         Error::Denied("no".into()),

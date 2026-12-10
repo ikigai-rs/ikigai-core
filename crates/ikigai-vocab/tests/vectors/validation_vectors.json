@@ -1,5 +1,5 @@
 {
-  "about": "Validation vectors computed by ikigai-core's ActionSpec::check from tests/vectors/validation_cases.json (crates/ikigai-vocab/tests/validation_vectors.rs, which fails if this file differs from what it computes). `action` is the serde shape of ikigai_core::ActionSpec; `args` are the proposed (name, value) pairs in order, repeats kept; `violations` are in the checker's order, each a `kind` word and a `path` (`input:{name}`, `group:{kind}:{members}` or `input:{name}:value:{value}`, null for an undeclared name).",
+  "about": "Validation vectors computed by ikigai-core's ActionSpec::check from tests/vectors/validation_cases.json (crates/ikigai-vocab/tests/validation_vectors.rs, which fails if this file differs from what it computes). `action` is the serde shape of ikigai_core::ActionSpec; `args` are the proposed (name, value) pairs in order, repeats kept; `violations` are in the checker's order, each a `kind` word and a `path` (`input:{name}`, `group:{kind}:{members}` or `input:{name}:value:{value}`, null for an undeclared name). A case that carries `capability` (the scopes the caller holds) adds one `capability` violation per scope a GIVEN input's `requires` names that the caller lacks, at that input's path: authority, not shape, so `ActionSpec::check` never reports it.",
   "cases": [
     {
       "action": {
@@ -1625,6 +1625,50 @@
         {
           "kind": "envelope",
           "path": "input:content"
+        }
+      ]
+    },
+    {
+      "action": {
+        "inputs": [
+          {
+            "name": "to",
+            "required": true,
+            "summary": ""
+          },
+          {
+            "name": "attach",
+            "required": false,
+            "requires": [
+              "urn:cap:email:attach"
+            ],
+            "summary": ""
+          }
+        ],
+        "requires": [
+          "urn:cap:email:send"
+        ],
+        "verb": "Sink"
+      },
+      "args": [
+        [
+          "to",
+          "a@example.org"
+        ],
+        [
+          "attach",
+          "report.pdf"
+        ]
+      ],
+      "capability": [
+        "urn:cap:email:send"
+      ],
+      "conforms": false,
+      "name": "capability/input-requires-lacked",
+      "violations": [
+        {
+          "kind": "capability",
+          "path": "input:attach"
         }
       ]
     }

@@ -2,8 +2,9 @@
 //! and loses doors without the kernel's root being replaced, and a space that lives
 //! for one request or one session.
 //!
-//! Both rest on one combinator, [`Threaded`]: a space that resolves through an inner
-//! space and records both hits and misses against one golden thread. Cutting that
+//! These use the same threading mechanism as [`Threaded`]: a space that resolves through an inner
+//! space and records both hits and misses against the space's own thread (a dependency
+//! the kernel records, not a declared golden thread). Cutting that
 //! thread invalidates the cached answers that depend on those resolutions, with no
 //! cache-walking code in the space.
 //!
@@ -12,8 +13,10 @@
 //!   `urn:iki:space:session:{id}`). The host injects it as a corridor for the
 //!   session's requests; ending the session is cutting its thread. Nothing else needs
 //!   freeing: the corridor is dropped with the last request that carried it.
-//! - **A dynamic space** ([`DynamicSpace`]) is a `Threaded` whose inner space it can
-//!   swap, rebuilt from a **declaration resource** (the Turtle `urn:kernel:topology`
+//! - **A swappable space** ([`Swappable`]) holds host-built doors and replaces, cuts,
+//!   and reports them together.
+//! - **A dynamic space** ([`DynamicSpace`]) uses `Swappable` to install doors rebuilt
+//!   from a **declaration resource** (the Turtle `urn:kernel:topology`
 //!   emits, in the `ik:` arrangement vocabulary). The mechanism is NetKernel's
 //!   DynamicSpaceAccessor: the dynamic part is a space INSIDE a fixed host space, so the
 //!   kernel's root never changes.
@@ -94,8 +97,8 @@ pub const DYNAMIC_PREFIX: &str = "urn:iki:space:dynamic:";
 /// `inner` and wraps each hit's endpoint so the answer depends on `thread`
 /// ([`Invocation::depends_on`]). A miss also makes an answer reached by falling
 /// through, or a composite that catches the resulting unresolved error, depend on
-/// the thread. A host can replace the inner space's bindings and cut the thread to
-/// invalidate both kinds of cached answers.
+/// the thread. A host changing its own mutable inner space must cut the thread and
+/// call [`Kernel::bindings_changed`]; to replace an entire space use [`Swappable`].
 ///
 /// Transparent otherwise: its [`entries`](Space::entries) and
 /// [`topology`](Space::topology) are the inner space's, and a hit keeps everything the
@@ -140,7 +143,7 @@ pub const DYNAMIC_PREFIX: &str = "urn:iki:space:dynamic:";
 ///
 /// # Changing what it binds
 ///
-/// If your host changes the bindings behind a mounted `Threaded`, do these in order:
+/// To change what it wraps, use [`Swappable`]. If your host changes bindings behind its own mutable `Threaded`, do these in order:
 ///
 /// 1. Swap the inner bindings in the host-managed space so new resolutions see them.
 /// 2. Call [`Kernel::cut`] with this space's [thread](Self::thread) to invalidate
@@ -378,8 +381,8 @@ fn record_miss(thread: &Thread) {
 /// the space does, and a swap cuts it. Everything else is the frame's own space —
 /// identity, entries, structure — so the declaration builds and renders as before.
 ///
-/// Only a dynamic space's build wraps (`declare::build_threaded`); a level or corridor built
-/// anywhere else is unchanged and carries no thread.
+/// A dynamic space wraps frames through `declare::build_threaded`; hosts building
+/// their own frames can wrap them with [`Swappable::frame`].
 pub(crate) struct Framed {
     inner: Arc<dyn Space>,
     thread: Thread,
@@ -465,6 +468,16 @@ impl Endpoint for ThreadedEndpoint {
     fn confinement(&self) -> Option<Topology> {
         self.inner.confinement()
     }
+
+    /// The one wrapper the leaf key sees through (ledger #4844): it adds a route
+    /// dependency and nothing else, so its thread is attached to each delivery instead
+    /// of to a leaf's stored answer.
+    fn route_hop(&self) -> Option<crate::leaf::RouteHop<'_>> {
+        Some(crate::leaf::RouteHop {
+            inner: &self.inner,
+            thread: &self.thread,
+        })
+    }
 }
 
 /// A host's own rule a candidate arrangement must pass before it binds — for
@@ -523,6 +536,7 @@ fn declaration_node(error: &DeclarationError) -> Option<&str> {
         | DeclarationError::Chain { node }
         | DeclarationError::Confine { node }
         | DeclarationError::Dynamic { node }
+        | DeclarationError::Swappable { node }
         | DeclarationError::Pattern { node, .. }
         | DeclarationError::TooLarge { node, .. } => Some(node),
         _ => None,
@@ -548,6 +562,220 @@ impl std::fmt::Display for DynamicRefusal {
 
 impl std::error::Error for DynamicRefusal {}
 
+/// Where a swappable space and its thread are named.
+pub const SWAPPABLE_PREFIX: &str = "urn:iki:space:swappable:";
+
+/// A snapshot of swaps performed on a space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SwapStatus {
+    /// The space's fixed name.
+    pub space: Iri,
+    /// Number of swaps since construction.
+    pub swaps: u64,
+    /// Time of the last swap: from the space's own clock ([`Swappable::with_clock`]) when
+    /// it has one, else from the clock of the kernel passed to `swap`; `None` before the
+    /// first swap or when neither has a clock.
+    pub swapped_at: Option<Time>,
+}
+
+/// A swap observer installed once on a kernel.
+pub type SwapObserver = dyn Fn(SwapEvent) + Send + Sync;
+
+/// A swap notification delivered to the kernel's observer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SwapEvent {
+    /// The space and swap count and time.
+    pub status: SwapStatus,
+    /// Declaration digest for a dynamic bind; absent for a Rust-built space.
+    pub declaration_digest: Option<ContentId>,
+}
+
+// A poisoned lock means a panic while this state was being replaced; the state is
+// still whole (each field is replaced, never left half-written), so every access
+// below enters a poisoned lock with `unwrap_or_else(|e| e.into_inner())`.
+struct SwapState {
+    inner: Arc<dyn Space>,
+    status: SwapStatus,
+    dynamic: Option<DynamicStatus>,
+}
+
+/// A named space whose host can replace its doors in one operation.
+///
+/// Each swap replaces the inner space, cuts this space's thread, and reports the
+/// binding change to the supplied kernel. If mounted in another kernel, the host
+/// must also cut this thread and call `bindings_changed` in that kernel.
+/// Wrap each named level or confinement frame built inside the space with `frame`.
+///
+/// A level that seals names, swapped in after the kernel is built, refuses every request
+/// through it (it fails closed, with a message about an overlay that does not forward
+/// [`Space::topology`]); `DynamicSpace` refuses such a declaration up front.
+///
+/// # Authority
+///
+/// Whoever holds this space can swap it. No capability or wire operation can do so.
+///
+/// ```
+/// use std::sync::Arc;
+/// use ikigai_core::{EndpointSpace, Kernel, Space, Swappable};
+///
+/// let space = Arc::new(Swappable::new("roots"));
+/// let kernel = Kernel::new(space.clone());
+/// let old = space.swap(&kernel, Arc::new(EndpointSpace::new()));
+/// assert!(old.entries().unwrap().is_empty());
+/// assert_eq!(space.status().swaps, 1);
+/// assert_eq!(space.id().unwrap().as_str(), "urn:iki:space:swappable:roots");
+/// ```
+pub struct Swappable {
+    id: Iri,
+    thread: Thread,
+    clock: Option<Arc<dyn Clock>>,
+    state: Arc<RwLock<SwapState>>,
+}
+
+impl Swappable {
+    /// Create an empty space named `urn:iki:space:swappable:{name}`.
+    ///
+    /// # Panics
+    ///
+    /// If `name` is not one or more colon-separated segments of lowercase ASCII
+    /// letters, digits, and hyphens, as with [`DynamicSpace::new`].
+    pub fn new(name: &str) -> Self {
+        Self::named(space_iri(&format!("swappable:{name}")))
+    }
+    fn named(id: Iri) -> Self {
+        Self {
+            thread: Thread::new(id.as_str()),
+            clock: None,
+            state: Arc::new(RwLock::new(SwapState {
+                inner: Arc::new(EndpointSpace::new()),
+                status: SwapStatus {
+                    space: id.clone(),
+                    swaps: 0,
+                    swapped_at: None,
+                },
+                dynamic: None,
+            })),
+            id,
+        }
+    }
+    /// Set the initial space before sharing, without counting a swap.
+    pub fn with_initial(mut self, inner: Arc<dyn Space>) -> Self {
+        Arc::get_mut(&mut self.state)
+            .expect("unshared builder")
+            .get_mut()
+            // A poisoned lock is safe to enter: see `SwapState`.
+            .unwrap_or_else(|e| e.into_inner())
+            .inner = inner;
+        self
+    }
+    /// Set the clock used to timestamp swaps.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+    /// The thread cut on each swap.
+    pub fn thread(&self) -> &Thread {
+        &self.thread
+    }
+    /// The current swap snapshot.
+    pub fn status(&self) -> SwapStatus {
+        self.state
+            .read()
+            // A poisoned lock is safe to enter: see `SwapState`.
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+            .clone()
+    }
+    /// Wrap a named level or confinement's inner space so its answers are cut on swap.
+    pub fn frame(&self, inner: Arc<dyn Space>) -> Arc<dyn Space> {
+        Framed::around(inner, self.thread.clone())
+    }
+    fn inner(&self) -> Arc<dyn Space> {
+        self.state
+            .read()
+            // A poisoned lock is safe to enter: see `SwapState`.
+            .unwrap_or_else(|e| e.into_inner())
+            .inner
+            .clone()
+    }
+    /// Replace the inner space, cut its thread, and report changed bindings. Returns the old space.
+    pub fn swap(&self, kernel: &Kernel, next: Arc<dyn Space>) -> Arc<dyn Space> {
+        self.swap_with(kernel, next, None, |_| {})
+    }
+    fn swap_with(
+        &self,
+        kernel: &Kernel,
+        next: Arc<dyn Space>,
+        digest: Option<ContentId>,
+        after: impl FnOnce(&SwapStatus),
+    ) -> Arc<dyn Space> {
+        // ★ OPEN BOTH THREADS THE SWAP CHANGES, BEFORE IT (ledger #4724): the space's own,
+        // and the bindings thread, which the catalog, the manifold and every description
+        // hang from. Both cuts below land inside this one bracket, and it closes when this
+        // frame ends, after the later of them has propagated: on every path, a panic
+        // included (the bracket then cuts both itself). A caller that refuses a candidate
+        // (`DynamicSpace` validates before it calls this) never opens: nothing changed, so a
+        // slow host check does not hold back readers of either thread.
+        // Then the coarse cut: nothing the old doors served survives, and the faces derived
+        // from the bindings (catalog, manifold, Meta, the floor memo) recompute. A request
+        // already resolved finishes on the old doors; the cache declines to store an
+        // answer computed across the cut. The lock is released before the cut, and the
+        // observer runs last, after the bracket closes. See `SwapState` for why a
+        // poisoned lock is safe to enter.
+        let _open = kernel.open_changes_on(vec![self.thread.clone(), Thread::new(BINDINGS_THREAD)]);
+        let (old, status) = {
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let old = std::mem::replace(&mut state.inner, next);
+            state.status.swaps += 1;
+            let count = state.status.swaps;
+            if let Some(dynamic) = &mut state.dynamic {
+                dynamic.in_force = digest;
+                dynamic.installs = count;
+            }
+            // The space's own clock, read once. `swapped_at` falls back to the kernel's
+            // clock; `DynamicStatus::installed_at` does not: it stays on the space's own
+            // clock only, so a dynamic space with no clock shows no install instant.
+            let own = self.clock.as_ref().map(|clock| clock.now());
+            state.status.swapped_at = own.or_else(|| kernel.now());
+            if let Some(dynamic) = &mut state.dynamic {
+                dynamic.installed_at = own;
+                dynamic.refusal = None;
+            }
+            (old, state.status.clone())
+        };
+        after(&status);
+        kernel.cut(self.thread.clone());
+        kernel.bindings_changed();
+        drop(_open);
+        kernel.report_swap(SwapEvent {
+            status,
+            declaration_digest: digest,
+        });
+        old
+    }
+}
+impl Space for Swappable {
+    fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+        answered(
+            thread_resolution(self.inner().resolve(request, scope), &self.thread),
+            &Some(self.id.clone()),
+        )
+    }
+    fn entries(&self) -> Option<Vec<SpaceEntry>> {
+        self.inner().entries()
+    }
+    fn id(&self) -> Option<Iri> {
+        Some(self.id.clone())
+    }
+    fn topology(&self) -> Topology {
+        Topology::new(SpaceKind::Swappable)
+            .with_id(Some(self.id.clone()))
+            .child(self.inner().topology())
+    }
+}
+
 /// What a [`DynamicSpace`] reports about itself: what is in force, and the last
 /// refusal. A snapshot; [`DynamicSpace::status`] and the space's status resource
 /// (`{space}:status`) read it.
@@ -570,12 +798,6 @@ pub struct DynamicStatus {
     /// The last refusal since the arrangement in force bound, and the digest of what
     /// was refused when there was text to digest. Cleared by the next bind.
     pub refusal: Option<(DynamicRefusal, Option<ContentId>)>,
-}
-
-/// What a dynamic space holds: its inner space, and its status.
-struct State {
-    inner: Arc<dyn Space>,
-    status: DynamicStatus,
 }
 
 /// **A space whose doors are rebuilt from a declaration resource while the kernel
@@ -670,12 +892,11 @@ struct State {
 pub struct DynamicSpace {
     id: Iri,
     thread: Thread,
+    swappable: Swappable,
     status_iri: Iri,
     declaration: Iri,
     registry: Registry,
     check: Option<SpaceCheck>,
-    clock: Option<Arc<dyn Clock>>,
-    state: Arc<RwLock<State>>,
     status_endpoint: Arc<dyn Endpoint>,
     /// What the next bind runs between its swap and its cut, in this crate's own tests.
     #[cfg(test)]
@@ -706,22 +927,24 @@ impl DynamicSpace {
             installed_at: None,
             refusal: None,
         };
-        let state = Arc::new(RwLock::new(State {
-            inner: Arc::new(EndpointSpace::new()),
-            status,
-        }));
+        let swappable = Swappable::named(id.clone());
+        swappable
+            .state
+            .write()
+            // A poisoned lock is safe to enter: see `SwapState`.
+            .unwrap_or_else(|e| e.into_inner())
+            .dynamic = Some(status);
         DynamicSpace {
             thread: Thread::new(id.as_str()),
             status_endpoint: Arc::new(StatusEndpoint {
-                state: Arc::clone(&state),
+                state: Arc::clone(&swappable.state),
             }),
+            swappable,
             id,
             status_iri,
             declaration,
             registry,
             check: None,
-            clock: None,
-            state,
             #[cfg(test)]
             after_swap: std::sync::Mutex::new(None),
         }
@@ -736,7 +959,7 @@ impl DynamicSpace {
 
     /// Stamp each bind with `clock`'s time in the status (builder).
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
-        self.clock = Some(clock);
+        self.swappable.clock = Some(clock);
         self
     }
 
@@ -759,15 +982,15 @@ impl DynamicSpace {
 
     /// What is in force, and the last refusal.
     pub fn status(&self) -> DynamicStatus {
-        self.read().status.clone()
-    }
-
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, State> {
-        // A poisoned lock means a panic while swapping two `Arc`s and a status; the
-        // state is still whole (each field is replaced, never left half-written).
-        self.state
+        self.swappable
+            .state
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            // A poisoned lock is safe to enter: see `SwapState`.
+            .unwrap_or_else(|e| e.into_inner())
+            .dynamic
+            .as_ref()
+            .expect("dynamic status")
+            .clone()
     }
 
     /// **Bind a declaration's Turtle** — parse it (`Topology::from_turtle`), validate
@@ -884,39 +1107,14 @@ impl DynamicSpace {
                 return Err(self.refuse(DynamicRefusal::Check { reason }, Some(digest)));
             }
         }
-        // ★ OPEN BOTH THREADS THE SWAP CHANGES, BEFORE IT (ledger #4724): the space's own,
-        // and the bindings thread, which the catalog, the manifold and every description
-        // hang from. Both cuts below land inside this one bracket, and it closes when this
-        // frame ends, after the later of them has propagated: on every path, a panic
-        // included (the bracket then cuts both itself). A refused candidate never opens:
-        // nothing changed, so a slow host check does not hold back readers of either.
-        let _open = kernel.open_changes_on(vec![self.thread.clone(), Thread::new(BINDINGS_THREAD)]);
         #[cfg(test)]
         let after_swap = self.after_swap.lock().map(|mut hook| hook.take());
-        {
-            let mut state = self
-                .state
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.inner = inner;
-            state.status.in_force = Some(digest);
-            state.status.installs += 1;
-            state.status.installed_at = self.clock.as_ref().map(|clock| clock.now());
-            state.status.refusal = None;
-        }
-        // The coarse cut: nothing the old doors served survives. Then the faces derived
-        // from the bindings (catalog, manifold, Meta, the floor memo) recompute. An endpoint
-        // already resolved finishes on the old doors; later sub-requests resolve in the
-        // new arrangement. The answer is returned, but the cache declines
-        // to store it if it was computed across this cut.
-        // A test's schedule between the swap and its cut (`tests` below): the window the
-        // bracket exists for, which nothing outside the crate can reach.
-        #[cfg(test)]
-        if let Ok(Some(hook)) = after_swap {
-            hook();
-        }
-        kernel.cut(self.thread.clone());
-        kernel.bindings_changed();
+        self.swappable.swap_with(kernel, inner, Some(digest), |_| {
+            #[cfg(test)]
+            if let Ok(Some(hook)) = after_swap {
+                hook();
+            }
+        });
         Ok(())
     }
 
@@ -936,16 +1134,18 @@ impl DynamicSpace {
     /// Record `refusal` in the status, keeping the doors in force; hand it back.
     fn refuse(&self, refusal: DynamicRefusal, digest: Option<ContentId>) -> DynamicRefusal {
         let mut state = self
+            .swappable
             .state
             .write()
+            // A poisoned lock is safe to enter: see `SwapState`.
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.status.refusal = Some((refusal.clone(), digest));
+        state.dynamic.as_mut().expect("dynamic status").refusal = Some((refusal.clone(), digest));
         refusal
     }
 
     /// The current inner space.
     fn inner(&self) -> Arc<dyn Space> {
-        Arc::clone(&self.read().inner)
+        self.swappable.inner()
     }
 }
 
@@ -979,8 +1179,7 @@ impl Space for DynamicSpace {
                     .with_answered_by(self.id.clone()),
             );
         }
-        let resolution = thread_resolution(self.inner().resolve(request, scope), &self.thread);
-        answered(resolution, &Some(self.id.clone()))
+        self.swappable.resolve(request, scope)
     }
 
     fn entries(&self) -> Option<Vec<SpaceEntry>> {
@@ -1007,7 +1206,7 @@ impl Space for DynamicSpace {
 
 /// The endpoint a dynamic space answers `{space}:status` with.
 struct StatusEndpoint {
-    state: Arc<RwLock<State>>,
+    state: Arc<RwLock<SwapState>>,
 }
 
 #[async_trait]
@@ -1016,8 +1215,11 @@ impl Endpoint for StatusEndpoint {
         let status = self
             .state
             .read()
+            // A poisoned lock is safe to enter: see `SwapState`.
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .status
+            .dynamic
+            .as_ref()
+            .expect("dynamic status")
             .clone();
         let face = match inv.request.args.get("as") {
             Some(crate::arg::ArgRef::Inline(bytes)) => std::str::from_utf8(bytes)

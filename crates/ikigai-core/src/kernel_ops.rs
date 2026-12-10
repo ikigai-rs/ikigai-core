@@ -545,7 +545,8 @@ fn uncached() -> Description {
              volatile piped input; a deadline with no clock or already past; a cut while it \
              computed; the cache policy), and the chain it was computed in. Needs no tracer \
              installed. `target=` keeps only that name's rows, so a caller asking about one \
-             name never parses the list to find it.",
+             name never parses the list to find it. The Turtle face gives the same rows as \
+             ik:UncachedEntry nodes and the cached failure footer as ik:CachedFailure nodes.",
         )
         .verb(Verb::Source)
         .verb(Verb::Meta)
@@ -558,8 +559,9 @@ fn uncached() -> Description {
                 )
                 .optional(),
         )
-        .input(single_face("text/plain"))
+        .input(face())
         .output(TEXT_PLAIN_UTF8)
+        .output(TEXT_TURTLE)
 }
 
 /// The description of `urn:kernel:threads`.

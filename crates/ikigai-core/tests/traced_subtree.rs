@@ -45,7 +45,7 @@ fn forwarding_kernel() -> Kernel {
     let forwarder = AsyncFnEndpoint::new("forward", |inv| {
         Box::pin(async move {
             if inv.trace_span().is_some() {
-                inv.record_subtree(vec![TraceEvent {
+                let spans = vec![TraceEvent {
                     target: REMOTE.to_string(),
                     thread: "remote".to_string(),
                     started: None,
@@ -54,8 +54,13 @@ fn forwarding_kernel() -> Kernel {
                     span: 0,
                     parent: None,
                     capability: None,
-                    notes: Vec::new(),
-                }]);
+                    notes: vec![
+                        ("verb".into(), "exists".into()),
+                        ("depends-on".into(), "urn:remote:thread".into()),
+                    ],
+                }];
+                let wire = postcard::to_allocvec(&spans).unwrap();
+                inv.record_subtree(postcard::from_bytes(&wire).unwrap());
             }
             Ok(Representation::new(
                 ReprType::new("text/plain"),
@@ -83,8 +88,19 @@ fn a_remote_subtree_stays_in_the_per_call_trace() {
     let mount = mine
         .saw("urn:mount:x")
         .expect("the mount node is in my trace");
+    assert!(mount
+        .notes
+        .iter()
+        .any(|(key, value)| key == "verb" && value == "source"));
     let remote = mine.saw(REMOTE).expect("the remote subtree is in my trace");
     assert_eq!(remote.parent, Some(mount.span), "stitched under the mount");
+    assert_eq!(
+        remote.notes,
+        [
+            ("verb".into(), "exists".into()),
+            ("depends-on".into(), "urn:remote:thread".into()),
+        ]
+    );
     assert!(
         global.saw(REMOTE).is_none(),
         "a per-call resolution's remote subtree leaked into the global tracer"

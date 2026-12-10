@@ -137,6 +137,7 @@ mod inspect_graph;
 mod iri;
 mod kernel;
 mod kernel_ops;
+mod leaf;
 pub mod listen;
 pub mod listener;
 mod media;
@@ -194,8 +195,8 @@ pub use describe::{
     Transreption, ValueNote,
 };
 pub use dynamic::{
-    DynamicRefusal, DynamicSpace, DynamicStatus, SpaceCheck, Threaded, DYNAMIC_PREFIX,
-    SESSION_PREFIX,
+    DynamicRefusal, DynamicSpace, DynamicStatus, SpaceCheck, SwapEvent, SwapObserver, SwapStatus,
+    Swappable, Threaded, DYNAMIC_PREFIX, SESSION_PREFIX, SWAPPABLE_PREFIX,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use endpoint::SyncIssuer;
@@ -214,10 +215,12 @@ pub use kernel::{
     Clock, FixedClock, Kernel, OpenChange, SchedulerReporter, SystemClock, TraceEvent, TraceScope,
     TraceState, Tracer, ALIAS_MISS_NOTE, ALIAS_NOTE, ANSWERED_NOTE, BINDINGS_THREAD,
     COLLECTED_NOTE, DEFAULTED_NOTE, DEFAULT_FAILURE_CEILING, DEFAULT_MAX_DEPTH, DENIED_NOTE,
-    DEPTH_NOTE, FAILED_NOTE, FAILURE_CACHED_NOTE, GRANTED_FOR_NOTE, GRANTED_NOTE, LEVEL_NOTE,
-    LIMITED_NOTE, META_LOSSY_ARG, REVALIDATED_NOTE, SCOPE_CLOCK_NOTE, SCOPE_MISS_NOTE, SCOPE_NOTE,
-    SEALED_NOTE, UNCACHED_NOTE, UNDECLARED_FAILURE_NOTE,
+    DEPENDS_ON_MORE_NOTE, DEPENDS_ON_NOTE, DEPTH_NOTE, FAILED_NOTE, FAILURE_CACHED_NOTE,
+    GRANTED_FOR_NOTE, GRANTED_NOTE, LEAF_NOTE, LEVEL_NOTE, LIMITED_NOTE, META_LOSSY_ARG,
+    REVALIDATED_NOTE, SCOPE_CLOCK_NOTE, SCOPE_MISS_NOTE, SCOPE_NOTE, SEALED_NOTE, UNCACHED_NOTE,
+    UNDECLARED_FAILURE_NOTE, VERB_NOTE,
 };
+pub use leaf::LeafIdentity;
 pub use listen::{
     CutBatch, CutEvent, CutListener, ListenSpec, CAP_LISTEN, INVALIDATED_NAMED, LISTEN_CAPACITY,
 };
