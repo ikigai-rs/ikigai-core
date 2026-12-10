@@ -24,8 +24,17 @@
 //!   route; the route is cut and every composite read again. Reported per composite, for a
 //!   leaf that costs nothing and for one that spins [`WORK`] rounds of a hash.
 //!
+//! - **edit stream**: the shape a downstream edit-stream benchmark timed (ledger #4854):
+//!   cheap leaves probed over and over, an edit between passes. [`STREAM_LEAVES`] leaves,
+//!   each read in the empty chain and in one of four corridors (which corridor rotates
+//!   with the pass), and [`STREAM_COMPOSITES`] composites that each read one leaf: 40
+//!   probes a pass. Between passes one leaf is edited (its thread cut), [`EDITS`] edits in
+//!   all. Reported per probed lookup, with the evaluations each side ran and the switch's
+//!   cost per probe (on minus off).
+//!
 //! A release build is what the numbers mean.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -44,6 +53,12 @@ const READS: u32 = 10_000;
 const LEAVES: u32 = 1_000;
 /// Rounds of work an expensive leaf spins.
 const WORK: u32 = 2_000;
+/// Leaves in the edit stream, each probed in two chains a pass.
+const STREAM_LEAVES: u32 = 15;
+/// Composites in the edit stream, each probed once a pass.
+const STREAM_COMPOSITES: u32 = 10;
+/// Edits in the edit stream: one between each pair of passes.
+const EDITS: u32 = 200;
 
 fn text(bytes: Vec<u8>) -> Representation {
     Representation::new(ReprType::new("text/plain"), bytes)
@@ -214,6 +229,85 @@ fn cut_point(leaf_key: bool, work: u32) -> Duration {
     median(samples)
 }
 
+/// One edit stream's time and the evaluations it ran.
+fn stream_point(leaf_key: bool) -> (Duration, u64, u32) {
+    let evaluations = Arc::new(AtomicU64::new(0));
+    let leaf: Arc<dyn Endpoint> = {
+        let evaluations = Arc::clone(&evaluations);
+        Arc::new(FnEndpoint::new("leaf", move |inv| {
+            evaluations.fetch_add(1, Ordering::Relaxed);
+            let n = inv.bindings.get("n").expect("n").to_string();
+            inv.depends_on(format!("urn:edit:{n}"));
+            Ok(text(n.into_bytes()).cacheable())
+        }))
+    };
+    let composite: Arc<dyn Endpoint> = {
+        let evaluations = Arc::clone(&evaluations);
+        Arc::new(AsyncFnEndpoint::new("composite", move |inv| {
+            evaluations.fetch_add(1, Ordering::Relaxed);
+            let n = inv.bindings.get("n").expect("n").to_string();
+            Box::pin(async move {
+                let leaf = inv.source(&iri(&format!("urn:leaf:{n}"))).await?;
+                Ok(text(leaf.bytes).cacheable())
+            })
+        }))
+    };
+    let corridors: Vec<Iri> = (0..4)
+        .map(|c| iri(&format!("urn:ctx:corridor:{c}")))
+        .collect();
+    let leaves: Vec<Iri> = (0..STREAM_LEAVES)
+        .map(|n| iri(&format!("urn:leaf:{n}")))
+        .collect();
+    let composites: Vec<Iri> = (0..STREAM_COMPOSITES)
+        .map(|n| iri(&format!("urn:composite:{n}")))
+        .collect();
+    let probes = (EDITS + 1) * (2 * STREAM_LEAVES + STREAM_COMPOSITES);
+    let mut runs = Vec::new();
+    let samples = (0..REPS)
+        .map(|_| {
+            evaluations.store(0, Ordering::Relaxed);
+            let kernel = bounded(Kernel::new(Arc::new(
+                EndpointSpace::new()
+                    .bind_arc(
+                        UriTemplate::parse("urn:leaf:{n}").unwrap(),
+                        Arc::clone(&leaf),
+                    )
+                    .bind_arc(
+                        UriTemplate::parse("urn:composite:{n}").unwrap(),
+                        Arc::clone(&composite),
+                    ),
+            )))
+            .with_leaf_key(leaf_key);
+            let cap = Capability::root();
+            let probe = |target: &Iri, scope: Scope| {
+                block_on(kernel.issue_in(Request::new(Verb::Source, target.clone()), &cap, scope))
+                    .expect("resolves");
+            };
+            let started = Instant::now();
+            for pass in 0..=EDITS {
+                if pass > 0 {
+                    kernel.cut(format!("urn:edit:{}", (pass - 1) % STREAM_LEAVES));
+                }
+                let corridor = &corridors[pass as usize % corridors.len()];
+                for leaf in &leaves {
+                    probe(leaf, Scope::empty());
+                    probe(
+                        leaf,
+                        Scope::empty().with_named(corridor.clone(), Arc::new(EndpointSpace::new())),
+                    );
+                }
+                for composite in &composites {
+                    probe(composite, Scope::empty());
+                }
+            }
+            let elapsed = started.elapsed();
+            runs.push(evaluations.load(Ordering::Relaxed));
+            elapsed
+        })
+        .collect();
+    (median(samples), runs[0], probes)
+}
+
 fn main() {
     println!("leaf key (ledger #4844), median of {REPS} runs, release build expected\n");
     let points = [
@@ -227,17 +321,31 @@ fn main() {
     ];
     for (label, what, chain) in points {
         println!(
-            "{label:<22}  on {:>9.0?}   off {:>9.0?}   (per read)",
-            read_point(true, what, chain),
-            read_point(false, what, chain),
+            "{label:<22}  on {:>8} ns   off {:>8} ns   (per read)",
+            read_point(true, what, chain).as_nanos(),
+            read_point(false, what, chain).as_nanos(),
         );
     }
     println!();
     for work in [0, WORK] {
         println!(
-            "route cut + re-read, leaf work {work:>5}  on {:>9.1?}   off {:>9.1?}   (per composite)",
-            cut_point(true, work),
-            cut_point(false, work),
+            "route cut + re-read, leaf work {work:>5}  on {:>8} ns   off {:>8} ns   (per composite)",
+            cut_point(true, work).as_nanos(),
+            cut_point(false, work).as_nanos(),
         );
     }
+    println!();
+    let (on, on_runs, probes) = stream_point(true);
+    let (off, off_runs, _) = stream_point(false);
+    println!(
+        "edit stream ({probes} probes, {EDITS} edits)  on {:>8} µs   off {:>8} µs   (per stream)",
+        on.as_micros(),
+        off.as_micros(),
+    );
+    println!(
+        "  evaluations  on {on_runs}   off {off_runs};   per probed lookup  on {} ns   off {} ns;   switch costs {:+.0} ns a probe",
+        (on / probes).as_nanos(),
+        (off / probes).as_nanos(),
+        (on.as_nanos() as f64 - off.as_nanos() as f64) / f64::from(probes),
+    );
 }

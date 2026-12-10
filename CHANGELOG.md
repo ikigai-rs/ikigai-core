@@ -115,6 +115,15 @@
 
 ### Changed
 
+- **The leaf key's per-request identity costs less** (ledger #4854). With
+  `Kernel::with_leaf_key(true)`, a request now computes the capability fingerprint once and
+  uses it for both keys. Each instance's thread is named once, when the instance is
+  registered, not on every request. The route hops are peeled by borrowing, not cloning.
+  No partition, answer, sharing or `CacheCounts` value changes. Measured with
+  `--example leaf_key` (Linux x86_64, 16 cores): the switch's cost on a leaf hit fell from
+  about 215 ns to about 130 ns. On a new edit-stream point (cheap leaves probed between
+  edits), the cost per probed lookup fell from about +150 ns to about +50 ns. This is a
+  patch-level change. **Upgrade:** nothing to do; the cache is in memory.
 - Cache bound enforcement builds resident facts once per call without copying resident strings,
   preserving policy ordering and victim choices (ledger #4752). This is a patch-level change.
 
