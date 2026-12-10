@@ -239,6 +239,9 @@ struct Queue {
     events: VecDeque<CutEvent>,
     dropped: u64,
     waker: Option<Waker>,
+    /// Set by [`CutListener::close`]: a waiter resolves at once, empty, so its owner
+    /// can recheck why (a revoked listener resource, `crate::listener`).
+    closed: bool,
 }
 
 /// A registration returned by [`Kernel::listen`](crate::Kernel::listen): the host's
@@ -272,8 +275,24 @@ impl CutListener {
         &self.shared.spec
     }
 
+    /// Wake any waiter and make every later [`wait`](Self::wait) resolve at once, empty:
+    /// the owner has stopped this listener (a revoked listener resource) and the waiter
+    /// must recheck its authority rather than sleep on.
+    pub(crate) fn close(&self) {
+        let waker = {
+            let mut queue = self.shared.queue.lock().expect("listener queue");
+            queue.closed = true;
+            queue.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
     /// A future that resolves to the next non-empty [`CutBatch`] — at once if one is
-    /// queued, else when a cut (or a drop) arrives. Runtime-free: it parks on the
+    /// queued, else when a cut (or a drop) arrives — or, once the kernel has closed this
+    /// listener (a revoked or deleted listener resource, [`crate::listener`]), at once
+    /// to an empty batch, every time. Runtime-free: it parks on the
     /// [`Waker`] it is polled with, and the cut wakes it after releasing every kernel
     /// lock. One waiter at a time: a second concurrent `wait` replaces the first's
     /// waker.
@@ -292,7 +311,7 @@ impl Future for Wait<'_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<CutBatch> {
         let mut queue = self.listener.shared.queue.lock().expect("listener queue");
-        if queue.events.is_empty() && queue.dropped == 0 {
+        if queue.events.is_empty() && queue.dropped == 0 && !queue.closed {
             queue.waker = Some(cx.waker().clone());
             return Poll::Pending;
         }

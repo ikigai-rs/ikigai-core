@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::describe::{ArgSpec, Description, InputGroup, ListSeparator};
+use crate::describe::{ActionSpec, ArgSpec, Description, InputGroup, ListSeparator};
 use crate::endpoint::{Endpoint, Invocation};
 use crate::error::{Error, Result};
 use crate::grammar::Bindings;
@@ -64,6 +64,8 @@ pub(crate) const OPS: &[&str] = &[
     "cut",
     "dependents",
     "explain",
+    "listener",
+    "listener:id:{id}",
     "scheduler",
     "threads",
     "topology",
@@ -96,6 +98,8 @@ pub(crate) fn description(op: &str) -> Option<Description> {
         "cut" => cut(),
         "dependents" => dependents(),
         "explain" => explain(),
+        "listener" => listener(),
+        op if op.starts_with("listener:id:") => listener_id(),
         "scheduler" => scheduler(),
         "threads" => threads(),
         "topology" => topology(),
@@ -231,6 +235,116 @@ fn catalog() -> Description {
         .requires(CAP_INSPECT)
         .input(single_face("text/turtle"))
         .output(TEXT_TURTLE)
+}
+
+/// The description of `urn:kernel:listener` — create and list listener resources.
+fn listener() -> Description {
+    Description::new("kernel-listener")
+        .title("Listeners")
+        .summary(format!(
+            "Wait for a change instead of polling. Sink creates a listener for the threads named \
+             by exact= and prefix= (comma- or space-separated) and answers its IRI, \
+             urn:kernel:listener:id:{{id}}. A listener hears what its creator's capability may \
+             hear: root every matching cut, any other capability only cuts of threads its own \
+             cached reads rest on. At most {} listeners per scope set, {} in the kernel and \
+             {} names per listener, at most {} bytes per name; one not drained for {} seconds is reclaimed at the next \
+             create on a kernel with a clock. Source lists the caller's own listener IRIs, one per line.",
+            crate::listener::LISTENERS_PER_CAPABILITY, crate::listener::MAX_LISTENERS,
+            crate::listener::MAX_LISTENER_NAMES, crate::listener::MAX_LISTENER_NAME_LEN, crate::listener::LISTENER_IDLE_SECS,
+        ))
+        .action(
+            ActionSpec::new(Verb::Source)
+                .summary("list the caller's own listener IRIs, one per line")
+                .input(single_face("text/plain"))
+                .requires(crate::listen::CAP_LISTEN)
+                .output(TEXT_PLAIN_UTF8),
+        )
+        .action(
+            ActionSpec::new(Verb::Sink)
+                .summary("create a listener and answer its IRI")
+                .requires(crate::listen::CAP_LISTEN)
+                .input(
+                    ArgSpec::new("exact")
+                        .summary("thread names to hear exactly, comma- or space-separated; a name containing a comma cannot be selected exactly")
+                        .class("http://www.w3.org/2001/XMLSchema#string")
+                        .optional()
+                        .list(ListSeparator::CommaOrWhitespace),
+                )
+                .input(
+                    ArgSpec::new("prefix")
+                        .summary("thread-name prefixes to hear, comma- or space-separated")
+                        .class("http://www.w3.org/2001/XMLSchema#string")
+                        .optional()
+                        .list(ListSeparator::CommaOrWhitespace),
+                )
+                .input(listener_blank_content())
+                .input(single_face("text/plain"))
+                .group(InputGroup::at_least_one(["exact", "prefix"]))
+                .output(TEXT_PLAIN_UTF8),
+        )
+        .verb(Verb::Meta)
+        .requires(crate::listen::CAP_LISTEN)
+}
+
+fn listener_blank_content() -> ArgSpec {
+    ArgSpec::new("content")
+        .summary("ignored when blank")
+        .one_of([""])
+        .optional()
+}
+
+/// The description of `urn:kernel:listener:id:{id}` — drain or delete one listener.
+fn listener_id() -> Description {
+    Description::new("kernel-listener-id")
+        .title("One listener")
+        .summary(
+            "Source drains the listener: a `cuts N` line, a `dropped N` line, then one \
+             `cut {sequence} {thread}` line per cut. With wait={s} (at most 60) it waits up \
+             to s seconds for a cut, and answers `cuts 0` if that wait elapses. If the run's \
+             deadline ends the wait, it answers a `timeout:` error without draining cuts. A cut is a hint, \
+             never proof: read again after every drain, a `cuts 0` deadline included, because \
+             a cut that lands while a re-read computes is not heard; re-read everything \
+             when dropped is not 0. Delivery is at most once: a drain whose answer is lost \
+             loses its cuts. Delete removes the listener. The id is not a bearer token: a \
+             drain or delete is allowed only to a caller whose scope set equals the \
+             creator's, so every caller with that scope set shares the listener, its bound \
+             and its revocation; the grant is checked again at every drain. Listeners do \
+             not survive a kernel restart.",
+        )
+        .action(
+            ActionSpec::new(Verb::Source)
+                .requires(crate::listen::CAP_LISTEN)
+                .input(
+                    ArgSpec::new("id")
+                        .class("http://www.w3.org/2001/XMLSchema#string")
+                        .binding(),
+                )
+                .input(
+                    ArgSpec::new("wait")
+                        .summary("decimal seconds from 0 to 60, without a sign or leading zeroes; surrounding whitespace is ignored and 0 drains at once")
+                        .class("http://www.w3.org/2001/XMLSchema#integer")
+                        .one_of(
+                            (0..=crate::listener::MAX_LISTENER_WAIT_SECS).map(|n| n.to_string()),
+                        )
+                        .default_value("0"),
+                )
+                .input(single_face("text/plain"))
+                .output(TEXT_PLAIN_UTF8),
+        )
+        .action(
+            ActionSpec::new(Verb::Delete)
+                .requires(crate::listen::CAP_LISTEN)
+                .input(
+                    ArgSpec::new("id")
+                        .class("http://www.w3.org/2001/XMLSchema#string")
+                        .binding(),
+                )
+                .input(listener_blank_content())
+                .input(single_face("text/plain"))
+                .output(TEXT_PLAIN_UTF8),
+        )
+        .verb(Verb::Meta)
+        .requires(crate::listen::CAP_LISTEN)
 }
 
 /// The description of `urn:kernel:dependents` — what a cut would recompute.
@@ -608,6 +722,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn listener_inputs_declare_classes_and_wait_default() {
+        let create = listener()
+            .action_specs()
+            .into_iter()
+            .find(|a| a.verb == Verb::Sink)
+            .unwrap();
+        let drain = listener_id()
+            .action_specs()
+            .into_iter()
+            .find(|a| a.verb == Verb::Source)
+            .unwrap();
+        for name in ["exact", "prefix"] {
+            let input = create.inputs.iter().find(|i| i.name == name).unwrap();
+            assert_eq!(
+                input.class.as_deref(),
+                Some("http://www.w3.org/2001/XMLSchema#string"),
+                "{name}"
+            );
+        }
+        let wait = drain.inputs.iter().find(|i| i.name == "wait").unwrap();
+        assert_eq!(
+            wait.class.as_deref(),
+            Some("http://www.w3.org/2001/XMLSchema#integer")
+        );
+        assert_eq!(wait.default.as_deref(), Some("0"));
+    }
+
+    #[test]
     fn every_listed_op_describes_itself_with_a_safe_id() {
         for op in OPS {
             let description = description(op).expect("listed op has a description");
@@ -638,7 +780,8 @@ mod tests {
         let entries = space.entries().expect("enumerable");
         assert_eq!(entries.len(), OPS.len());
         for entry in &entries {
-            let iri = crate::iri::Iri::parse(&entry.pattern).expect("op patterns are exact IRIs");
+            let probe = entry.pattern.replace("{id}", "probe");
+            let iri = crate::iri::Iri::parse(&probe).expect("op pattern expands to an IRI");
             let Resolution::Hit(resolved) =
                 space.resolve(&Request::new(Verb::Meta, iri), &Scope::empty())
             else {

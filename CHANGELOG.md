@@ -4,6 +4,35 @@
 
 ### Added
 
+- **Wait for a change instead of polling: listener resources** (ledger #4112, design note
+  `docs/design/events-and-resources.md` sections 8.3 and 9.1). `sink urn:kernel:listener
+  exact=… prefix=…` creates a cut listener under the caller's capability and answers its IRI,
+  `urn:kernel:listener:id:{id}`; `source` on that IRI drains it, and `wait={s}` (at most 60)
+  waits for a cut and answers `cuts 0` if the wait elapses. Use decimal seconds without
+  a sign or leading zeroes, with optional surrounding whitespace. If the run's own deadline
+  ends the wait, the drain answers a `timeout:` error and keeps the cuts. `delete` removes
+  the listener. Create and delete accept blank `content` and `as=text/plain`. The listener
+  refuses undeclared arguments, unsupported faces, and by-reference values. The catalog
+  describes the keyed operations under `kernel-listener-id`. Every verb needs `urn:cap:kernel:listen`. The id
+  is not a bearer token: a drain or delete is allowed only to a caller whose scope set equals the
+  creator's, so every caller with an equal scope set (every root caller, two sessions of one
+  role) shares the listener, the per-capability bound and its revocation. The grant is checked
+  again at every drain, on each wake and each re-arm. `Kernel::revoke_listeners` stops the
+  listeners of a revoked scope set and wakes their waits, which are refused. A non-root listener
+  hears a cut only while a cache entry of its partition is resident, so a cut during the
+  caller's re-read is not heard: re-read after every drain, a `cuts 0` deadline included.
+  Delivery is at most once. Listeners do not survive a kernel restart. Ids use RFC 3986
+  unreserved characters, at most 128 (`is_listener_id`). At most 16 listeners per scope set, 1024 in the kernel and 64 names per listener, at most 4096 bytes per name;
+  a revoked listener is reclaimed at the next create, and on a kernel with a `Clock` one not
+  drained for 600 seconds is reclaimed at the next create. `source urn:kernel:listener` lists the caller's own.
+  A wait needs a host timer, `Kernel::with_timer` (the new `Timer` trait); without one a
+  non-zero wait is refused. A wake is a hint, never proof: read again. This is a patch-level
+  addition.
+
+## 0.5.11 (2026-12-09)
+
+### Added
+
 - **An opt-in leaf key: an answer computed without a sub-request is shared across scopes and
   survives a route cut** (ledger #4844, design `docs/design/leaf-cache-across-arrangements.md`).
   `Kernel::with_leaf_key(true)`, off by default; off, no answer, entry, count, trace note or

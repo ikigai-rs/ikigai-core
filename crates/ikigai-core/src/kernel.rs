@@ -1027,6 +1027,11 @@ pub struct Kernel {
     /// The registered cut listeners ([`listen`](Self::listen)). With none registered
     /// a cut pays one atomic load for them.
     listeners: Listeners,
+    /// The listener resources, `urn:kernel:listener:id:{id}` ([`crate::listener`]).
+    listener_registry: crate::listener::ListenerRegistry,
+    /// The host's timer, which a listener drain's `wait=` needs
+    /// ([`with_timer`](Self::with_timer)). Absent ⇒ a non-zero wait is refused.
+    timer: Option<Arc<dyn crate::listener::Timer>>,
 }
 
 /// How many scope names [`Kernel::remember_scope`] keeps beyond twice the cache's
@@ -2330,6 +2335,17 @@ impl Drop for OpenChange<'_> {
     }
 }
 
+// A listener has the same synchronous head as other kernel operations, but its
+// drain may wait. Carry the head's facts into the asynchronous tail.
+struct PreparedListener {
+    op: String,
+    request: Request,
+    run: crate::run::IssueContext,
+    trace: Option<TraceScope>,
+    parent: Option<u64>,
+    alias: Option<AliasHop>,
+}
+
 /// What [`Kernel::prepare`] settled before `issue_answer` asks the endpoint: the request as
 /// rewritten and defaulted, where it resolved, and the facts of the resolution, moved back
 /// into the async body whole (ledger #4672).
@@ -2546,6 +2562,8 @@ impl Kernel {
             seals,
             grants: crate::grant::Grants::default(),
             listeners: Listeners::default(),
+            listener_registry: Default::default(),
+            timer: None,
         }
     }
 
@@ -3308,6 +3326,22 @@ impl Kernel {
             kernel.self_ref = Some(weak.clone());
             kernel
         })
+    }
+
+    /// Inject the [`Timer`](crate::Timer) a listener drain's `wait=` sleeps on
+    /// (builder). Without one, `source urn:kernel:listener:id:{id} wait={s}` with a
+    /// non-zero wait is refused, rather than block with no deadline.
+    pub fn with_timer(mut self, timer: Arc<dyn crate::listener::Timer>) -> Self {
+        self.timer = Some(timer);
+        self
+    }
+
+    pub(crate) fn timer(&self) -> Option<Arc<dyn crate::listener::Timer>> {
+        self.timer.clone()
+    }
+
+    pub(crate) fn listener_registry(&self) -> &crate::listener::ListenerRegistry {
+        &self.listener_registry
     }
 
     /// Inject the [`Clock`] the kernel uses for operational time, including
@@ -5812,6 +5846,99 @@ impl Kernel {
         Ok(Answer::Body(representation))
     }
 
+    async fn answer_prepared_listener(
+        &self,
+        prepared: PreparedListener,
+        capability: &Capability,
+    ) -> Result<Answer> {
+        let PreparedListener {
+            op,
+            mut request,
+            run,
+            trace,
+            parent,
+            alias,
+        } = prepared;
+        let verb = request.verb;
+        let defaulted = crate::kernel_ops::description(&op)
+            .map(|description| prefill(&mut request, Floor::of(&description).defaults(verb)))
+            .unwrap_or_default();
+        let started = self.now_stamp();
+        for scope in crate::kernel_ops::required_scopes(&op, request.verb) {
+            if !capability.allows(&scope) {
+                let span = trace.as_ref().map(TraceScope::next_span);
+                self.trace_denial(
+                    &trace,
+                    &request,
+                    capability,
+                    span,
+                    parent,
+                    &scope,
+                    None,
+                    None,
+                    &LevelPath::default(),
+                    &Scope::empty(),
+                );
+                return Err(Error::Denied(
+                    format!("capability does not grant `{scope}`").into(),
+                ));
+            }
+        }
+        let result = async {
+            refuse_attached_to_kernel_op(&request, &run)?;
+            let future = Box::pin(self.answer_listener(&op, &request, capability));
+            let waits = request.verb == Verb::Source && op.starts_with("listener:id:")
+                && matches!(request.args.get("wait"), Some(ArgRef::Inline(bytes))
+                    if std::str::from_utf8(bytes).ok().and_then(|s| s.trim().parse::<u64>().ok()).is_some_and(|n| n > 0));
+            if let Some(deadline) = run.not_after().filter(|_| waits) {
+                let clock = self.clock().ok_or_else(|| Error::Unsupported {
+                    verb: None,
+                    detail: "the run has a deadline but the host configured no clock to measure it"
+                        .into(),
+                })?;
+                let remaining = deadline.as_millis().saturating_sub(clock.now().as_millis());
+                if remaining == 0 {
+                    return Err(Error::Timeout("the listener run's deadline passed".into()));
+                }
+                let timer = self.timer().ok_or_else(|| Error::Unsupported {
+                    verb: None,
+                    detail: "the run has a deadline but the host configured no timer".into(),
+                })?;
+                let sleep = timer.sleep(std::time::Duration::from_millis(remaining));
+                match futures_util::future::select(future, sleep).await {
+                    futures_util::future::Either::Left((result, _)) => result,
+                    futures_util::future::Either::Right(((), _)) => {
+                        Err(Error::Timeout("the listener run's deadline passed".into()))
+                    }
+                }
+            } else {
+                future.await
+            }
+        }
+        .await;
+        if let Some(recording) = &trace {
+            let mut notes = alias_notes(alias.as_ref());
+            notes.extend(defaulted_note(&defaulted));
+            if let Err(error) = &result {
+                notes.push((FAILED_NOTE.to_string(), error.kind().to_string()));
+            }
+            let span = Some(recording.next_span());
+            self.trace_record(
+                recording,
+                &request,
+                capability,
+                span,
+                parent,
+                started,
+                false,
+                notes,
+                &Scope::empty(),
+                TraceDependencies::None,
+            );
+        }
+        result.map(|repr| Answer::Body(repr.into_body()))
+    }
+
     /// The resolution path, answering with the body as the endpoint produced it: a
     /// buffer, a body that can be read again, or a one-shot stream (ledger #2237). Every
     /// entry point runs through here; the bytes ones collect what it returns
@@ -5851,8 +5978,14 @@ impl Kernel {
             filled,
         } = {
             let mut prepared = None;
-            if let Some(answer) = self.prepare(request, capability, ctx, &mut prepared)? {
+            let mut listener = None;
+            if let Some(answer) =
+                self.prepare(request, capability, ctx, &mut prepared, &mut listener)?
+            {
                 return Ok(answer);
+            }
+            if let Some(listener) = listener {
+                return Box::pin(self.answer_prepared_listener(listener, capability)).await;
             }
             prepared.expect("`prepare` hands back what it prepared when it did not answer")
         };
@@ -6167,6 +6300,7 @@ impl Kernel {
         capability: &Capability,
         ctx: IssueCtx<'f>,
         prepared: &mut Option<Prepared<'f>>,
+        listener: &mut Option<PreparedListener>,
     ) -> Result<Option<Answer>> {
         let IssueCtx {
             parent,
@@ -6289,6 +6423,17 @@ impl Kernel {
         // explanation, `validate` by `endpoint=`; `kernel_ops::depends_on_chain`):
         // they are keyed by the chain's fingerprint, as any scoped resolution is.
         if let Some(op) = kernel_op(request.target.as_str()).map(str::to_owned) {
+            if (op == "listener" || op.starts_with("listener:")) && request.verb != Verb::Meta {
+                *listener = Some(PreparedListener {
+                    op,
+                    request,
+                    run,
+                    trace,
+                    parent,
+                    alias,
+                });
+                return Ok(None);
+            }
             return self
                 .answer_kernel_op(
                     &op, request, capability, &run, scope, trace, parent, incoming, buffer, alias,
@@ -11075,7 +11220,8 @@ mod tests {
                     let conforms = String::from_utf8(report.bytes)
                         .unwrap()
                         .contains("sh:conforms true");
-                    let mut request = Request::new(spec.verb, iri(&format!("{KERNEL_NS}{op}")));
+                    let target = format!("{KERNEL_NS}{op}").replace("{id}", "probe");
+                    let mut request = Request::new(spec.verb, iri(&target));
                     for input in &chosen {
                         request = request
                             .with_arg(&input.name, ArgRef::Inline(value(input).into_bytes()));
@@ -11140,7 +11286,16 @@ mod tests {
         for op in crate::kernel_ops::OPS {
             let description = crate::kernel_ops::description(op).expect("listed op");
             for spec in description.action_specs() {
-                let target = format!("{KERNEL_NS}{op}");
+                let target = if *op == "listener:id:{id}" {
+                    let request = Request::new(Verb::Sink, iri("urn:kernel:listener"))
+                        .with_arg("exact", ArgRef::Inline(b"urn:test:thread".to_vec()));
+                    let created =
+                        block_on(kernel.issue(request, &Capability::scoped(spec.requires.clone())))
+                            .expect("create the caller's listener");
+                    String::from_utf8(created.bytes).unwrap().trim().to_string()
+                } else {
+                    format!("{KERNEL_NS}{op}")
+                };
                 let fire = |scopes: Vec<String>| {
                     let request = Request::new(spec.verb, iri(&target));
                     block_on(kernel.issue(request, &Capability::scoped(scopes)))
@@ -11183,7 +11338,7 @@ mod tests {
         let kernel = meta_kernel();
         for op in crate::kernel_ops::OPS {
             let id = crate::kernel_ops::description(op).expect("listed op").id;
-            let target = format!("{KERNEL_NS}{op}");
+            let target = format!("{KERNEL_NS}{op}").replace("{id}", "probe");
             let request = Request::new(Verb::Meta, iri(&target));
             let rep = block_on(kernel.issue(request, &Capability::scoped(Vec::<String>::new())))
                 .unwrap_or_else(|e| panic!("describe {target}: {e:?}"));
