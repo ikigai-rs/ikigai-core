@@ -16,12 +16,13 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use futures::executor::block_on;
 use ikigai_core::{
-    ActionSpec, ArgRef, AsyncFnEndpoint, Capability, Confine, Description, EndpointSpace, Error,
-    Exact, Fallback, FnEndpoint, Iri, Kernel, MetaRenderer, ReprType, Representation, Request,
-    Result, Space, Swappable, Threaded, TraceEvent, Tracer, UriTemplate, Verb, DENIED_NOTE,
-    DEPENDS_ON_NOTE, VERB_NOTE,
+    ActionSpec, ArgRef, AsyncFnEndpoint, Capability, Confine, Description, Endpoint, EndpointSpace,
+    Error, Exact, Fallback, FnEndpoint, Invocation, Iri, Kernel, MetaRenderer, ReprType,
+    Representation, Request, Resolution, Result, Scope, Space, Swappable, Threaded, TraceEvent,
+    Tracer, UriTemplate, Verb, DENIED_NOTE, DEPENDS_ON_NOTE, VERB_NOTE,
 };
 
 /// The grant the governor state face requires.
@@ -602,6 +603,95 @@ fn a_hidden_refusal_depends_on_what_a_miss_depends_on_through_a_threaded_space()
 #[test]
 fn a_hidden_refusal_depends_on_what_a_miss_depends_on_through_a_dynamic_space() {
     assert_same_dependencies(swappable, "urn:iki:space:swappable:roots");
+}
+
+/// An endpoint type of a space's own, wrapped around every hit it serves, as an
+/// interception overlay (a rate limit, a timeout) or a host's naming overlay does. It
+/// forwards what it stands for and nothing about the route the hit took.
+struct Opaque(Arc<dyn Endpoint>);
+
+#[async_trait]
+impl Endpoint for Opaque {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        self.0.invoke(inv).await
+    }
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn describe(&self) -> Description {
+        self.0.describe()
+    }
+}
+
+/// A space that decorates the hits of the space it wraps with [`Opaque`].
+struct Decorate(Arc<dyn Space>);
+
+impl Space for Decorate {
+    fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+        self.0
+            .resolve(request, scope)
+            .map_endpoint(|e| Arc::new(Opaque(e)) as Arc<dyn Endpoint>)
+    }
+}
+
+fn decorated_swappable(inner: EndpointSpace) -> Arc<dyn Space> {
+    Arc::new(Decorate(swappable(inner)))
+}
+
+fn threaded_around_a_decorated_threaded(inner: EndpointSpace) -> Arc<dyn Space> {
+    let inner: Arc<dyn Space> = Arc::new(Threaded::new(Arc::new(inner), "urn:t:inner"));
+    Arc::new(Threaded::new(Arc::new(Decorate(inner)), "urn:t:outer"))
+}
+
+/// A space that decorates its hits with an endpoint type of its own hides no thread
+/// beneath it: the hidden refusal records every changeable space the walk reached, not
+/// the route left on the endpoint it answered with.
+#[test]
+fn a_hidden_refusal_depends_on_what_a_miss_depends_on_under_an_opaque_decorator() {
+    assert_same_dependencies(decorated_swappable, "urn:iki:space:swappable:roots");
+}
+
+#[test]
+fn a_hidden_refusal_depends_on_what_a_miss_depends_on_through_nested_decorated_threads() {
+    assert_same_dependencies(threaded_around_a_decorated_threaded, "urn:t:inner");
+    assert_same_dependencies(threaded_around_a_decorated_threaded, "urn:t:outer");
+}
+
+/// **Known limit, pinned.** A miss of the hidden name walks on past the space that
+/// holds the door: here a later `Fallback` member, itself `Threaded`. The miss depends
+/// on that member's thread; the hidden refusal does not, because the walk stopped at the
+/// door and a `Space` cannot be asked to go on as if it were unbound. Everything the
+/// refusal records is still in the miss's set (the other direction holds). If a change
+/// closes the gap, this test fails, and the equality belongs in
+/// `assert_same_dependencies` instead.
+#[test]
+fn known_limit_a_threaded_space_after_the_doors_space_is_in_a_miss_only() {
+    fn door_then_later(inner: EndpointSpace) -> Arc<dyn Space> {
+        Arc::new(Fallback::new(vec![
+            Arc::new(Threaded::new(Arc::new(inner), "urn:t:roots")),
+            Arc::new(Threaded::new(Arc::new(EndpointSpace::new()), "urn:t:later")),
+        ]))
+    }
+    let (kernel, calls) = composites(door_then_later);
+    let hidden = issue(&kernel, source("urn:probe:hidden"), &nobody()).unwrap();
+    let missing = issue(&kernel, source("urn:probe:missing"), &nobody()).unwrap();
+    assert_eq!(hidden.bytes, missing.bytes);
+    let (hidden, missing) = (renamed(hidden.threads()), renamed(missing.threads()));
+    assert_eq!(
+        hidden,
+        ["urn:probe:missing", "urn:t:roots", "urn:throttle:state:g2"]
+    );
+    assert_eq!(
+        missing,
+        [
+            "urn:probe:missing",
+            "urn:t:later",
+            "urn:t:roots",
+            "urn:throttle:state:g2"
+        ]
+    );
+    assert!(hidden.iter().all(|thread| missing.contains(thread)));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 fn inspect(kernel: &Kernel, op: &str, arg: &str, value: &str) -> String {

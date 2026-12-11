@@ -10,8 +10,13 @@
   that caught a real miss inside a `Threaded` or dynamic space depended on that space's
   thread. A composite that caught a hidden refusal did not. `Representation::threads`,
   `urn:kernel:explain` and `urn:kernel:dependents` showed the difference. A hidden refusal
-  now records the threads of the changeable spaces its walk reached, as a miss does, so
-  the two dependency sets differ only in the name asked. This also changes what a cut
+  now records the thread of every changeable space its walk reached, as a miss does, so
+  the two dependency sets differ only in the name asked. Each `Threaded`, dynamic or
+  framed space notes its thread on a hit as it does on a miss, so a space that decorates
+  its hits with an endpoint type of its own (an interception or naming overlay) hides no
+  thread beneath it. Known limit: a miss also walks the spaces after the one holding the
+  door (a later `Fallback` member, an outer chain layer), and a changeable one there is
+  in the miss's set only. A test pins this. This also changes what a cut
   reaches: a composite that cached "not there" over a hidden door is now recomputed when
   that space's thread is cut, for example by a swap that changes its bindings. A change of
   grant is a change of cache key, as before. This is a patch-level change. **Upgrade:**

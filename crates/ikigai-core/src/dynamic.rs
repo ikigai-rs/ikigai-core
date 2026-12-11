@@ -307,12 +307,21 @@ pub(crate) fn hang_from(endpoint: Arc<dyn Endpoint>, threads: Vec<Thread>) -> Ar
     })
 }
 
+/// What the resolution in progress on this OS thread recorded of the changeable spaces
+/// it reached: see [`MissRecord`].
+#[derive(Default)]
+struct Walk {
+    /// The threads of the spaces it reached and missed.
+    missed: Vec<Thread>,
+    /// The threads of every changeable space it reached, hit or miss (ledger #4795).
+    reached: Vec<Thread>,
+}
+
 thread_local! {
-    /// The threads of the spaces the resolution in progress on this OS thread
-    /// reached and missed; `None` when no kernel is recording. Resolution is
-    /// synchronous ([`Space::resolve`] cannot await), so one resolution never
-    /// interleaves with another on the same thread.
-    static MISSED: std::cell::RefCell<Option<Vec<Thread>>> =
+    /// The record of the resolution in progress on this OS thread; `None` when no
+    /// kernel is recording. Resolution is synchronous ([`Space::resolve`] cannot
+    /// await), so one resolution never interleaves with another on the same thread.
+    static MISSED: std::cell::RefCell<Option<Walk>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -325,28 +334,39 @@ thread_local! {
 /// eventually found from each thread reported ([`hang_from`]). The answer stays as
 /// cacheable as it was: a miss only adds a thread.
 ///
+/// Beside the misses it keeps every changeable space the walk REACHED, hit or miss
+/// (ledger #4795): a hidden existence-sensitive refusal answers as a miss, so it must
+/// depend on what a miss of that name walks through, and a hit's own route cannot say
+/// that once a space decorates the endpoint with a type of its own.
+///
 /// Begun around one resolution; [`finish`](Self::finish) hands back what was
 /// recorded. Nested records (a resolution run from inside another's) save and restore
 /// the outer one, on unwind too.
 pub(crate) struct MissRecord {
-    previous: Option<Vec<Thread>>,
+    previous: Option<Walk>,
 }
 
 impl MissRecord {
     pub(crate) fn begin() -> Self {
         MissRecord {
-            previous: MISSED.with(|missed| missed.replace(Some(Vec::new()))),
+            previous: MISSED.with(|missed| missed.replace(Some(Walk::default()))),
         }
     }
 
-    /// The threads recorded since [`begin`](Self::begin), each once, in the order
-    /// they were consulted.
-    pub(crate) fn finish(self) -> Vec<Thread> {
+    /// The threads recorded since [`begin`](Self::begin): those of the spaces missed,
+    /// then those of every space reached, each list holding a thread once, in the
+    /// order they were consulted.
+    pub(crate) fn finish(self) -> (Vec<Thread>, Vec<Thread>) {
         MISSED.with(|missed| {
             missed
                 .borrow_mut()
                 .as_mut()
-                .map(std::mem::take)
+                .map(|walk| {
+                    (
+                        std::mem::take(&mut walk.missed),
+                        std::mem::take(&mut walk.reached),
+                    )
+                })
                 .unwrap_or_default()
         })
     }
@@ -359,13 +379,16 @@ impl Drop for MissRecord {
     }
 }
 
-/// Report that the resolution in progress reached a space hanging from `thread` and
-/// missed it; a no-op when no kernel is recording.
-fn record_miss(thread: &Thread) {
+/// Report that the resolution in progress reached a space hanging from `thread`, and
+/// whether it missed there; a no-op when no kernel is recording.
+fn record_reached(thread: &Thread, miss: bool) {
     MISSED.with(|missed| {
-        if let Some(threads) = missed.borrow_mut().as_mut() {
-            if !threads.contains(thread) {
-                threads.push(thread.clone());
+        if let Some(walk) = missed.borrow_mut().as_mut() {
+            if miss && !walk.missed.contains(thread) {
+                walk.missed.push(thread.clone());
+            }
+            if !walk.reached.contains(thread) {
+                walk.reached.push(thread.clone());
             }
         }
     });
@@ -418,7 +441,10 @@ fn thread_resolution(resolution: Resolution, thread: &Thread) -> Resolution {
         || matches!(&resolution, Resolution::Hit(hit) if hit.endpoint.is_limiter())
     {
         // A fall-through or a limited name depends on this space's bindings.
-        record_miss(thread);
+        record_reached(thread, true);
+    } else {
+        // A hit: what a miss of this name would have fallen through (ledger #4795).
+        record_reached(thread, false);
     }
     resolution.map_endpoint(|endpoint| {
         Arc::new(ThreadedEndpoint {
