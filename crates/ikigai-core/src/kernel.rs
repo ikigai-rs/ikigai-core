@@ -973,6 +973,11 @@ pub struct Kernel {
     /// instead of the chain ([`with_leaf_key`](Self::with_leaf_key)). Off by default
     /// (ledger #4844).
     leaf_key: bool,
+    /// Test only (ledger #4911): look a leaf-keyed request up the way 0.5.13 did, under the
+    /// leaf key, the marker's secondary key and then the chain's key, each a probe of the
+    /// map, and file nothing in the index. The oracle the indexed lookup is compared with.
+    #[cfg(test)]
+    two_probe: bool,
     /// The leaf identities this kernel assigned (ledger #4844): one token per endpoint
     /// instance, never reused. Empty unless the leaf key is on.
     leaf_ids: crate::leaf::LeafIdentities,
@@ -2401,6 +2406,9 @@ struct Computed<'c, 'f> {
     /// The leaf key's plan, when the switch is on and the request is eligible
     /// (ledger #4844); stored under it only if the computation issued no sub-request.
     leaf: Option<Box<crate::leaf::LeafPlan>>,
+    /// The request's served identity, the leaf key's base key, whatever the run did
+    /// (ledger #4911): the bucket of the index its answer is filed in, under either key.
+    filed: Option<CacheKey>,
 }
 
 /// Where one request sits in a resolution, beyond the request and its capability:
@@ -2536,6 +2544,8 @@ impl Kernel {
             clean_reuse: true,
             cone_validity: crate::cache::forced_shadow(),
             leaf_key: false,
+            #[cfg(test)]
+            two_probe: false,
             leaf_ids: crate::leaf::LeafIdentities::default(),
             cut_retries: None,
             failure_ceiling: DEFAULT_FAILURE_CEILING,
@@ -3660,6 +3670,23 @@ impl Kernel {
         self
     }
 
+    /// Test only (ledger #4911): the two-probe lookup of 0.5.13, as the oracle.
+    #[cfg(test)]
+    pub(crate) fn with_two_probe_leaf_lookup(mut self) -> Self {
+        self.two_probe = true;
+        self
+    }
+
+    /// Whether a request with a served identity is looked up through the leaf key's index
+    /// and its entries filed there (ledger #4911): always, outside the oracle's tests.
+    fn leaf_index(&self) -> bool {
+        #[cfg(test)]
+        let on = !self.two_probe;
+        #[cfg(not(test))]
+        let on = true;
+        on
+    }
+
     /// Say that `endpoint` changed its behavior IN PLACE (ledger #4844): a reload or a
     /// reconfiguration that keeps the same instance. Its leaf identity's generation
     /// rotates and the instance's own thread is cut, so nothing it computed before is
@@ -4249,6 +4276,35 @@ impl Kernel {
         // second makes turns the request back into an ordinary one (`issue_answer`).
         let mut varies = crate::leaf::ContextReads::NONE;
         let (cached, consumed, stored_row, clean, leaf_hit) = match leaf {
+            // ★ ONE PROBE (ledger #4911): the bucket of the request's served identity holds
+            // its leaf answer or marker, the secondary entries, and its composite entries
+            // by chain key. The same answer and the same counts as the lookups below.
+            Some((leaf_key, plan)) if self.leaf_index() => {
+                let vary = |set| plan.varied_key(set);
+                let found = self.cache.get_indexed(
+                    (leaf_key, &plan.identity, &vary),
+                    key,
+                    started,
+                    buffer,
+                    incoming,
+                    miss,
+                    admit,
+                );
+                match found {
+                    crate::cache::Indexed::Leaf((cached, consumed, row, clean), set) => {
+                        varies = set;
+                        let cached = cached.with_route(&plan.route, |set| {
+                            self.cache
+                                .cone_set(plan.route.clone(), vec![Arc::clone(set)])
+                        });
+                        (cached, consumed, row, clean, true)
+                    }
+                    crate::cache::Indexed::Chain((cached, consumed, row, clean)) => {
+                        (cached, consumed, row, clean, false)
+                    }
+                    crate::cache::Indexed::Miss => return None,
+                }
+            }
             Some((leaf_key, plan)) => {
                 // The base key; a marker there names the set to probe the secondary key
                 // with (ledger #4855), under the values this request has for it.
@@ -5824,6 +5880,7 @@ impl Kernel {
                 crate::cache::DepthFacts::ISSUED_NOTHING,
                 // Nor is it a constraint: introspection, not throughput.
                 crate::constraint::NO_ROW,
+                None,
             ) {
                 // A chain-keyed entry names its chain in the readout, as a scoped
                 // resolution's does; every other kernel operation is keyed with
@@ -6196,6 +6253,7 @@ impl Kernel {
             attempt,
             failed,
             leaf,
+            filed: leaf_key.filter(|_| self.leaf_index()),
         })
     }
 
@@ -7274,6 +7332,7 @@ impl Kernel {
             attempt,
             failed,
             leaf,
+            filed,
         } = computed;
         // ★ A STREAM IS NOT A LEAF ANSWER (ledger #4844): only a buffered answer is stored
         // under the leaf key. A replayable stream takes the chain's key as it would with the
@@ -7348,7 +7407,7 @@ impl Kernel {
                     };
                     let target = request.target.as_str().to_string();
                     let stored = self.cache.store_leaf_outcome(
-                        key,
+                        (key, filed),
                         plan.identity.clone(),
                         set,
                         target.clone(),
@@ -7362,7 +7421,7 @@ impl Kernel {
                         // A marker the policy declines costs one probe less and no
                         // answer: the secondary entry is simply not found again.
                         let _ = self.cache.store_leaf_marker(
-                            plan.key,
+                            (plan.key, filed.is_some()),
                             plan.identity.clone(),
                             set,
                             target,
@@ -7395,6 +7454,7 @@ impl Kernel {
                         clean,
                     },
                     row,
+                    filed,
                 ) {
                     // Remember what the fingerprint meant, for the readout. Off the
                     // empty-chain path entirely: a plain `issue` never takes this lock.
@@ -17185,5 +17245,316 @@ mod leaf_registry_tests {
         ))
         .unwrap();
         assert_eq!(kernel.leaf_ids.len(), 1);
+    }
+}
+
+/// The leaf key's index (ledger #4911): one probe per lookup, against the two-probe path it
+/// replaced, which stays behind a test-only switch as the oracle.
+#[cfg(test)]
+mod leaf_index_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    struct Tick(Arc<AtomicU64>);
+
+    impl Clock for Tick {
+        fn now(&self) -> Time {
+            Time::from_millis(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    fn text(s: impl Into<Vec<u8>>) -> Representation {
+        Representation::new(crate::ReprType::new("text/plain"), s.into())
+    }
+
+    fn iri(s: &str) -> Iri {
+        Iri::parse(s).unwrap()
+    }
+
+    const LEAVES: usize = 4;
+
+    /// One world: its own endpoint instances, run counters and clock, so two worlds driven
+    /// by the same stream answer alike exactly when their caches serve alike. Every answer
+    /// names the run that computed it, so a hit and a recomputation never look the same.
+    struct World {
+        kernel: Kernel,
+        clock: Arc<AtomicU64>,
+        leaves: Vec<Arc<dyn Endpoint>>,
+    }
+
+    fn world(leaf_key: bool, two_probe: bool, bound: usize) -> World {
+        let clock = Arc::new(AtomicU64::new(1_000));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let run = move || runs.fetch_add(1, Ordering::SeqCst);
+        let mut space = crate::EndpointSpace::new();
+        let mut leaves = Vec::new();
+        for i in 0..LEAVES {
+            let run = run.clone();
+            let leaf: Arc<dyn Endpoint> = Arc::new(crate::FnEndpoint::new("leaf", move |inv| {
+                inv.depends_on(format!("urn:t:leaf:{i}"));
+                Ok(text(format!("leaf{i}#{}", run())).cacheable())
+            }));
+            space = space.bind_arc(
+                crate::Exact::new(format!("urn:leaf:{i}")),
+                Arc::clone(&leaf),
+            );
+            leaves.push(leaf);
+        }
+        for j in 0..3 {
+            let run = run.clone();
+            space = space.bind(
+                crate::Exact::new(format!("urn:comp:{j}")),
+                crate::AsyncFnEndpoint::new("comp", move |inv| {
+                    let n = run();
+                    Box::pin(async move {
+                        let got = inv.source(&iri(&format!("urn:leaf:{j}"))).await?;
+                        let mut bytes = format!("comp{j}#{n}:").into_bytes();
+                        bytes.extend(got.bytes);
+                        Ok(text(bytes).cacheable())
+                    })
+                }),
+            );
+        }
+        // A leaf on two runs of three, a composite on the third: one identity's leaf answer
+        // and its chain-keyed answer in the same bucket.
+        let shifty_run = run.clone();
+        space = space.bind(
+            crate::Exact::new("urn:shifty"),
+            crate::AsyncFnEndpoint::new("shifty", move |inv| {
+                let n = shifty_run();
+                Box::pin(async move {
+                    if n.is_multiple_of(3) {
+                        let got = inv.source(&iri("urn:leaf:1")).await?;
+                        let mut bytes = format!("shifty#{n}:").into_bytes();
+                        bytes.extend(got.bytes);
+                        Ok(text(bytes).cacheable())
+                    } else {
+                        Ok(text(format!("shifty#{n}")).cacheable())
+                    }
+                })
+            }),
+        );
+        // Reads the pinned clock: a marker and secondary entries.
+        let stamp_run = run.clone();
+        space = space.bind(
+            crate::Exact::new("urn:stamp"),
+            crate::FnEndpoint::new("stamp", move |inv| {
+                let n = stamp_run();
+                Ok(match inv.pinned_now() {
+                    Some(then) if inv.clock_pinned() => {
+                        text(format!("stamp#{n}@{}", then.as_millis())).cacheable()
+                    }
+                    _ => text(format!("stamp#{n}")),
+                })
+            }),
+        );
+        // Reads the grant.
+        let who_run = run.clone();
+        space = space.bind(
+            crate::Exact::new("urn:who:x"),
+            crate::FnEndpoint::new("who", move |inv| {
+                let n = who_run();
+                let said = if inv.grant().is_some() {
+                    "granted"
+                } else {
+                    "none"
+                };
+                Ok(text(format!("who#{n}:{said}")).cacheable())
+            }),
+        );
+        // Expires, with a validator: an expired entry is offered under the chain's key, and
+        // a leaf entry is removed. A composite one run in two.
+        let val_run = run.clone();
+        let val_clock = Arc::clone(&clock);
+        space = space.bind(
+            crate::Exact::new("urn:val"),
+            crate::AsyncFnEndpoint::new("val", move |inv| {
+                let n = val_run();
+                let until = Time::from_millis(val_clock.load(Ordering::SeqCst) + 30);
+                Box::pin(async move {
+                    let mut bytes = format!("val#{n}").into_bytes();
+                    if n.is_multiple_of(2) {
+                        bytes.extend(inv.source(&iri("urn:leaf:2")).await?.bytes);
+                    }
+                    Ok(text(bytes).cacheable_until(until).validated_by(
+                        crate::repr::OriginValidator {
+                            etag: Some(format!("\"{n}\"")),
+                            last_modified: None,
+                        },
+                    ))
+                })
+            }),
+        );
+        let mut kernel = Kernel::new(Arc::new(space))
+            .with_clock(Arc::new(Tick(Arc::clone(&clock))))
+            .with_grants(&Capability::root(), [("urn:who:", ["urn:cap:anything"])])
+            .with_cache_policy(Arc::new(crate::Lru::with_bound(crate::CacheBound::new(
+                bound,
+                usize::MAX,
+            ))))
+            .with_leaf_key(leaf_key);
+        if two_probe {
+            kernel = kernel.with_two_probe_leaf_lookup();
+        }
+        World {
+            kernel,
+            clock,
+            leaves,
+        }
+    }
+
+    const TARGETS: &[&str] = &[
+        "urn:leaf:0",
+        "urn:leaf:1",
+        "urn:leaf:2",
+        "urn:leaf:3",
+        "urn:comp:0",
+        "urn:comp:1",
+        "urn:comp:2",
+        "urn:shifty",
+        "urn:stamp",
+        "urn:who:x",
+        "urn:val",
+    ];
+
+    fn scope(n: u64) -> Scope {
+        let named = |name: &str| {
+            Scope::empty().with_named(iri(name), Arc::new(crate::EndpointSpace::new()))
+        };
+        let as_of = |name: &str, at: u64| {
+            Scope::empty().with_named_at(
+                iri(name),
+                Arc::new(crate::EndpointSpace::new()),
+                Arc::new(FixedClock::at(at)),
+            )
+        };
+        match n % 6 {
+            0 => Scope::empty(),
+            1 => named("urn:ctx:a"),
+            2 => named("urn:ctx:b"),
+            3 => as_of("urn:ctx:time:then", 1_000),
+            4 => as_of("urn:ctx:time:later", 5_000),
+            _ => as_of("urn:ctx:time:then", 7_000),
+        }
+    }
+
+    /// What one step did: the answer (or error) it gave, the counts after it, and how many
+    /// entries are resident.
+    type Seen = (
+        std::result::Result<Vec<u8>, String>,
+        crate::CacheCounts,
+        usize,
+    );
+
+    fn step(world: &World, op: u64) -> Seen {
+        let answer = match op % 23 {
+            // Cuts, a reload, and time passing, now and then.
+            0 => {
+                world
+                    .kernel
+                    .cut(format!("urn:t:leaf:{}", (op / 23) % LEAVES as u64));
+                Ok(Vec::new())
+            }
+            1 if op.is_multiple_of(3) => {
+                world
+                    .kernel
+                    .endpoint_reloaded(&world.leaves[(op / 23) as usize % LEAVES]);
+                Ok(Vec::new())
+            }
+            2 => {
+                world.clock.fetch_add(20, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+            _ => {
+                let target = TARGETS[(op / 7) as usize % TARGETS.len()];
+                futures::executor::block_on(world.kernel.issue_in(
+                    Request::new(Verb::Source, iri(target)),
+                    &Capability::root(),
+                    scope(op / 3),
+                ))
+                .map(|r| r.bytes)
+                .map_err(|e| e.to_string())
+            }
+        };
+        (
+            answer,
+            world.kernel.cache_counts(),
+            world.kernel.cache.len(),
+        )
+    }
+
+    /// A deterministic stream of operations.
+    fn stream(seed: u64, len: usize) -> impl Iterator<Item = u64> {
+        let mut x = seed;
+        (0..len).map(move |_| {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            x >> 33
+        })
+    }
+
+    #[test]
+    fn the_index_answers_and_counts_as_the_two_probe_lookup_did() {
+        for (seed, bound) in [(1, 1 << 20), (7, 1 << 20), (42, 12), (99, 5)] {
+            let indexed = world(true, false, bound);
+            let oracle = world(true, true, bound);
+            for (n, op) in stream(seed, 3_000).enumerate() {
+                let (a, b) = (step(&indexed, op), step(&oracle, op));
+                assert_eq!(a, b, "seed {seed}, bound {bound}, step {n} (op {op})");
+            }
+            let counts = indexed.kernel.cache_counts();
+            // The stream reached every path it is meant to.
+            assert!(counts.leaf_hits > 0 && counts.hits > 0 && counts.leaf_stores > 0);
+            assert!(counts.miss_cut > 0 && counts.miss_never > 0, "{counts:?}");
+            if bound < 100 {
+                assert!(counts.miss_evicted > 0, "{counts:?}");
+            }
+            let (_, buckets, _, both) = indexed.kernel.cache.index_census();
+            assert!(buckets > 0, "the indexed world filed nothing");
+            assert_eq!(both, 0);
+            let (_, buckets, placed, _) = oracle.kernel.cache.index_census();
+            assert_eq!((buckets, placed), (0, 0));
+        }
+    }
+
+    #[test]
+    fn with_the_switch_off_no_index_is_built() {
+        let off = world(false, false, 1 << 20);
+        for op in stream(3, 1_000) {
+            let _ = step(&off, op);
+        }
+        let (entries, buckets, placed, _) = off.kernel.cache.index_census();
+        assert!(entries > 0);
+        assert_eq!((buckets, placed), (0, 0));
+    }
+
+    #[test]
+    fn a_composite_hit_takes_one_probe_after_its_first_hit() {
+        // `urn:comp:0` read in one chain: the first sighting files nothing (no served
+        // identity), the second sighting's hit files it under its identity, and from then on
+        // it is in the bucket (counted by `placed`), served with nothing in the plain map.
+        let w = world(true, false, 1 << 20);
+        let read = || {
+            futures::executor::block_on(w.kernel.issue(
+                Request::new(Verb::Source, iri("urn:comp:0")),
+                &Capability::root(),
+            ))
+            .unwrap()
+            .bytes
+        };
+        let first = read();
+        let (entries, _, placed, _) = w.kernel.cache.index_census();
+        assert_eq!(placed, 0, "a first sighting has no served identity");
+        assert_eq!(read(), first);
+        let (after, buckets, placed, both) = w.kernel.cache.index_census();
+        assert!(
+            placed >= 1 && buckets >= 1,
+            "the composite was filed on its hit"
+        );
+        assert_eq!(after + placed, entries, "moved, not copied");
+        assert_eq!(both, 0, "an entry is in the map or a bucket, never both");
+        assert_eq!(read(), first);
+        assert_eq!(w.kernel.cache_counts().hits, 2);
     }
 }

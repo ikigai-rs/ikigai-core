@@ -11,9 +11,11 @@
 //!   endpoint that issues nothing: with the switch on it is a leaf hit, off a chain-keyed
 //!   hit. Once with the empty chain and once inside a named corridor.
 //! - **composite hit**: the same for an endpoint that issues one sub-request. On, it pays
-//!   the identity and the partition hash, an absent leaf lookup, then the chain's key.
+//!   the identity and the partition hash, then one probe of the leaf key's index, whose
+//!   bucket holds the composite under its chain key (ledger #4911).
 //! - **miss**: a read of an endpoint that issues nothing and is never cacheable, so every
-//!   read computes. On, it pays the identity, the hash and both lookups.
+//!   read computes. On, it pays the identity, the hash, the index probe and, since nothing
+//!   is ever filed for it, a probe of the map for the chain's key.
 //! - **wrapped hit**: a hit on an endpoint a space wraps afresh for every resolution (an
 //!   access log's shape). On, it pays only the check that keeps such an instance on the
 //!   chain's key.
