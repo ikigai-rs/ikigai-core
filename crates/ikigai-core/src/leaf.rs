@@ -31,7 +31,7 @@
 //!
 //! Two kinds of instance never take the leaf key, so the switch is never worse than off
 //! for them: one only its own resolution holds (a wrapper built per resolution), and one
-//! seen for the first time (`LeafIdentities::identify_once`; one built afresh per request
+//! seen for the first time (`LeafIdentities::identify_instance`; one built afresh per request
 //! never returns). Both are served and stored under the chain's key. Every answer an
 //! identified instance computes, under either key, hangs from its [`instance_thread`],
 //! which [`Kernel::endpoint_reloaded`](crate::Kernel::endpoint_reloaded) cuts.
@@ -108,28 +108,29 @@ pub(crate) struct LeafPlan {
     pub(crate) identity: LeafIdentity,
 }
 
-/// A resolved endpoint with core's route hops peeled off.
-pub(crate) struct Peeled {
+/// A resolved endpoint with core's route hops peeled off, borrowed from the resolution
+/// (ledger #4854): a request that does not take the leaf key copies nothing out of it.
+pub(crate) struct Peeled<'a> {
     /// The endpoint under the hops.
-    pub(crate) endpoint: Arc<dyn Endpoint>,
+    pub(crate) endpoint: &'a Arc<dyn Endpoint>,
     /// The threads the hops add, outermost first.
-    pub(crate) route: Vec<Thread>,
+    pub(crate) route: Vec<&'a Thread>,
     /// Those of them that are a session's ([`crate::SESSION_PREFIX`]).
-    pub(crate) held: Vec<Thread>,
+    pub(crate) held: Vec<&'a Thread>,
 }
 
-impl Peeled {
+impl Peeled<'_> {
     /// Whether something besides this resolution holds the instance. The resolution
-    /// holds it once (the resolved endpoint, or the innermost hop's field), this value
-    /// once, and the kernel's `answering` copy once more when it is this allocation (taken
+    /// holds it once (the resolved endpoint, or the innermost hop's field; this value only
+    /// borrows it), and the kernel's `answering` copy once more when it is this allocation (taken
     /// only when grants are declared, to check a grant against): a strong count of no more
     /// than that means a space built it for this resolution alone (a wrapper made per
     /// resolution, as an access log does), so it is dropped when the resolution ends and
     /// no later request can reach an entry keyed by it.
     pub(crate) fn is_held_elsewhere(&self, answering: Option<&Arc<dyn Endpoint>>) -> bool {
         let copied =
-            answering.is_some_and(|answering| address(answering) == address(&self.endpoint));
-        Arc::strong_count(&self.endpoint) > 2 + usize::from(copied)
+            answering.is_some_and(|answering| address(answering) == address(self.endpoint));
+        Arc::strong_count(self.endpoint) > 1 + usize::from(copied)
     }
 }
 
@@ -137,36 +138,31 @@ impl Peeled {
 /// is on (ledger #4844): [`Kernel::endpoint_reloaded`](crate::Kernel::endpoint_reloaded)
 /// cuts it, so a reload reaches the answers stored under a chain's key too (a first
 /// sighting's, a run that reached out) and every composite built on them. Named from the
-/// token, which no other instance of this kernel ever gets.
+/// token, which no other instance of this kernel ever gets. The registry names it once, when
+/// it registers the instance (ledger #4854); a reload and a sweep name it again to cut it.
 pub(crate) fn instance_thread(token: u64) -> Thread {
     Thread::new(format!("urn:ikigai:leaf:instance:{token}"))
 }
 
-/// Peel core's route hops off a resolved endpoint.
-pub(crate) fn peel(endpoint: &Arc<dyn Endpoint>) -> Peeled {
-    let mut current = Arc::clone(endpoint);
-    let mut route = Vec::new();
+/// Peel core's route hops off a resolved endpoint. Borrows: nothing is cloned, and an
+/// endpoint with no hop allocates nothing.
+pub(crate) fn peel(endpoint: &Arc<dyn Endpoint>) -> Peeled<'_> {
+    let mut current = endpoint;
+    let mut route: Vec<&Thread> = Vec::new();
     let mut held = Vec::new();
-    loop {
-        let next = match current.route_hop() {
-            Some(hop) => {
-                if !route.contains(hop.thread) {
-                    route.push(hop.thread.clone());
-                    if hop.thread.as_str().starts_with(crate::SESSION_PREFIX) {
-                        held.push(hop.thread.clone());
-                    }
-                }
-                Arc::clone(hop.inner)
+    while let Some(hop) = current.route_hop() {
+        if !route.contains(&hop.thread) {
+            route.push(hop.thread);
+            if hop.thread.as_str().starts_with(crate::SESSION_PREFIX) {
+                held.push(hop.thread);
             }
-            None => {
-                return Peeled {
-                    endpoint: current,
-                    route,
-                    held,
-                }
-            }
-        };
-        current = next;
+        }
+        current = hop.inner;
+    }
+    Peeled {
+        endpoint: current,
+        route,
+        held,
     }
 }
 
@@ -182,7 +178,7 @@ pub(crate) fn peel(endpoint: &Arc<dyn Endpoint>) -> Peeled {
 /// together.
 pub(crate) fn partition(
     identity: &LeafIdentity,
-    held: &[Thread],
+    held: &[&Thread],
     bindings: &Bindings,
     scope: &Scope,
 ) -> u64 {
@@ -257,6 +253,8 @@ struct Registered {
     endpoint: Weak<dyn Endpoint>,
     /// Its name, read once, so an identification allocates nothing.
     name: Arc<str>,
+    /// Its [`instance_thread`], named once, when it is registered (ledger #4854).
+    thread: Arc<Thread>,
     token: u64,
     generation: u64,
 }
@@ -273,13 +271,22 @@ impl LeafIdentities {
     /// where the chain's key, keyed by names, hits. So a first sight takes the chain's key,
     /// exactly as with the switch off, and only a returning instance takes the leaf key. A
     /// first sight is still registered, so its answer hangs from [`instance_thread`] and a
-    /// reload reaches it.
-    pub(crate) fn identify_once(&self, endpoint: &Arc<dyn Endpoint>) -> (LeafIdentity, bool) {
+    /// reload reaches it. Comes back with that thread, named when the instance was
+    /// registered, never per request (ledger #4854).
+    pub(crate) fn identify_instance(
+        &self,
+        endpoint: &Arc<dyn Endpoint>,
+    ) -> (LeafIdentity, Arc<Thread>, bool) {
         let key = address(endpoint);
-        let named = |entry: &Registered| LeafIdentity {
-            endpoint: Arc::clone(&entry.name),
-            token: entry.token,
-            generation: entry.generation,
+        let named = |entry: &Registered| {
+            (
+                LeafIdentity {
+                    endpoint: Arc::clone(&entry.name),
+                    token: entry.token,
+                    generation: entry.generation,
+                },
+                Arc::clone(&entry.thread),
+            )
         };
         if let Some(entry) = self
             .state
@@ -288,23 +295,33 @@ impl LeafIdentities {
             .entries
             .get(&key)
         {
-            return (named(entry), true);
+            let (identity, thread) = named(entry);
+            return (identity, thread, true);
         }
         let mut state = self.state.write().expect("leaf identities lock");
         if let Some(entry) = state.entries.get(&key) {
-            return (named(entry), true);
+            let (identity, thread) = named(entry);
+            return (identity, thread, true);
         }
         state.sweep();
         state.next += 1;
         let entry = Registered {
             endpoint: Arc::downgrade(endpoint),
             name: Arc::from(endpoint.name()),
+            thread: Arc::new(instance_thread(state.next)),
             token: state.next,
             generation: 0,
         };
-        let identity = named(&entry);
+        let (identity, thread) = named(&entry);
         state.entries.insert(key, entry);
-        (identity, false)
+        (identity, thread, false)
+    }
+
+    /// [`identify_instance`](Self::identify_instance) without the thread.
+    #[cfg(test)]
+    pub(crate) fn identify_once(&self, endpoint: &Arc<dyn Endpoint>) -> (LeafIdentity, bool) {
+        let (identity, _, earlier) = self.identify_instance(endpoint);
+        (identity, earlier)
     }
 
     /// The tokens of live instances the sweep evicted since the last call, whose

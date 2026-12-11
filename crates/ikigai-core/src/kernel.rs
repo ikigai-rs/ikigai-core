@@ -5902,7 +5902,9 @@ impl Kernel {
             self.leaf_plan(
                 (&resolved.endpoint, answering.as_ref()),
                 (&request, id, bindings),
-                capability,
+                // The capability's fingerprint, already computed for the chain's key
+                // (ledger #4854): a BLAKE3 hash, not paid twice.
+                key.capability,
                 &scope,
                 references.is_some(),
             )
@@ -6016,7 +6018,7 @@ impl Kernel {
             // Every answer an identified instance computes hangs from its thread, whatever
             // key it is stored under, so `endpoint_reloaded` reaches it (`leaf::instance_thread`).
             if let Some(thread) = &instance {
-                invocation.depends_on(thread.clone());
+                invocation.depends_on(Thread::clone(thread));
             }
             let endpoint = match leaf.as_deref() {
                 Some(plan) => {
@@ -6708,10 +6710,10 @@ impl Kernel {
         &self,
         (resolved, answering): (&Arc<dyn Endpoint>, Option<&Arc<dyn Endpoint>>),
         (request, id, bindings): (&Request, crate::request::RequestId, &Bindings),
-        capability: &Capability,
+        capability: u64,
         scope: &Scope,
         references: bool,
-    ) -> (Option<Box<crate::leaf::LeafPlan>>, Option<Thread>) {
+    ) -> (Option<Box<crate::leaf::LeafPlan>>, Option<Arc<Thread>>) {
         let peeled = crate::leaf::peel(resolved);
         // A forwarder issues its target's request, whose instance records its own thread.
         // An instance only this resolution holds is never reached again: it is never
@@ -6719,12 +6721,11 @@ impl Kernel {
         if peeled.endpoint.forwards().is_some() || !peeled.is_held_elsewhere(answering) {
             return (None, None);
         }
-        let (identity, earlier) = self.leaf_ids.identify_once(&peeled.endpoint);
+        let (identity, thread, earlier) = self.leaf_ids.identify_instance(peeled.endpoint);
         // Only a new registration sweeps, so only then can there be tokens to cut.
         if !earlier {
             self.cut_retired_instances();
         }
-        let thread = crate::leaf::instance_thread(identity.token);
         // A `Source` only; never with the cone deciding validity (its sets are built for the
         // chain's key, ledger #4681). A reference or an interned body is read through the
         // chain or the run, not the request's bytes: such a request is keyed by its chain.
@@ -6743,10 +6744,10 @@ impl Kernel {
         }
         let partition = crate::leaf::partition(&identity, &peeled.held, bindings, scope);
         let plan = crate::leaf::LeafPlan {
-            key: CacheKey::new(id, capability_key(capability)).in_scope(partition),
-            endpoint: peeled.endpoint,
-            route: peeled.route,
-            held: peeled.held,
+            key: CacheKey::new(id, capability).in_scope(partition),
+            endpoint: Arc::clone(peeled.endpoint),
+            route: peeled.route.into_iter().cloned().collect(),
+            held: peeled.held.into_iter().cloned().collect(),
             identity,
         };
         (Some(Box::new(plan)), Some(thread))
