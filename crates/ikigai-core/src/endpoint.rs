@@ -1430,8 +1430,18 @@ impl<'a> Invocation<'a> {
     /// capability). Crate-private for the reason [`with_depth`](Self::with_depth) is: an
     /// endpoint that could replace its pool could refill it.
     pub(crate) fn with_run(mut self, run: crate::run::IssueContext) -> Self {
-        self.run = run;
+        // An invocation's own context never carries its issuer's grant: the grant a
+        // sub-request of THIS invocation names is this one's (ledger #4856).
+        self.run = run.with_issuer_grant(None);
         self
+    }
+
+    /// `run` as a sub-request of this invocation carries it (ledger #4856): naming this
+    /// invocation's own grant as the issuer's, which is what `urn:kernel:grant` answers.
+    /// The grant comes from this invocation's crate-private state, set by the kernel at
+    /// dispatch, never from the request or anything an endpoint can set.
+    fn issuing_run(&self, run: crate::run::IssueContext) -> crate::run::IssueContext {
+        run.with_issuer_grant(self.grant.clone())
     }
 
     /// The run's **retry pool** (ledger #1546): how many failed requests may still be
@@ -2213,7 +2223,7 @@ impl<'a> Invocation<'a> {
                 trace,
                 self.scope.clone(),
                 self.depth + 1,
-                self.run.clone(),
+                self.issuing_run(self.run.clone()),
             )
             .await;
         // Recorded on BOTH branches — a failure is a dependency too (see
@@ -2259,7 +2269,7 @@ impl<'a> Invocation<'a> {
                 self.trace.clone(),
                 self.scope.clone(),
                 self.depth + 1,
-                run,
+                self.issuing_run(run),
             )
             .await;
         self.recorded
@@ -2690,8 +2700,9 @@ impl<'a> Invocation<'a> {
                 // …and the nesting depth: a spawned branch is one deeper than
                 // this invocation, exactly as a sequential `issue` would be.
                 let depth = self.depth + 1;
-                // …and the run: one pool and one deadline across the spawn.
-                let run = self.run.clone();
+                // …and the run: one pool and one deadline across the spawn, carrying
+                // this invocation's grant as the issuer's (ledger #4856).
+                let run = self.issuing_run(self.run.clone());
                 spawner.spawn(Box::pin(async move {
                     let outcome = issuer
                         .issue_in_context(request, &capability, parent, trace, scope, depth, run)

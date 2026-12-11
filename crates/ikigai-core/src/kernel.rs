@@ -5722,6 +5722,16 @@ impl Kernel {
         if chain_dependent {
             key = key.in_scope(scope.fingerprint());
         }
+        // ★ `urn:kernel:grant` answers the ISSUER's grant (ledger #4856), which neither the
+        // request, the capability nor the chain names: two endpoints with different grants
+        // issue the same request under the same capability in the same chain. So the
+        // grant's identity (its prefix and its capability, or "none") is folded into the
+        // key's capability fingerprint, and each grant's answer is cached under its own
+        // key, never served to the holder of another.
+        let issuer_grant = run.issuer_grant().map(Arc::as_ref);
+        if op == "grant" {
+            key.capability = grant_keyed(key.capability, issuer_grant);
+        }
         let empty_chain = Scope::empty();
         let event_chain = if chain_dependent {
             &scope
@@ -5767,20 +5777,27 @@ impl Kernel {
                 return Ok(cached);
             }
         }
-        let representation =
-            match self.issue_kernel(op, &request, capability, &trace, parent, &scope) {
-                Ok(representation) => representation.into_body(),
-                // A denial is already on the trace, as the refusal it is.
-                Err(error @ Error::Denied(_)) => return Err(error),
-                Err(error) => {
-                    record(
-                        false,
-                        vec![(FAILED_NOTE.to_string(), error.kind().to_string())],
-                        TraceDependencies::None,
-                    );
-                    return Err(error);
-                }
-            };
+        let representation = match self.issue_kernel(
+            op,
+            &request,
+            capability,
+            &trace,
+            parent,
+            &scope,
+            issuer_grant,
+        ) {
+            Ok(representation) => representation.into_body(),
+            // A denial is already on the trace, as the refusal it is.
+            Err(error @ Error::Denied(_)) => return Err(error),
+            Err(error) => {
+                record(
+                    false,
+                    vec![(FAILED_NOTE.to_string(), error.kind().to_string())],
+                    TraceDependencies::None,
+                );
+                return Err(error);
+            }
+        };
         let representation = if let Some(incoming) = &incoming {
             let threads = representation.thread_set().with_names(&incoming.threads);
             let expiry = representation.expiry.most_restrictive(incoming.expiry);
@@ -7831,6 +7848,7 @@ impl Kernel {
     /// capability; and `describe`/the dashboard can see them. Results are live
     /// kernel state, so they are uncacheable — except the faces derived from the
     /// bindings (catalog, actions, validate), which cache under [`BINDINGS_THREAD`].
+    #[allow(clippy::too_many_arguments)] // the request, its authority, its chain and its issuer
     fn issue_kernel(
         &self,
         op: &str,
@@ -7839,6 +7857,7 @@ impl Kernel {
         trace: &Option<TraceScope>,
         parent: Option<u64>,
         chain: &Scope,
+        issuer_grant: Option<&crate::grant::Grant>,
     ) -> Result<Representation> {
         // The capability gate for these operations. A refusal is REPORTED, not just
         // returned — a denied `urn:kernel:cut` is the same kind of security fact as
@@ -8228,6 +8247,42 @@ impl Kernel {
             // two different spaces claim one name cannot be rendered faithfully (the
             // graph would state only the first), so it is refused as the conflict it
             // is rather than rendered as a different arrangement.
+            // ★ THE PINNED CLOCK AS A RESOURCE (ledger #4856): the innermost temporal
+            // corridor of the asker's chain, what `Invocation::pinned_now` and
+            // `clock_pinned` read without a sub-request. Keyed by the chain
+            // (`depends_on_chain`), whose fingerprint hashes the corridor's name and the
+            // instant it read. Cacheable only under a FIXED corridor, the rule
+            // `Invocation::now` keeps: a ticking corridor is live even though it pinned an
+            // instant, and a live chain has no instant to key on.
+            ("clock", Verb::Source) => {
+                let facts = chain.temporal();
+                let turtle = kernel_face(request)?;
+                let answer = if turtle {
+                    kernel_turtle(crate::inspect_graph::clock_turtle(facts))
+                } else {
+                    kernel_text(crate::inspect_graph::clock_text(facts))
+                };
+                Ok(match facts {
+                    Some((_, _, true)) => answer.cacheable(),
+                    _ => answer,
+                })
+            }
+            // ★ THE ISSUER'S GRANT AS A RESOURCE (ledger #4856): what `Invocation::grant`
+            // returns to the endpoint that issued this request, taken from that
+            // invocation's own grant as it rode on the sub-request (`IssueContext`,
+            // crate-private), never from an argument: none names an endpoint. No issuer
+            // (a top-level request), no grant covering it, or a confinement having
+            // answered it: no grant, which is an answer. Grants are fixed when the kernel
+            // is built, so the answer is cacheable, under a key that names the grant
+            // (`grant_keyed`).
+            ("grant", Verb::Source) => {
+                let answer = if kernel_face(request)? {
+                    kernel_turtle(crate::inspect_graph::grant_turtle(issuer_grant))
+                } else {
+                    kernel_text(crate::inspect_graph::grant_text(issuer_grant))
+                };
+                Ok(answer.cacheable())
+            }
             ("topology", Verb::Source) => {
                 require_cap("urn:cap:kernel:inspect")?;
                 kernel_single_face(request, "text/turtle")?;
@@ -8924,10 +8979,13 @@ impl Kernel {
         // serve. Keyed by capability too, so the probe answers "cached *for this
         // authority*" — consistent with what issuing under it would actually serve.
         // Does not evict — eviction happens on the serving path.
-        self.cache.probe(
-            &CacheKey::new(id, capability_key(capability)).in_scope(scope.fingerprint()),
-            now,
-        )
+        let mut key = CacheKey::new(id, capability_key(capability)).in_scope(scope.fingerprint());
+        // A probe has no issuer: it asks after the answer a top-level request is served,
+        // which for `urn:kernel:grant` is the one keyed by no grant (ledger #4856).
+        if kernel_op(probed.target.as_str()) == Some("grant") {
+            key.capability = grant_keyed(key.capability, None);
+        }
+        self.cache.probe(&key, now)
     }
 
     /// Enumerate this kernel's bindings, if the root space supports enumeration:
@@ -9117,6 +9175,26 @@ impl Kernel {
 /// partitions cached representations BY AUTHORITY — an engineered collision would
 /// serve one authority's cached result to another. Recomputed per request; the cache
 /// holds the `u64`, never the capability.
+/// The capability fingerprint `urn:kernel:grant` is keyed under (ledger #4856): the
+/// request's own, combined with the identity of the issuer's grant, its prefix and its
+/// capability's fingerprint, or a distinct tag for none. Two issuers with different grants
+/// therefore never share an entry, whatever capability and chain they asked under.
+fn grant_keyed(capability: u64, grant: Option<&crate::grant::Grant>) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    crate::hashing::feed_str(&mut hasher, "urn:kernel:grant");
+    hasher.update(&capability.to_le_bytes());
+    match grant {
+        None => crate::hashing::feed_u8(&mut hasher, 0),
+        Some(grant) => {
+            crate::hashing::feed_u8(&mut hasher, 1);
+            crate::hashing::feed_str(&mut hasher, grant.prefix());
+            hasher.update(&grant.fingerprint().to_le_bytes());
+        }
+    }
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8-byte prefix"))
+}
+
 pub(crate) fn capability_key(capability: &Capability) -> u64 {
     let mut hasher = blake3::Hasher::new();
     match capability.scopes() {
@@ -11094,7 +11172,14 @@ mod tests {
         // Ungated by design: "what can I do?" must be answerable by any capability
         // about itself, and the pre-flight that checks a proposal is not itself
         // authority (see the `actions` arm).
-        const UNGATED: [&str; 2] = ["urn:kernel:actions", "urn:kernel:validate"];
+        // So are the asker's own context facts (ledger #4856): the clock of its own chain
+        // and its own grant, which the `Invocation` accessors hand out ungated.
+        const UNGATED: [&str; 4] = [
+            "urn:kernel:actions",
+            "urn:kernel:clock",
+            "urn:kernel:grant",
+            "urn:kernel:validate",
+        ];
 
         let root = kernel_manifold(&kernel, &Capability::root());
         for op in INSPECT_ONLY.iter().chain(UNGATED.iter()) {
@@ -11126,7 +11211,7 @@ mod tests {
             );
         }
 
-        // No kernel authority at all: only the two self-limiting resources.
+        // No kernel authority at all: only the self-limiting resources.
         let none = kernel_manifold(&kernel, &Capability::scoped(Vec::<String>::new()));
         assert_eq!(none, UNGATED.map(str::to_string).to_vec(), "{none:?}");
     }

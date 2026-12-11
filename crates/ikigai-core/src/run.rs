@@ -672,6 +672,13 @@ pub struct IssueContext {
     /// sub-request, or a Source whose action declares `resend_unsafe`. Present only on a
     /// top-level request of a kernel built with `Kernel::with_cut_retries`.
     pub(crate) unresendable: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The host grant of the invocation that ISSUED this request (ledger #4856): what
+    /// `urn:kernel:grant` answers. Set only by `Invocation` as it issues a sub-request
+    /// (from its own crate-private grant), and dropped on admission, so an invocation's
+    /// own context never carries its issuer's grant into the sub-requests it issues.
+    /// Crate-private, as `with_grant` is: an endpoint that could set it could read
+    /// another endpoint's delegation.
+    pub(crate) issuer_grant: Option<Arc<crate::grant::Grant>>,
 }
 
 /// A body attached to a run by content id ([`IssueContext::attached`]).
@@ -812,7 +819,21 @@ impl IssueContext {
             memory: Some(memory),
             attached: self.attached,
             unresendable: self.unresendable,
+            // Admitted into a new invocation: whose grant it is, the kernel sets from the
+            // table, never from the context the request arrived with (ledger #4856).
+            issuer_grant: None,
         }
+    }
+
+    /// This context carrying the issuing invocation's grant (ledger #4856), or none.
+    pub(crate) fn with_issuer_grant(mut self, grant: Option<Arc<crate::grant::Grant>>) -> Self {
+        self.issuer_grant = grant;
+        self
+    }
+
+    /// The grant of the invocation that issued this request, if it had one.
+    pub(crate) fn issuer_grant(&self) -> Option<&Arc<crate::grant::Grant>> {
+        self.issuer_grant.as_ref()
     }
 
     /// This context with `body` attached under `id` (ledger #2239): what
