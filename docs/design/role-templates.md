@@ -1,8 +1,8 @@
 # Role templates: published, versioned records a partner reads before accepting
 
-**Status:** proposed (ledger #4921). A design spike: this note and a test-only prototype,
-`crates/ikigai-core/tests/role_templates.rs`. Nothing in `src/` changes. The decisions for the
-owner are at the end.
+**Status:** decisions accepted (Brian, 2026-12-11; ledger #4921). A design spike: this note and
+a test-only prototype, `crates/ikigai-core/tests/role_templates.rs`. Nothing in `src/` changes.
+The decisions for the owner, all ten accepted, are at the end.
 
 **Source.** AT Protocol permission sets. The idea borrowed is that the set of capabilities a role
 grants is itself a published resource. Anyone can read it and cite it before consenting, so the
@@ -82,12 +82,13 @@ writes the same bytes.
 **A partner accepts by naming the version and the BLAKE3 digest of the bytes it read.** The host
 builds the grant from that record, never from a list held elsewhere:
 
-1. The partner reads `urn:role:name:{name}:version:{n}` (as `text/turtle`) and sends back `(template, digest)`. The digest is
-   BLAKE3 in derive-key mode under the context `ikigai.role-template.v0`, over the length-prefixed
+1. The partner reads `urn:role:name:{name}:version:{n}` (as `text/turtle`) and sends back
+   `(template, media type, digest)`. The digest is BLAKE3 in derive-key mode under the context `ikigai.role-template.v0`, over the length-prefixed
    bytes, in the same domain-separated style as `hashing.rs` and the decision receipts.
 2. The host refuses a citation of the moving name.
 3. The host re-reads the cited version and refuses if the digest differs. A version edited in
-   place is caught here (`a_rewritten_version_no_longer_matches_the_citation`).
+   place is caught here (`a_rewritten_version_no_longer_matches_the_citation`), provided the
+   edit cut the cached version (see "Caching and dependencies").
 4. The host attenuates its own capability to the record's scopes. It refuses, rather than drops,
    any scope it does not hold, as `GrantError::NotHeld` does for delegations. A dropped scope
    would leave the partner holding less than the version it accepted
@@ -120,6 +121,16 @@ host. The digest is a fact the partner can check against its own copy.
 - **A version is `.cacheable()`.** `urn:role:name:{name}:version:{n}` is immutable, so its
   answer is built with `Representation::cacheable()` and no thread. A version never needs
   invalidating, so it needs no `depends_on`.
+- **A version is stored as fixed bytes.** The host keeps the exact bytes it published and
+  serves them as they are. It never re-serializes the record from a graph on each read: a
+  serializer upgrade (a new prefix order, whitespace, a different literal form) would change
+  the bytes, and with them the digest, of a version nobody edited.
+- **An edit in place is caught only if it cuts the cached version.** Because a version is
+  `cacheable()` with no thread, the kernel keeps serving its cached answer after the stored
+  bytes change, and the host's re-read in step 3 would then see the old bytes and pass. A
+  rewrite is caught only when whatever wrote it also cuts that cached version: a Sink on the
+  version's store, or a watcher on its file, that calls `Kernel::cut` for it. Without one, the
+  edit goes unseen until the cache drops the entry.
 - **The moving name depends on a golden thread.** `urn:role:name:{name}` answers whatever is
   newest, so it can go stale. The host declares one virtual resource per role, for example
   `urn:role:name:{name}:published` (a golden thread: a declared virtual resource, never read for
@@ -209,29 +220,31 @@ most a helper that builds the capability from a verified record.
 
 ## Decisions for the owner
 
-1. **Integer versions or digest revisions.** *Recommend:* keep the integer version as the
+All ten recommendations below were accepted (Brian, 2026-12-11).
+
+1. **Integer versions or digest revisions.** *Accepted:* keep the integer version as the
    label and make the digest the citation's proof; map a version to a gonk revision. A partner
    needs an order for "behind", and the digest keeps it honest.
-2. **Parameters.** *Recommend:* cite `(version, parameters)` and digest the **expansion**, at a
+2. **Parameters.** *Accepted:* cite `(version, parameters)` and digest the **expansion**, at a
    `…:expansion:{parameters-digest}` name as in gonk. Digesting the template alone would stay
    valid when the expansion moves.
-3. **Generator expansions that move with no new revision.** *Recommend:* publish the changed
+3. **Generator expansions that move with no new revision.** *Accepted:* publish the changed
    expansion as a new version and hold a widening until the partner accepts it. Otherwise a
    partner silently holds more than it read.
-4. **No authority vs `policy:read`.** *Recommend:* published templates are readable with no
+4. **No authority vs `policy:read`.** *Accepted:* published templates are readable with no
    authority, and everything else stays under `policy:read`. A partner cannot read a role it
    has not been offered.
-5. **Core or gonk.** *Recommend:* core takes the vocabulary, naming and caching rules, and
+5. **Core or gonk.** *Accepted:* core takes the vocabulary, naming and caching rules, and
    gonk's design is extended for parameters and generators. One design, not two.
-6. **The canonical media type.** *Recommend:* `text/turtle` with sorted scopes. The digest is
+6. **The canonical media type.** *Accepted:* `text/turtle` with sorted scopes. The digest is
    only stable over fixed bytes.
-7. **The scheme.** *Recommend:* `urn:role:` for a host's own partners, host IRIs if templates
+7. **The scheme.** *Accepted:* `urn:role:` for a host's own partners, host IRIs if templates
    are shared across hosts. A bare `urn:role:` is not globally unique.
 8. **The vocabulary terms** (`ik:RoleTemplate`, `ik:templateOf`, `ik:templateVersion`,
    `ik:grantedFrom`, `ik:templateDigest`; `ik:scope` and `ik:supersedes` reused).
-   *Recommend:* add them. They are small and the existing terms keep their meaning.
+   *Accepted:* add them. They are small and the existing terms keep their meaning.
 9. **Whether core ships the helper** (verify a digest, then attenuate or refuse).
-   *Recommend:* not yet. Ship the vocabulary and note first and let one host use the
+   *Accepted:* not yet. Ship the vocabulary and note first and let one host use the
    convention.
-10. **Whether `urn:kernel:grants` lists template citations** once built. *Recommend:* no.
+10. **Whether `urn:kernel:grants` lists template citations** once built. *Accepted:* no.
     Kernel delegations go to the host's own endpoints, not partners.
