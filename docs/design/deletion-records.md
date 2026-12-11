@@ -93,7 +93,7 @@ On the record (the tombstone):
 | Field | Exists today? | Meaning |
 | --- | --- | --- |
 | `ledger:deletedItem` (generic: `ik:subject`) | yes | The removed name. It is never the content. |
-| `ledger:number`, `ledger:key` | yes | The item's number and key. They are names, but `record-removed` drops them (see below). |
+| `ledger:number`, `ledger:key` | yes | The item's number and key. They are names; `RecordRemoved` drops the number and replaces the key with a keyed digest (see below). |
 | `prov:invalidatedAtTime` | yes | When the subject left the live graph. |
 | `ledger:committer`, `ledger:author` | yes | Who ran the delete, and for whom. This is the deleter, not the approver. |
 | `ledger:reason` | yes | The delete's free text. |
@@ -101,7 +101,7 @@ On the record (the tombstone):
 | `ledger:recoverable` | yes | `true` after Delete, and `false` after purge. This is the one existing field that is rewritten. It stays as it is, as state derived from `purgedAt`, and it is the only exception to append-only. |
 | `ledger:purgedAt`, `ledger:purgedBy`, `ledger:purgeReason` | yes | The purge's outcome. |
 | `ik:approval` | **new** | Links to each approval node, in order. |
-| `ik:archived` | **new** | `retained` when the graveyard holds the payload, which is set by Delete. Absent when it never did, as for a purge of a live item. |
+| `ik:archived` | **new** | `retained` when the graveyard holds the payload, which is set by Delete. Absent when it never did, as for a live purge (step 3b below), which destroys the item without moving it to the graveyard. |
 | `ik:archiveRemovedAt` | **new** | When the graveyard copy was destroyed. Purge writes it. |
 
 On each approval, at `urn:iki:ledger:{ledger}:tombstone:{id}:approval:{n}`, written once in the
@@ -122,11 +122,22 @@ update that finalizes it:
    `ik:archived retained`. No bytes are destroyed, so no approval is needed yet.
 2. **Approve** (new). This is a Sink on `urn:iki:ledger:{ledger}:tombstone:{id}` that writes
    approval `n` and links it, in one update. A written approval is final. It is refused while
-   the item is still live: a delete must come first, so a payload always has a record before
-   any of its bytes go.
-3. **Purge** (exists, now gated). It requires the latest approval to be `PayloadRemoved` or
-   `RecordRemoved`, and otherwise refuses with `Conflict`, naming the record. It then:
-   - destroys the graveyard copy and writes `ik:archiveRemovedAt`;
+   the item is still live, because there is no record to hang it on yet. A deleted item always
+   has one, so its payload has a record before any of its bytes go.
+3. **Purge** (exists, now gated). Its two entry paths differ:
+   - **(3a) A deleted item.** Purge requires the latest approval to be `PayloadRemoved` or
+     `RecordRemoved`, and otherwise refuses with `Conflict`, naming the record. The path is
+     delete, approve, purge.
+   - **(3b) A live item** (the path for a secret pasted into an item). Purge keeps working in
+     one call, and writes its approval in the same update. The caller passes the regime and
+     the basis as arguments. Purge then enforces both the purge capability and the approve
+     capability for that regime, so a purger without the approve grant is refused. There is no
+     separate approval step and no graveyard copy. The record, written at the same moment,
+     carries `approvedBy` equal to the purger (`ik:requestedBy` may differ) and no
+     `ik:archived`.
+
+   Then, on either path, purge:
+   - destroys the graveyard copy (3a only) and writes `ik:archiveRemovedAt`;
    - writes `purgedAt` and `purgedBy`;
    - for `RecordRemoved`, also removes the fields listed below.
 
@@ -134,7 +145,7 @@ update that finalizes it:
 4. **Exempt** is an approval that refuses removal. Purge refuses while it is the latest
    approval. A later approval may follow it, and both stay on the record.
 
-A crash after step 2 leaves an approved record and an intact graveyard, so the purge can
+A crash after step 2 (path 3a) leaves an approved record and an intact graveyard, so the purge can
 simply run again. A crash inside step 3 is the purge's existing re-runnable state.
 
 ### The three regimes
@@ -149,18 +160,37 @@ simply run again. A crash inside step 3 is the purge's existing re-runnable stat
   - `ledger:committer` and `ledger:author`;
   - `ledger:recoverable false`;
   - `ledger:purgedAt` and `ledger:purgedBy`;
-  - `ik:archived` and `ik:archiveRemovedAt`;
+  - `ik:archived` (when set) and `ik:archiveRemovedAt`;
+  - `ik:keyDigest`, when the item had a key (see below);
   - `ik:approval` and its approval nodes.
 
   It drops these fields:
-  - `ledger:number` and `ledger:key`;
+  - `ledger:number`, and `ledger:key` (replaced by a keyed digest, see below);
   - `ledger:reason` and `ledger:purgeReason`, since free text may quote the content;
   - `ledger:quadCount` and `sign:contentHash`, since a digest can confirm a guessed text.
 
-  There are two consequences:
-  - `#12` no longer finds the record; only the opaque id does.
-  - A keyed append that is replayed afterward files a new item, where today it answers the
-    deleted one.
+  The consequence is that `#12` no longer finds the record; only the opaque id does.
+
+  **Keyed append.** The read-first shortcut in keyed append
+  ([L `src/endpoints.rs:4478`](https://github.com/ikigai-rs/ikigai-ledger/blob/e936e73bdaf4e8e31f51e1146d930c80df701f92/src/endpoints.rs#L4478),
+  ledger #822) answers a taken key without a write, and is sound only because "a key, once
+  taken, is taken for good". Dropping `ledger:key` would break that for `RecordRemoved`. The
+  design keeps it:
+  - `RecordRemoved` stores `ik:keyDigest`, an HMAC-SHA256 of the key under a per-ledger secret
+    that is held outside the ledger's graphs (host configuration). A plain or merely salted
+    hash would let anyone who can guess the key (`task-123`) confirm it, which is the digest
+    objection again. With a secret, the stored value confirms nothing to a reader.
+  - `find_by_key` also looks a replayed key up by its digest. A match is answered as a
+    deleted item is answered today, so the shortcut and its invariant hold, and a replay
+    files nothing.
+  - If a host has no secret, `RecordRemoved` is refused for an item that has a key, and the
+    caller picks `PayloadRemoved` (which keeps `ledger:key`) or accepts the alternative
+    below.
+  - **Alternative: drop the key.** A replay then files a new item. The read-first shortcut is
+    still sound, since it only ever answers a key it found, and a missed key goes to the
+    guarded update. What is lost is idempotency: a re-sync that replays the key creates a
+    fresh item with the removed one's key, a resurrection of a name the caller asked to
+    forget. It is for a regime that wants exactly that.
 - **`Exempt`.** Nothing is destroyed. The approval states why, using `LegalHold` or
   `RetentionDuty`, so a refusal is as attributable as a removal.
 
@@ -168,23 +198,57 @@ simply run again. A crash inside step 3 is the purge's existing re-runnable stat
 
 `Error::Gone(String)` (`crates/ikigai-core/src/error.rs`) carries a message only. Its JSON face
 (`Error::to_json`) is `{"kind":"gone","message":…}`. Across the wire, a remote caller receives it
-as `Endpoint`, carrying the displayed message, until the wire taxonomy gains a tag for it. The
-message survives either way. It is never cached unless the endpoint calls
+as `Endpoint` with the message kept, since the decoder turns an unknown tag into `Endpoint`
+(ikigai-cli `crates/ikigai-wire`). It is never cached unless the endpoint calls
 `Invocation::failure_expires_at`, which the kernel clamps to its failure ceiling (five minutes
 by default). It cannot carry the record. So:
 
-- **Proposed (no core change).** When a tombstone exists, a read of a deleted ledger item
+- **Proposed (no core change).** A read of a deleted ledger item through its Source face
   answers `Gone` instead of today's `NotFound`. The message names the record:
   `gone: urn:iki:ledger:default:item:… was deleted; its record is
   urn:iki:ledger:default:tombstone:…`. A reader that wants the record sources that name, or
-  derives it as described above. `Exists` on the item still answers false (`exists.md`). A
-  name that never existed still answers `NotFound`. Only the ledger changes here: `require_item`
-  checks for a tombstone before it answers.
-- **Alternative (core API change).** Give `Gone` a structured record link: a new variant
-  `Error::GoneWithRecord { message, record: Iri }`, or a field on a struct-shaped `Gone`. The
-  wire body gains `"record"`, and the decoder accepts it. Changing the shape of `Gone` breaks
-  every `Error::Gone(m)` pattern downstream, so it would be a major version; a new variant is
-  additive only for callers with a wildcard arm. This needs a wire note.
+  derives it as described above. A name that never existed still answers `NotFound`.
+- **Where `Gone` is answered, and where it is not.** **Not in `require_item`**, which stays
+  `NotFound` for every caller. It has about twenty callers (Source, Exists, comment, edit,
+  label, link, close, claim and purge, among others). Two of them treat exactly `NotFound`
+  as "absent":
+  - Exists ([L `src/endpoints.rs:3058`](https://github.com/ikigai-rs/ikigai-ledger/blob/e936e73bdaf4e8e31f51e1146d930c80df701f92/src/endpoints.rs#L3058),
+    `Err(Error::NotFound(_)) => false`). A `Gone` from `require_item` would make Exists on a
+    deleted item an error, where `exists.md` and today's behavior make it `false`.
+  - Purge's fallback ([L `src/endpoints.rs:8662`](https://github.com/ikigai-rs/ikigai-ledger/blob/e936e73bdaf4e8e31f51e1146d930c80df701f92/src/endpoints.rs#L8662),
+    `Err(Error::NotFound(absent)) => deleted_earlier(absent)`). A `Gone` would stop purge
+    from finding items deleted earlier, which is the path this design gates.
+
+  Instead, `Gone` is answered at the item's **Source face only**: its `Verb::Source` arm
+  (near [L `src/endpoints.rs:3002`](https://github.com/ikigai-rs/ikigai-ledger/blob/e936e73bdaf4e8e31f51e1146d930c80df701f92/src/endpoints.rs#L3002))
+  catches the `NotFound` from `require_item`, looks the name up with `find_tombstone`, and
+  converts it to `Gone` when a tombstone exists. The keyed-alias route (`item:key:{key}`),
+  which today answers `NotFound` with "was deleted" in its text, gets the same conversion.
+  Every other reader keeps `NotFound`, and so do writes to a deleted item (comment, edit,
+  label). The internal readers, and what each does with a deleted item:
+
+  | Reader | Answer for a deleted item | Changes? |
+  | --- | --- | --- |
+  | Source of the item (and of `item:key:{key}`) | `Gone`, naming the record | **yes** |
+  | Exists | `false` | no |
+  | Purge fallback (`deleted_earlier`) | finds the tombstone and purges | no |
+  | Every other `require_item` caller | `NotFound` | no |
+
+  Ledger tests that assert `NotFound` for a deleted item and will change: `tests/endpoints.rs`
+  (the Source of `item:1` after a delete, near line 320) and `tests/keyed_append.rs` (the
+  keyed Source after a delete, near line 190, which matches `NotFound` containing "was
+  deleted"). Tests that stay as they are: `tests/data_safety.rs` near line 309 (a name never
+  filed), `tests/endpoints.rs` near lines 736 and 745 (an unknown item) and
+  `tests/write_after_delete.rs` (a missing label). A new test pins that Exists on a deleted
+  item is still `false`, and that purge still finds a deleted item.
+- **Alternative (additive core change).** A new variant `Error::GoneWithRecord { message,
+  record: Iri }`. `Error` is `#[non_exhaustive]` (`error.rs:114`), so a new variant is
+  additive for every downstream crate: a patch under 0.x, not a major version, because callers
+  must already have a wildcard arm. Over the wire an unknown variant already becomes `Endpoint`
+  with its message kept, so a remote caller loses nothing it has today. A typed wire tag, so
+  a remote caller can read `record` as a field, is a wire-version event and needs its own
+  note. Only changing the *shape* of the existing `Gone(String)` breaks callers, and this note
+  never proposes that.
 - **Rejected.** A success answer that reports the deletion. A caller that treats success as
   the content would read the record as the item.
 
@@ -294,13 +358,17 @@ message built from this is reviewed against `ACCESSIBILITY.md` when it is implem
 ## Decisions for Brian
 
 1. **How a deleted name points at its record.**
-   - Options: (a) `Gone(String)` with the record's IRI in the message, plus a documented
-     name derivation; (b) a new core variant with a structured `record` field, and a wire
-     change; (c) a success answer.
-   - Recommendation: **(a)**.
-   - Argument: it needs no core or wire change. The derivation makes it machine-usable. (b)
-     can follow later, additively, if clients need to parse the link; until then, (b) is a
-     major version for nothing. (c) misleads every caller that treats success as content.
+   - Options: (a) `Gone(String)` with the record's IRI in the message, answered at the Source
+     face, plus a documented name derivation; (b) the additive variant `GoneWithRecord`, with a
+     structured `record` field; (c) a success answer.
+   - Recommendation: **(a) now, with (b) as a follow-up when a client needs to parse the
+     link.**
+   - Argument: both (a) and (b) are non-breaking, since `Error` is `#[non_exhaustive]`. The
+     difference is what they buy today. Over the wire (b) arrives as `Endpoint` with the
+     message kept, exactly what (a) gives, until a typed tag is added, which is a wire-version
+     event. So (b) pays a core change for no reader benefit until that tag exists. The
+     derivation makes (a) machine-usable meanwhile. (c) misleads every caller that treats
+     success as content.
 2. **The record's name.**
    - Options: (a) keep `…:tombstone:{id}` in the ledger, and use
      `{prefix}:deletion-record:subject:{key}` for new modules; (b) rename the ledger's records
@@ -315,25 +383,46 @@ message built from this is reviewed against `ACCESSIBILITY.md` when it is implem
    - Recommendation: **(a)**.
    - Argument: the tombstone already gains fields at purge, and it exists before any approval.
      (b) would either duplicate it or delay it, and both contradict "one record".
-4. **What `RecordRemoved` keeps.**
-   - Options: (a) the list above, without number, key, free text or digest; (b) the same, but
-     keeping the content digest for later proof that a copy is the removed one.
-   - Recommendation: **(a)**.
-   - Argument: a digest confirms a guessed text, which is exactly what record removal must
-     prevent. `PayloadRemoved` keeps the digest for when proof is wanted.
-5. **The purge gate.**
-   - Options: (a) purge refuses without a removal approval; (b) purge without an approval
-     writes one implicitly, from the purger.
+4. **The purge of a live item.** Purge today destroys a live item directly, the path for a
+   secret pasted into an item.
+   - Options: (a) a live purge goes delete, approve, purge; (b) approve may be written on a
+     live item; (c) a live purge writes its approval in the same update, and enforces both the
+     purge and the approve capability.
+   - Recommendation: **(c)**, with (a) for items already deleted.
+   - Argument: (a) adds two steps while the secret is still readable, and an urgent removal
+     must not wait on them. (b) creates a record for an item that is not deleted, and so a
+     record with no tombstone to hang on. (c) keeps the one-call path and still produces the
+     attributed record. An urgent live purge needs no
+     separate approval step, because the approval is part of the call. It still cannot skip
+     the approval itself: the caller must hold the approve grant for the regime it names.
+     A host that wants two people simply grants purge and approve apart, and then a live
+     purge by the purge-holder is refused until the item is deleted and approved (path (a)).
+5. **What `RecordRemoved` keeps, and keyed append.**
+   - Options: (a) drop number, free text and digest, and replace the key with an HMAC under a
+     per-ledger secret (`ik:keyDigest`), so a taken key stays taken; (b) the same, but drop the
+     key, so a replay files a new item; (c) keep the content digest as well, for later proof
+     that a copy is the removed one.
+   - Recommendation: **(a)**; refuse `RecordRemoved` for a keyed item on a host with no
+     secret.
+   - Argument: a plain digest confirms a guessed text, which record removal must prevent, so
+     (c) is out. Keyed append's read-first shortcut (ledger #822) is sound only because a key,
+     once taken, stays taken. (a) preserves that without storing anything a reader can
+     confirm. (b) is cheaper but turns a replayed re-sync into a resurrection. `PayloadRemoved`
+     keeps the key and the digest.
+6. **The purge gate.**
+   - Options: (a) purge of a deleted item refuses without a removal approval; (b) purge
+     without an approval writes one implicitly, from the purger.
    - Recommendation: **(a), opt-in per ledger for one release, then the default**.
-   - Argument: (b) merges approver and executor and makes the approval meaningless. A release
-     of opt-in lets existing purge callers (tests, gonk) add the approve step first.
-6. **Capabilities.**
+   - Argument: (b) merges approver and executor for deleted items and makes the approval
+     meaningless there. A release of opt-in lets existing purge callers (tests, gonk) add the
+     approve step first.
+7. **Capabilities.**
    - Options: (a) one approve resource declaring three regime families; (b) three approve
      resources.
    - Recommendation: **(a)**.
    - Argument: the regime is a property of one approval. Three resources triple the manifold
      but enforce nothing more, because the exact token is enforced per regime either way.
-7. **Retention of the record itself.**
+8. **Retention of the record itself.**
    - Options: (a) keep it indefinitely; (b) let the regime set a term.
    - Recommendation: **(a)**.
    - Argument: a record that expires leaves the same "never there" ambiguity this design
