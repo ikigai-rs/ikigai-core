@@ -7,8 +7,8 @@
 //! tests pin that gap.
 //!
 //! The rest prove the note's decisions with a prototype built from public API alone: each
-//! template version is an immutable record at `urn:role:<name>:v<n>`, readable with no
-//! authority; `urn:role:<name>` answers the newest version; a partner reads a version and
+//! template version is an immutable record at `urn:role:name:{name}:version:{n}`, readable with no
+//! authority; `urn:role:name:{name}` answers the newest version; a partner reads a version and
 //! accepts it by citing its name AND the digest of the bytes it read; the host builds the
 //! grant from the cited record, so the grant can never hold more than what was read; and a
 //! newer version changes nothing for a grant already made.
@@ -22,9 +22,9 @@ use ikigai_core::{
     Verb,
 };
 
-const ROLE: &str = "urn:role:dashboard-reader";
-const V1: &str = "urn:role:dashboard-reader:v1";
-const V2: &str = "urn:role:dashboard-reader:v2";
+const ROLE: &str = "urn:role:name:dashboard-reader";
+const V1: &str = "urn:role:name:dashboard-reader:version:1";
+const V2: &str = "urn:role:name:dashboard-reader:version:2";
 const DASH_READ: &str = "urn:cap:dash:read";
 const DASH_EXPORT: &str = "urn:cap:dash:export";
 const PARTNER: &str = "https://partner.example/";
@@ -45,10 +45,10 @@ fn record(version: u32, scopes: &[&str]) -> String {
     let mut sorted: Vec<&str> = scopes.to_vec();
     sorted.sort_unstable();
     let mut out = format!(
-        "<{ROLE}:v{version}> a ik:RoleTemplate ;\n    ik:templateOf <{ROLE}> ;\n    ik:templateVersion {version} ;\n"
+        "<{ROLE}:version:{version}> a ik:RoleTemplate ;\n    ik:templateOf <{ROLE}> ;\n    ik:templateVersion {version} ;\n"
     );
     if version > 1 {
-        out.push_str(&format!("    ik:supersedes <{ROLE}:v{}> ;\n", version - 1));
+        out.push_str(&format!("    ik:supersedes <{ROLE}:version:{}> ;\n", version - 1));
     }
     for scope in sorted {
         out.push_str(&format!("    ik:scope <{scope}> ;\n"));
