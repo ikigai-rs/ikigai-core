@@ -21,10 +21,10 @@
 //!   rotates;
 //! - the grammar bindings the endpoint reads (a function of the target in one binding,
 //!   but two bindings of one instance can capture differently);
-//! - the innermost temporal corridor's name, pinned instant and clock kind, or live
-//!   ([`Scope::temporal`](crate::Scope)), what [`Invocation::pinned_now`](crate::Invocation::pinned_now),
-//!   [`clock_pinned`](crate::Invocation::clock_pinned) and a cacheable
-//!   [`now`](crate::Invocation::now) read of the chain;
+//! - (ledger #4855) NOT the temporal corridor, and not the grant: a run records what it
+//!   read of them ([`ContextReads`]), and the answer is stored under a secondary key made
+//!   of this base key, that set and its values for the request, behind a marker under the
+//!   base key. A run that read neither is shared across corridors;
 //! - the threads of the session spaces on its route (`Peeled::held`), so nothing is shared
 //!   across sessions;
 //! - and nothing else of the chain, and no depth.
@@ -67,6 +67,63 @@ pub struct RouteHop<'a> {
     pub(crate) thread: &'a Thread,
 }
 
+/// What a run read of its context without issuing a sub-request (ledger #4855,
+/// `docs/design/context-reads.md`): a small set, recorded by [`Invocation`](crate::Invocation).
+/// With the leaf key on, an answer varies on exactly what its run read.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub struct ContextReads(u8);
+
+impl ContextReads {
+    /// Nothing read.
+    pub const NONE: ContextReads = ContextReads(0);
+    /// The innermost temporal corridor: [`pinned_now`](crate::Invocation::pinned_now),
+    /// [`clock_pinned`](crate::Invocation::clock_pinned), and
+    /// [`now`](crate::Invocation::now) when it returns a fixed corridor's pinned instant.
+    pub const TEMPORAL: ContextReads = ContextReads(1);
+    /// The host's grant: [`grant`](crate::Invocation::grant).
+    pub const GRANT: ContextReads = ContextReads(2);
+
+    pub(crate) fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) fn from_bits(bits: u8) -> Self {
+        ContextReads(bits & 3)
+    }
+
+    /// Nothing was read.
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether the temporal corridor was read.
+    pub fn temporal(self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    /// Whether the grant was read.
+    pub fn grant(self) -> bool {
+        self.0 & 2 != 0
+    }
+
+    /// Both sets' members.
+    pub fn union(self, other: ContextReads) -> ContextReads {
+        ContextReads(self.0 | other.0)
+    }
+}
+
+impl std::fmt::Display for ContextReads {
+    /// `clock,grant`, the members read, or `none`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.temporal(), self.grant()) {
+            (false, false) => f.write_str("none"),
+            (true, false) => f.write_str("clock"),
+            (false, true) => f.write_str("grant"),
+            (true, true) => f.write_str("clock,grant"),
+        }
+    }
+}
+
 /// The identity a leaf entry was stored under, as `urn:kernel:cache` reports it
 /// (ledger #4844): the endpoint's name, the token the kernel assigned the instance, and
 /// its generation. `#[non_exhaustive]`, like the row it sits on.
@@ -106,6 +163,43 @@ pub(crate) struct LeafPlan {
     pub(crate) held: Vec<Thread>,
     /// The identity the entry is marked with.
     pub(crate) identity: LeafIdentity,
+    /// The innermost temporal corridor's value for this request, hashed: what a run that
+    /// read [`ContextReads::TEMPORAL`] varies on (ledger #4855).
+    pub(crate) temporal: u64,
+    /// The grant this request would run under, what a run that read
+    /// [`ContextReads::GRANT`] varies on.
+    pub(crate) grant: Option<Arc<crate::grant::Grant>>,
+    /// What the run read, set once it has run (ledger #4855).
+    pub(crate) reads: ContextReads,
+}
+
+impl LeafPlan {
+    /// The SECONDARY key an answer that varies on `reads` is stored and served under: the
+    /// base key, the set, and the set's values for this request.
+    pub(crate) fn varied_key(&self, reads: ContextReads) -> CacheKey {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        "ikigai.leaf.vary.v0".hash(&mut hasher);
+        self.key.scope.hash(&mut hasher);
+        reads.bits().hash(&mut hasher);
+        if reads.temporal() {
+            self.temporal.hash(&mut hasher);
+        }
+        if reads.grant() {
+            match &self.grant {
+                None => 0u8.hash(&mut hasher),
+                Some(grant) => {
+                    1u8.hash(&mut hasher);
+                    grant.fingerprint().hash(&mut hasher);
+                    grant.prefix().hash(&mut hasher);
+                }
+            }
+        }
+        CacheKey {
+            scope: hasher.finish(),
+            ..self.key
+        }
+    }
 }
 
 /// A resolved endpoint with core's route hops peeled off, borrowed from the resolution
@@ -176,12 +270,7 @@ pub(crate) fn peel(endpoint: &Arc<dyn Endpoint>) -> Peeled<'_> {
 /// fingerprint is. So it is a fixed-key SipHash, not a digest: a leaf lookup pays for it
 /// on every read. `str`'s `Hash` writes a terminator, so adjacent strings cannot run
 /// together.
-pub(crate) fn partition(
-    identity: &LeafIdentity,
-    held: &[&Thread],
-    bindings: &Bindings,
-    scope: &Scope,
-) -> u64 {
+pub(crate) fn partition(identity: &LeafIdentity, held: &[&Thread], bindings: &Bindings) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
     "ikigai.leaf.key.v0".hash(&mut hasher);
@@ -198,6 +287,14 @@ pub(crate) fn partition(
         captured += 1;
     }
     captured.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The innermost temporal corridor's value for a request, hashed (ledger #4855): its name,
+/// pinned instant and kind, or live.
+pub(crate) fn temporal_value(scope: &Scope) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
     match scope.temporal() {
         // Live: no corridor pinned time.
         None => 0u8.hash(&mut hasher),

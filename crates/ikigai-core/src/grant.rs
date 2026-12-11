@@ -58,6 +58,8 @@ impl std::fmt::Debug for Door {
 pub(crate) struct Grant {
     prefix: String,
     capability: Capability,
+    /// The capability's fingerprint, taken once at construction (ledger #4855).
+    fingerprint: u64,
     doors: Vec<Door>,
 }
 
@@ -66,6 +68,11 @@ impl Grant {
     /// the trace and in `urn:kernel:grants`.
     pub(crate) fn prefix(&self) -> &str {
         &self.prefix
+    }
+
+    /// The capability's fingerprint (ledger #4855).
+    pub(crate) fn fingerprint(&self) -> u64 {
+        self.fingerprint
     }
 
     /// The authority a delegated sub-request runs under.
@@ -235,6 +242,7 @@ impl Grants {
                 });
             entries.push(Arc::new(Grant {
                 prefix,
+                fingerprint: crate::kernel::capability_key(&capability),
                 capability,
                 doors,
             }));

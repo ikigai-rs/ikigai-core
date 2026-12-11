@@ -94,6 +94,10 @@ enum Read {
     Composite,
     Miss,
     Wrapped,
+    /// Reads the pinned clock (ledger #4855): in a corridor with a fixed clock.
+    Pinned,
+    /// Reads its grant (ledger #4855).
+    Granted,
 }
 
 /// An opaque wrapper, built afresh per resolution by [`Fresh`].
@@ -138,6 +142,21 @@ fn read_point(on: bool, what: Read, chain: bool) -> Duration {
                 })
             }),
         );
+    let space = space
+        .bind(
+            Exact::new("urn:pinned"),
+            FnEndpoint::new("pinned", |inv| {
+                let at = inv.pinned_now().map_or(0, |t| t.as_millis());
+                Ok(text(at.to_string().into_bytes()).cacheable())
+            }),
+        )
+        .bind(
+            Exact::new("urn:granted"),
+            FnEndpoint::new("granted", |inv| {
+                let said = if inv.grant().is_some() { "g" } else { "n" };
+                Ok(text(said.as_bytes().to_vec()).cacheable())
+            }),
+        );
     let wrapped = EndpointSpace::new().bind(
         Exact::new("urn:wrapped"),
         FnEndpoint::new("wrapped", |_| Ok(text(b"v".to_vec()).cacheable())),
@@ -147,15 +166,28 @@ fn read_point(on: bool, what: Read, chain: bool) -> Duration {
         Arc::new(Fresh(Arc::new(wrapped))),
     ]))))
     .with_leaf_key(on);
+    let kernel = if matches!(what, Read::Granted) {
+        kernel.with_grants(&Capability::root(), [("urn:granted", ["urn:cap:anything"])])
+    } else {
+        kernel
+    };
     let target = match what {
         Read::Leaf => "urn:leaf",
         Read::Composite => "urn:composite",
         Read::Miss => "urn:volatile",
         Read::Wrapped => "urn:wrapped",
+        Read::Pinned => "urn:pinned",
+        Read::Granted => "urn:granted",
     };
     let cap = Capability::root();
     let scope = || {
-        if chain {
+        if matches!(what, Read::Pinned) {
+            Scope::empty().with_named_at(
+                iri("urn:ctx:time:bench"),
+                Arc::new(EndpointSpace::new()),
+                Arc::new(ikigai_core::FixedClock::at(1_000)),
+            )
+        } else if chain {
             Scope::empty().with_named(iri("urn:ctx:bench"), Arc::new(EndpointSpace::new()))
         } else {
             Scope::empty()
@@ -318,6 +350,8 @@ fn main() {
         ("miss, root", Read::Miss, false),
         ("miss, chain", Read::Miss, true),
         ("wrapped hit, root", Read::Wrapped, false),
+        ("pinned-clock hit", Read::Pinned, true),
+        ("grant-reading hit", Read::Granted, false),
     ];
     for (label, what, chain) in points {
         println!(

@@ -806,6 +806,24 @@ ik:leafGeneration a rdf:Property ;
     rdfs:label "leafGeneration" ;
     rdfs:comment "On a leaf-keyed ik:CacheEntry: the endpoint instance's generation when the entry was stored, 0 until the host reports a reload of the instance; an entry of an older generation is never served." .
 
+ik:variesOnClock a rdf:Property ;
+    rdfs:domain ik:CacheEntry ;
+    rdfs:range xsd:boolean ;
+    rdfs:label "variesOnClock" ;
+    rdfs:comment "On a leaf-keyed ik:CacheEntry (ledger #4855): true when the run that computed it read the innermost temporal corridor, so the entry is served only under a corridor of the same name, instant and kind. Absent when the run read no corridor, and the entry is shared across corridors." .
+
+ik:variesOnGrant a rdf:Property ;
+    rdfs:domain ik:CacheEntry ;
+    rdfs:range xsd:boolean ;
+    rdfs:label "variesOnGrant" ;
+    rdfs:comment "On a leaf-keyed ik:CacheEntry (ledger #4855): true when the run that computed it read its host grant, so the entry is served only to a request that got an equal grant (same capability and prefix) or none." .
+
+ik:leafMarker a rdf:Property ;
+    rdfs:domain ik:CacheEntry ;
+    rdfs:range xsd:boolean ;
+    rdfs:label "leafMarker" ;
+    rdfs:comment "On a leaf-keyed ik:CacheEntry (ledger #4855): true for a marker, which holds no answer and names, with ik:variesOnClock and ik:variesOnGrant, the facts of its context the endpoint instance's answers vary on." .
+
 ik:hangsFrom a rdf:Property ;
     rdfs:domain ik:CacheEntry ;
     rdfs:range ik:GoldenThread ;

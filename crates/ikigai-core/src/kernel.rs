@@ -629,6 +629,12 @@ pub const UNCACHED_NOTE: &str = "uncached";
 /// events are byte-identical to before.
 pub const LEAF_NOTE: &str = "leaf";
 
+/// The [`TraceEvent::notes`] key under which the kernel names what a leaf entry VARIES on
+/// (ledger #4855, [`crate::ContextReads`]): `clock`, `grant` or `clock,grant`, beside
+/// [`LEAF_NOTE`], on a step whose answer was served from or stored under a secondary key.
+/// Absent when the run read nothing of its context.
+pub const LEAF_VARIES_NOTE: &str = "leaf-varies";
+
 /// The [`TraceEvent::notes`] key under which the kernel marks a **revalidated** step
 /// (ledger #2534), paired with the deadline the endpoint gave in milliseconds since the
 /// epoch, e.g. `("revalidated", "1000000")`: the request's cache entry had expired by
@@ -4241,30 +4247,55 @@ impl Kernel {
         // request, so a request that issued a sub-request on its last run is under the
         // chain's key. The two lookups count the request once (`cache::Pass`). An offer the
         // second makes turns the request back into an ordinary one (`issue_answer`).
+        let mut varies = crate::leaf::ContextReads::NONE;
         let (cached, consumed, stored_row, clean, leaf_hit) = match leaf {
-            Some((leaf_key, plan)) => match self.cache.get_leaf(
-                leaf_key,
-                &plan.identity,
-                started,
-                buffer,
-                incoming,
-                miss,
-                admit,
-            ) {
-                crate::cache::LeafLookup::Hit((cached, consumed, row, clean)) => {
-                    let cached = cached.with_route(&plan.route, |set| {
-                        self.cache
-                            .cone_set(plan.route.clone(), vec![Arc::clone(set)])
-                    });
-                    (cached, consumed, row, clean, true)
+            Some((leaf_key, plan)) => {
+                // The base key; a marker there names the set to probe the secondary key
+                // with (ledger #4855), under the values this request has for it.
+                let mut found = self.cache.get_leaf(
+                    leaf_key,
+                    &plan.identity,
+                    started,
+                    buffer,
+                    incoming,
+                    miss,
+                    admit,
+                );
+                if let crate::cache::LeafLookup::Marker(set) = found {
+                    varies = set;
+                    // A leaf lookup registers no miss, so it takes a scratch one: the
+                    // secondary key is a local, the guard borrows for the frame.
+                    found = self.cache.get_leaf(
+                        &plan.varied_key(set),
+                        &plan.identity,
+                        started,
+                        buffer,
+                        incoming,
+                        &mut Miss::default(),
+                        admit,
+                    );
+                    // Nothing found under it is a miss, never the marker's own.
+                    if matches!(found, crate::cache::LeafLookup::Marker(_)) {
+                        found = crate::cache::LeafLookup::Miss(None);
+                    }
                 }
-                crate::cache::LeafLookup::Miss(cause) => {
-                    let (cached, consumed, row, clean) = self.cache.get_or_offer_after_leaf(
-                        key, cause, started, buffer, incoming, miss, admit,
-                    )?;
-                    (cached, consumed, row, clean, false)
+                match found {
+                    crate::cache::LeafLookup::Hit((cached, consumed, row, clean)) => {
+                        let cached = cached.with_route(&plan.route, |set| {
+                            self.cache
+                                .cone_set(plan.route.clone(), vec![Arc::clone(set)])
+                        });
+                        (cached, consumed, row, clean, true)
+                    }
+                    crate::cache::LeafLookup::Marker(_) => unreachable!("handled above"),
+                    crate::cache::LeafLookup::Miss(cause) => {
+                        let (cached, consumed, row, clean) = self.cache.get_or_offer_after_leaf(
+                            key, cause, started, buffer, incoming, miss, admit,
+                        )?;
+                        (cached, consumed, row, clean, false)
+                    }
                 }
-            },
+            }
             None => {
                 let (cached, consumed, row, clean) = self
                     .cache
@@ -4291,6 +4322,9 @@ impl Kernel {
             let mut notes = hit.provenance();
             if let (Some((_, plan)), true) = (leaf, leaf_hit) {
                 notes.push((LEAF_NOTE.to_string(), plan.identity.label()));
+                if !varies.is_empty() {
+                    notes.push((LEAF_VARIES_NOTE.to_string(), varies.to_string()));
+                }
             }
             self.trace_record(
                 recording,
@@ -5899,9 +5933,17 @@ impl Kernel {
         // kernel with the switch off pays one pointer of frame for it. Failures stay under
         // `key`.
         let (leaf, instance) = if self.leaf_key && cacheable_verb {
+            // The grant this request would run under, by the rule dispatch uses, for a run
+            // that reads it (ledger #4855).
+            let grant = if confined_hit || self.grants.is_empty() {
+                None
+            } else {
+                self.grant_at(&request.target, probed_as.as_ref(), answering.as_ref())
+            };
             self.leaf_plan(
                 (&resolved.endpoint, answering.as_ref()),
                 (&request, id, bindings),
+                grant,
                 // The capability's fingerprint, already computed for the chain's key
                 // (ledger #4854): a BLAKE3 hash, not paid twice.
                 key.capability,
@@ -6088,6 +6130,10 @@ impl Kernel {
                     invocation.depends_on(thread.clone());
                 }
                 leaf = None;
+            }
+            // What the run read of its context, for the store (ledger #4855).
+            if let Some(plan) = leaf.as_deref_mut() {
+                plan.reads = invocation.context_reads();
             }
             // A `revalidated` answer `Revalidate` did not turn into a stored body answered
             // an invocation that was offered nothing (ledger #2534).
@@ -6725,6 +6771,7 @@ impl Kernel {
         &self,
         (resolved, answering): (&Arc<dyn Endpoint>, Option<&Arc<dyn Endpoint>>),
         (request, id, bindings): (&Request, crate::request::RequestId, &Bindings),
+        grant: Option<Arc<crate::grant::Grant>>,
         capability: u64,
         scope: &Scope,
         references: bool,
@@ -6757,13 +6804,16 @@ impl Kernel {
         {
             return (None, Some(thread));
         }
-        let partition = crate::leaf::partition(&identity, &peeled.held, bindings, scope);
+        let partition = crate::leaf::partition(&identity, &peeled.held, bindings);
         let plan = crate::leaf::LeafPlan {
             key: CacheKey::new(id, capability).in_scope(partition),
             endpoint: Arc::clone(peeled.endpoint),
             route: peeled.route.into_iter().cloned().collect(),
             held: peeled.held.into_iter().cloned().collect(),
             identity,
+            temporal: crate::leaf::temporal_value(scope),
+            grant,
+            reads: crate::leaf::ContextReads::NONE,
         };
         (Some(Box::new(plan)), Some(thread))
     }
@@ -7242,6 +7292,10 @@ impl Kernel {
         // What this computation adds to its totals row (ledger #4096): set below once
         // the store has said whether it kept the answer, and why not.
         let mut tally = crate::constraint::Tally::row(row);
+        // What the stored answer varies on, as the trace names it (ledger #4855).
+        let mut leaf_varies = leaf
+            .as_deref()
+            .map_or(crate::leaf::ContextReads::NONE, |plan| plan.reads);
         if cacheable_verb {
             match representation.expiry {
                 Expiry::Always => {
@@ -7277,17 +7331,46 @@ impl Kernel {
                 // invocation recorded, so the route's threads hang from each delivery and
                 // never from the entry. Through the same lost-cut check as any store; and an
                 // answer computed across a reload of its instance is stale on arrival too.
+                //
+                // ★ AN ANSWER VARIES ON WHAT ITS RUN READ (ledger #4855). A run that read
+                // nothing stores under the base key. One that read a set R stores under a
+                // secondary key (the base key, the set, its values for this request) and
+                // a marker under the base key names the set; the marker only grows, so
+                // the set stored under is R joined with the marker's: more than the run
+                // read, never less.
                 let stored = if self.leaf_ids.is_current(&plan.endpoint, &plan.identity) {
-                    self.cache.store_leaf_outcome(
-                        plan.key,
+                    let marked = self.cache.leaf_marker(&plan.key);
+                    let set = marked.unwrap_or_default().union(plan.reads);
+                    let key = if set.is_empty() {
+                        plan.key
+                    } else {
+                        plan.varied_key(set)
+                    };
+                    let target = request.target.as_str().to_string();
+                    let stored = self.cache.store_leaf_outcome(
+                        key,
                         plan.identity.clone(),
-                        request.target.as_str().to_string(),
+                        set,
+                        target.clone(),
                         &representation,
                         taken,
                         self.elapsed_since(started),
                         incoming.as_ref(),
                         row,
-                    )
+                    );
+                    if stored.is_ok() && marked != Some(set) && !set.is_empty() {
+                        // A marker the policy declines costs one probe less and no
+                        // answer: the secondary entry is simply not found again.
+                        let _ = self.cache.store_leaf_marker(
+                            plan.key,
+                            plan.identity.clone(),
+                            set,
+                            target,
+                            taken,
+                        );
+                    }
+                    leaf_varies = set;
+                    stored
                 } else {
                     Err(Declined::CutInFlight)
                 };
@@ -7349,6 +7432,9 @@ impl Kernel {
         let route: &[Thread] = leaf.as_deref().map_or(&[], |plan| &plan.route);
         if let (Some(plan), true) = (leaf.as_deref(), trace.is_some()) {
             trace_notes.push((LEAF_NOTE.to_string(), plan.identity.label()));
+            if !leaf_varies.is_empty() {
+                trace_notes.push((LEAF_VARIES_NOTE.to_string(), leaf_varies.to_string()));
+            }
         }
 
         // Computed (not served from cache) — record after the invocation completes.
@@ -7957,6 +8043,12 @@ impl Kernel {
                     let size = human_size(row.bytes);
                     let scope = match (&row.leaf, row.scope) {
                         // A leaf entry's key holds no chain: name its identity instead.
+                        (Some(leaf), _) if row.marker => {
+                            format!("leaf {} marker {}", leaf.label(), row.varies)
+                        }
+                        (Some(leaf), _) if !row.varies.is_empty() => {
+                            format!("leaf {} varies {}", leaf.label(), row.varies)
+                        }
                         (Some(leaf), _) => format!("leaf {}", leaf.label()),
                         (None, 0) => "root".to_string(),
                         (None, fingerprint) => names
