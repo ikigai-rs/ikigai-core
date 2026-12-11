@@ -3,7 +3,7 @@
 Status: **built** (ledger #4855; see "Context reads" in the leaf note's "As built"). Applies only with the leaf key on (`Kernel::with_leaf_key`,
 [leaf-cache-across-arrangements.md](leaf-cache-across-arrangements.md)); with it off nothing here changes.
 Decided (Brian, 2026-12-10): build the recorded reads below now (ledger #4855, after #4854). The two
-facts are also served as resources: **built** (ledger #4856, PR #PRNUM; decided Brian, 2026-12-10;
+facts are also served as resources: **built** (ledger #4856, PR #447; decided Brian, 2026-12-10;
 [The facts as resources](#the-facts-as-resources)).
 
 ## The problem
@@ -108,7 +108,7 @@ existing switch: a patch release, plus the vocab release if the readout adds ter
 
 ## The facts as resources
 
-Status: **built** (ledger #4856, PR #PRNUM). First proposed as a later step, built only when
+Status: **built** (ledger #4856, PR #447). First proposed as a later step, built only when
 something needed it: a remote peer that should read them, the catalog listing them, or keying
 composites by what they reached rather than by the whole chain.
 
