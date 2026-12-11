@@ -646,7 +646,99 @@ fn body_size(body: &Body) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+/// What one lookup decided about one resident entry, read-only (ledger #4911): the map's
+/// path and a bucket's judge an entry the same way.
+enum Decided<T> {
+    /// Live, and the face answered from it.
+    Hit(T),
+    /// Live, and the face could not answer from it.
+    Unusable,
+    /// Stale, why, and the offer when it is kept for revalidation.
+    Stale(MissCause, Option<Option<Arc<Offer>>>),
+}
+
+/// An answering entry's face (`ReprCache::lookup`): `None` when it cannot answer this lookup.
+/// A marker reports its set in `marked` (ledger #4855).
+fn face_of(
+    entry: &Slot,
+    leaf: Option<&LeafIdentity>,
+    buffer: bool,
+    incoming: Option<&Provenance>,
+    admit: Admit,
+    marked: &std::cell::Cell<Option<ContextReads>>,
+) -> Option<(Answer, u32, u32, bool)> {
+    // Effective expiry/threads already include the upstream. They cannot
+    // be reused under a different upstream, even when the bytes match.
+    // Nor at a depth the admission rule does not reuse it at.
+    if entry.incoming.as_ref() != incoming
+        || entry.leaf.as_ref() != leaf
+        || !admit.admits(entry.consumed, entry.at, entry.clean)
+    {
+        return None;
+    }
+    // A marker holds no answer: it reports the set (ledger #4855).
+    if entry.vary.marker {
+        marked.set(Some(entry.vary.reads));
+        return None;
+    }
+    let stored = &entry.representation;
+    if buffer {
+        if let Some(copy) = stored.copied() {
+            return Some((Answer::Buffer(copy), entry.consumed, entry.row, entry.clean));
+        }
+    }
+    stored
+        .share()
+        .map(|body| (Answer::Body(body), entry.consumed, entry.row, entry.clean))
+}
+
+/// The offer of a stale entry (`ReprCache::lookup`), when it can be offered.
+fn offer_of(
+    entry: &Slot,
+    leaf: Option<&LeafIdentity>,
+    incoming: Option<&Provenance>,
+    admit: Admit,
+) -> Option<Arc<Offer>> {
+    // An offer is an answer too: only under the upstream it was stored under,
+    // and only where it fits.
+    if entry.incoming.as_ref() != incoming
+        || entry.leaf.as_ref() != leaf
+        || !admit.admits(entry.consumed, entry.at, entry.clean)
+    {
+        return None;
+    }
+    let stored = entry.representation.share()?;
+    let validator = stored.origin_validator()?.clone();
+    Some(Arc::new(Offer {
+        stale: Arc::new(Stale {
+            validator,
+            repr_type: stored.repr_type.clone(),
+        }),
+        stored: Mutex::new(stored),
+        stored_tick: entry.stored_tick,
+        consumed: entry.consumed,
+        clean: entry.clean,
+    }))
+}
+
 impl Slot {
+    /// A hit's bookkeeping on the entry served, with what [`CacheState::count_hit`] gave.
+    fn served(&mut self, (tick, seq, now): (u64, u64, u64)) {
+        if let Some(half_life) = self.decay_half_life {
+            self.decayed_uses = decay(
+                self.decayed_uses,
+                now.saturating_sub(self.decay_tick),
+                half_life,
+            ) + 1.0;
+            self.decay_tick = now;
+        }
+        self.hits += 1;
+        self.last_used_tick = tick;
+        // Its check just showed no thread in its set was cut up to now, under this
+        // lock, so no cut came in between: the next hit is one comparison.
+        self.valid_at = seq;
+    }
+
     /// Resident payload charged as described in the module's byte accounting docs.
     fn bytes(&self) -> usize {
         body_size(&self.representation.bytes)
@@ -1578,6 +1670,13 @@ struct CacheState {
     /// that carries one of these threads.
     open: HashMap<Thread, usize>,
     entries: HashMap<CacheKey, Slot>,
+    /// The leaf key's index (ledger #4911, `cache_index.rs`): one bucket per served
+    /// identity, holding the entries a request with that identity is served from. Empty, and
+    /// never built, with the leaf key off.
+    index: HashMap<CacheKey, Bucket>,
+    /// Which bucket each filed key is in, so a lookup by key alone finds it. An entry is in
+    /// `entries` or filed, never both.
+    placed: HashMap<CacheKey, CacheKey>,
     /// Failures answered with a stated expiry (ledger #2657), beside the entries and
     /// judged by the same rules: no thread it hangs from cut since it was stored, the
     /// deadline in the future. Apart from `entries` so a failure is never a `CacheEntry`, never
@@ -1700,6 +1799,8 @@ impl ReprCache {
             state: Mutex::new(CacheState {
                 open: HashMap::new(),
                 entries: HashMap::new(),
+                index: HashMap::new(),
+                placed: HashMap::new(),
                 failures: HashMap::new(),
                 last_cut: HashMap::new(),
                 cuts: VecDeque::new(),
@@ -2003,58 +2104,13 @@ impl ReprCache {
         let served = self.serve_or_offer(
             key,
             now,
+            |entry| face_of(entry, leaf, buffer, incoming, admit, marked),
             |entry| {
-                // Effective expiry/threads already include the upstream. They cannot
-                // be reused under a different upstream, even when the bytes match.
-                // Nor at a depth the admission rule does not reuse it at.
-                if entry.incoming.as_ref() != incoming
-                    || entry.leaf.as_ref() != leaf
-                    || !admit.admits(entry.consumed, entry.at, entry.clean)
-                {
-                    return None;
+                if offer {
+                    offer_of(entry, leaf, incoming, admit)
+                } else {
+                    None
                 }
-                // A marker holds no answer: it reports the set (ledger #4855).
-                if entry.vary.marker {
-                    marked.set(Some(entry.vary.reads));
-                    return None;
-                }
-                let stored = &entry.representation;
-                if buffer {
-                    if let Some(copy) = stored.copied() {
-                        return Some((
-                            Answer::Buffer(copy),
-                            entry.consumed,
-                            entry.row,
-                            entry.clean,
-                        ));
-                    }
-                }
-                stored
-                    .share()
-                    .map(|body| (Answer::Body(body), entry.consumed, entry.row, entry.clean))
-            },
-            |entry| {
-                // An offer is an answer too: only under the upstream it was stored under,
-                // and only where it fits.
-                if !offer
-                    || entry.incoming.as_ref() != incoming
-                    || entry.leaf.as_ref() != leaf
-                    || !admit.admits(entry.consumed, entry.at, entry.clean)
-                {
-                    return None;
-                }
-                let stored = entry.representation.share()?;
-                let validator = stored.origin_validator()?.clone();
-                Some(Arc::new(Offer {
-                    stale: Arc::new(Stale {
-                        validator,
-                        repr_type: stored.repr_type.clone(),
-                    }),
-                    stored: Mutex::new(stored),
-                    stored_tick: entry.stored_tick,
-                    consumed: entry.consumed,
-                    clean: entry.clean,
-                }))
             },
             |state| {
                 if let Some(in_flight) = &mut state.in_flight {
@@ -2081,11 +2137,10 @@ impl ReprCache {
         };
         let mut state = self.state.lock().expect("cache lock");
         if state
-            .entries
-            .get(key)
+            .slot(key)
             .is_some_and(|entry| entry.stored_tick == offer.stored_tick)
         {
-            if let Some(evicted) = state.entries.remove(key) {
+            if let Some(evicted) = state.remove_slot(key) {
                 state.bytes = state.bytes.saturating_sub(evicted.bytes());
                 state.evictions = state.evictions.saturating_add(1);
             }
@@ -2142,17 +2197,42 @@ impl ReprCache {
         // One tick, one count and one registered miss per request, across its two lookups
         // (ledger #4844): the leaf lookup counts only its hit, and the chain's-key lookup
         // counts the rest, by the leaf entry's cause when there was one.
+        if !matches!(pass, Pass::AfterLeaf(_)) {
+            state.request_tick = state.request_tick.saturating_add(1);
+        }
+        self.serve_locked(&mut state, key, now, face, offer, on_miss, pass)
+    }
+
+    /// [`serve_or_offer`](Self::serve_or_offer) under the lock, after the request's tick.
+    #[allow(clippy::too_many_arguments)] // the state, the key, the lookup's facts, its pass
+    fn serve_locked<T>(
+        &self,
+        state: &mut CacheState,
+        key: &CacheKey,
+        now: Option<Time>,
+        face: impl FnOnce(&Slot) -> Option<T>,
+        offer: impl FnOnce(&Slot) -> Option<Arc<Offer>>,
+        on_miss: impl FnOnce(&mut CacheState),
+        pass: Pass,
+    ) -> Served<T> {
         let leaf_first = pass == Pass::LeafFirst;
         let prior = match pass {
             Pass::AfterLeaf(cause) => cause,
             _ => None,
         };
-        if !matches!(pass, Pass::AfterLeaf(_)) {
-            state.request_tick = state.request_tick.saturating_add(1);
-        }
         let missed =
             |state: &mut CacheState, own: MissCause| prior.unwrap_or(own).count(&mut state.counts);
         let Some(entry) = state.entries.get(key) else {
+            // Filed in a bucket of the leaf key's index (ledger #4911): judged where it is.
+            // Never, with the leaf key off: nothing is filed.
+            if !state.placed.is_empty() && state.placed.contains_key(key) {
+                if let Some(served) =
+                    state.serve_filed(key, now, face, offer, on_miss, leaf_first, prior)
+                {
+                    return served;
+                }
+                return Served::Miss;
+            }
             if leaf_first {
                 return Served::LeafMiss(None);
             }
@@ -2161,59 +2241,32 @@ impl ReprCache {
             } else {
                 MissCause::Never
             };
-            missed(&mut state, own);
-            on_miss(&mut state);
+            missed(state, own);
+            on_miss(state);
             return Served::Miss;
         };
-        match state.state_of(entry, now) {
-            EntryState::Live => {
-                let Some(answer) = face(entry) else {
-                    if leaf_first {
-                        return Served::LeafMiss(Some(MissCause::Unusable));
-                    }
-                    missed(&mut state, MissCause::Unusable);
-                    on_miss(&mut state);
-                    return Served::Miss;
-                };
-                if leaf_first {
-                    state.counts.leaf_hits += 1;
-                } else {
-                    state.counts.hits += 1;
-                }
-                state.tick += 1;
-                let tick = state.tick;
-                let seq = state.valid_point();
-                let now = state.request_tick;
-                let entry = state.entries.get_mut(key).expect("entry present");
-                if let Some(half_life) = entry.decay_half_life {
-                    entry.decayed_uses = decay(
-                        entry.decayed_uses,
-                        now.saturating_sub(entry.decay_tick),
-                        half_life,
-                    ) + 1.0;
-                    entry.decay_tick = now;
-                }
-                entry.hits += 1;
-                entry.last_used_tick = tick;
-                // Its check just showed no thread in its set was cut up to now, under this
-                // lock, so no cut came in between: the next hit is one comparison.
-                entry.valid_at = seq;
+        match state.decide(entry, now, face, offer, leaf_first) {
+            Decided::Hit(answer) => {
+                let stamp = state.count_hit(leaf_first);
+                state
+                    .entries
+                    .get_mut(key)
+                    .expect("entry present")
+                    .served(stamp);
                 Served::Hit(answer)
             }
-            stale @ (EntryState::Expired | EntryState::Cut) => {
-                let own = match stale {
-                    EntryState::Cut => MissCause::Cut,
-                    _ => MissCause::Expired,
-                };
-                // A leaf entry is never offered for revalidation, so a stale one is removed
-                // whatever it carries: nothing would read it again.
-                let offered = (!leaf_first
-                    && stale == EntryState::Expired
-                    && entry.representation.origin_validator().is_some())
-                .then(|| offer(entry));
+            Decided::Unusable => {
+                if leaf_first {
+                    return Served::LeafMiss(Some(MissCause::Unusable));
+                }
+                missed(state, MissCause::Unusable);
+                on_miss(state);
+                Served::Miss
+            }
+            Decided::Stale(own, offered) => {
                 if !leaf_first {
-                    missed(&mut state, own);
-                    on_miss(&mut state);
+                    missed(state, own);
+                    on_miss(state);
                 }
                 if let Some(offered) = offered {
                     return offered.map_or(Served::Miss, Served::Offer);
@@ -2236,8 +2289,7 @@ impl ReprCache {
     pub fn probe(&self, key: &CacheKey, now: Option<Time>) -> bool {
         let state = self.state.lock().expect("cache lock");
         state
-            .entries
-            .get(key)
+            .slot(key)
             .is_some_and(|entry| state.is_valid(entry, now))
     }
 
@@ -2277,6 +2329,7 @@ impl ReprCache {
             None,
             DepthFacts::ISSUED_NOTHING,
             crate::constraint::NO_ROW,
+            None,
         )
         .is_ok()
     }
@@ -2294,6 +2347,9 @@ impl ReprCache {
     /// `depth` is what the computation recorded about depth ([`DepthFacts`]: δ, ledger
     /// #3792, the depth it ran at and whether it was clean, ledger #4581), and `row` the
     /// constraint-totals row of the endpoint that computed it, which a hit credits.
+    ///
+    /// `filed` is the served identity of the request it answers, when it has one (ledger
+    /// #4911): the entry goes in that identity's bucket of the leaf key's index.
     #[allow(clippy::too_many_arguments)] // the key, the answer, its facts, its race check
     pub(crate) fn store_outcome(
         &self,
@@ -2305,9 +2361,10 @@ impl ReprCache {
         incoming: Option<&Provenance>,
         depth: DepthFacts,
         row: u32,
+        filed: Option<CacheKey>,
     ) -> Result<(), Declined> {
         self.store_marked(
-            (key, None, Vary::default()),
+            (key, filed, None, Vary::default()),
             target,
             representation,
             taken,
@@ -2320,11 +2377,12 @@ impl ReprCache {
 
     /// [`store_outcome`](Self::store_outcome) under the leaf key (ledger #4844): the entry
     /// is marked with `leaf`, so only a leaf lookup for that identity serves it, and the
-    /// store is counted in [`CacheCounts::leaf_stores`].
+    /// store is counted in [`CacheCounts::leaf_stores`]. With `filed`, the base key, in
+    /// that identity's bucket of the leaf key's index (ledger #4911).
     #[allow(clippy::too_many_arguments)] // the key, the answer, its facts, its race check
     pub(crate) fn store_leaf_outcome(
         &self,
-        key: CacheKey,
+        (key, filed): (CacheKey, Option<CacheKey>),
         leaf: LeafIdentity,
         reads: ContextReads,
         target: String,
@@ -2338,6 +2396,7 @@ impl ReprCache {
         self.store_marked(
             (
                 key,
+                filed,
                 Some(leaf),
                 Vary {
                     reads,
@@ -2359,8 +2418,7 @@ impl ReprCache {
     pub(crate) fn leaf_marker(&self, key: &CacheKey) -> Option<ContextReads> {
         let state = self.state.lock().expect("cache lock");
         state
-            .entries
-            .get(key)
+            .slot(key)
             .filter(|entry| entry.vary.marker)
             .map(|entry| entry.vary.reads)
     }
@@ -2368,9 +2426,10 @@ impl ReprCache {
     /// Store the MARKER under the base key `key` naming `reads` (ledger #4855): an entry
     /// that holds no answer, hangs from nothing and is never counted as a store. Its key
     /// names the instance's generation, so a reload leaves it unreachable and it ages out.
+    /// With `filed`, it is the head of the base key's bucket (ledger #4911).
     pub(crate) fn store_leaf_marker(
         &self,
-        key: CacheKey,
+        (key, filed): (CacheKey, bool),
         leaf: LeafIdentity,
         reads: ContextReads,
         target: String,
@@ -2385,6 +2444,7 @@ impl ReprCache {
         self.store_marked(
             (
                 key,
+                filed.then_some(key),
                 Some(leaf),
                 Vary {
                     reads,
@@ -2404,7 +2464,7 @@ impl ReprCache {
     #[allow(clippy::too_many_arguments)] // the key, the answer, its facts, its race check
     fn store_marked(
         &self,
-        (key, leaf, mut vary): (CacheKey, Option<LeafIdentity>, Vary),
+        (key, filed, leaf, mut vary): (CacheKey, Option<CacheKey>, Option<LeafIdentity>, Vary),
         target: String,
         representation: &Representation<Body>,
         taken: CutSnapshot,
@@ -2426,7 +2486,7 @@ impl ReprCache {
         if leaf.is_some()
             && !vary.marker
             && vary.reads.is_empty()
-            && state.entries.get(&key).is_some_and(|e| e.vary.marker)
+            && state.slot(&key).is_some_and(|e| e.vary.marker)
         {
             return Err(Declined::Policy);
         }
@@ -2435,7 +2495,7 @@ impl ReprCache {
         // sets, each having seen no marker, leave one marker naming both, never whichever
         // landed last.
         if vary.marker {
-            if let Some(resident) = state.entries.get(&key).filter(|e| e.vary.marker) {
+            if let Some(resident) = state.slot(&key).filter(|e| e.vary.marker) {
                 vary.reads = vary.reads.union(resident.vary.reads);
             }
         }
@@ -2502,14 +2562,13 @@ impl ReprCache {
         // The contest (ledger #2687): when this candidate would displace a resident, the
         // policy may keep the residents instead. A replacement displaces only its own
         // key's entry, so it is not asked.
-        if !state.entries.contains_key(&key) {
+        if state.slot(&key).is_none() {
             let bound = self.policy.capacity();
-            let over = state.entries.len() >= bound.max_entries
+            let over = state.slot_count() >= bound.max_entries
                 || state.bytes.saturating_add(candidate.bytes) > bound.max_bytes;
             if over || self.policy.partitioned() {
                 let resident: Vec<EntryFacts<'_>> = state
-                    .entries
-                    .iter()
+                    .slots()
                     .map(|(key, slot)| slot.facts(key.request, state.request_tick))
                     .collect();
                 if !self.policy.contest(&candidate, &resident) {
@@ -2543,7 +2602,7 @@ impl ReprCache {
         // An answer supersedes a failure cached under the same key (ledger #2657).
         state.failures.remove(&key);
         state.evicted_keys.remove(&key);
-        if let Some(replaced) = state.entries.insert(key, entry) {
+        if let Some(replaced) = state.insert_slot(key, filed, entry) {
             state.bytes = state.bytes.saturating_sub(replaced.bytes());
         }
         state.bytes = state.bytes.saturating_add(bytes);
@@ -2768,14 +2827,32 @@ impl ReprCache {
 
     /// The number of entries currently held.
     pub fn len(&self) -> usize {
-        self.state.lock().expect("cache lock").entries.len()
+        self.state.lock().expect("cache lock").slot_count()
+    }
+
+    /// Test only (ledger #4911): entries in the map, buckets of the index, keys filed in
+    /// them, and keys found in both places (never more than zero).
+    #[cfg(test)]
+    pub(crate) fn index_census(&self) -> (usize, usize, usize, usize) {
+        let state = self.state.lock().expect("cache lock");
+        let both = state
+            .placed
+            .keys()
+            .filter(|key| state.entries.contains_key(key))
+            .count();
+        (
+            state.entries.len(),
+            state.index.len(),
+            state.placed.len(),
+            both,
+        )
     }
 
     /// The scope fingerprints of the entries currently held — what the kernel's
     /// memory of rendered chains may keep (`Kernel::scope_names`).
     pub(crate) fn resident_scopes(&self) -> std::collections::HashSet<u64> {
         let state = self.state.lock().expect("cache lock");
-        state.entries.keys().map(|key| key.scope).collect()
+        state.slots().map(|(key, _)| key.scope).collect()
     }
 
     /// Whether the cache is empty.
@@ -2848,8 +2925,7 @@ impl ReprCache {
     pub fn rows_at(&self, now: Option<Time>) -> Vec<CacheRow> {
         let state = self.state.lock().expect("cache lock");
         state
-            .entries
-            .iter()
+            .slots()
             .map(|(key, entry)| CacheRow {
                 target: entry.target.clone(),
                 media_type: entry.representation.repr_type.media_type.clone(),
@@ -2870,8 +2946,7 @@ impl ReprCache {
     pub(crate) fn edges_at(&self, now: Option<Time>) -> Vec<EntryEdges> {
         let state = self.state.lock().expect("cache lock");
         state
-            .entries
-            .iter()
+            .slots()
             .map(|(key, entry)| EntryEdges {
                 key: *key,
                 row: CacheRow {
@@ -2926,9 +3001,8 @@ impl ReprCache {
     pub fn rows(&self) -> Vec<(String, String, usize, usize)> {
         let state = self.state.lock().expect("cache lock");
         state
-            .entries
-            .values()
-            .map(|entry| {
+            .slots()
+            .map(|(_, entry)| {
                 (
                     entry.target.clone(),
                     entry.representation.repr_type.media_type.clone(),
@@ -2960,7 +3034,7 @@ impl ReprCache {
         }
         let bound = self.policy.capacity();
         let partitioned = self.policy.partitioned();
-        let over = state.entries.len() > bound.max_entries || state.bytes > bound.max_bytes;
+        let over = state.slot_count() > bound.max_entries || state.bytes > bound.max_bytes;
         if !over && !partitioned {
             return;
         }
@@ -2969,9 +3043,9 @@ impl ReprCache {
         // in map iteration order and shrink in lockstep, preserving the first-in-slice
         // tie rule and any custom dependence on order.
         let (mut keys, mut facts): (Vec<_>, Vec<_>) = if over {
-            let mut keys = Vec::with_capacity(state.entries.len());
-            let mut facts = Vec::with_capacity(state.entries.len());
-            for (key, slot) in &state.entries {
+            let mut keys = Vec::with_capacity(state.slot_count());
+            let mut facts = Vec::with_capacity(state.slot_count());
+            for (key, slot) in state.slots() {
                 keys.push(key);
                 facts.push(slot.facts(key.request, state.request_tick));
             }
@@ -2980,14 +3054,13 @@ impl ReprCache {
             // Custom partition checks may need the whole resident view even below
             // the aggregate bound. Defer the keys until there is something to evict.
             let facts: Vec<_> = state
-                .entries
-                .iter()
+                .slots()
                 .map(|(key, slot)| slot.facts(key.request, state.request_tick))
                 .collect();
             if !self.policy.over_partition(&facts) {
                 return;
             }
-            (state.entries.keys().collect(), facts)
+            (state.slots().map(|(key, _)| key).collect(), facts)
         };
         let Some(index) = self.policy.victim(&facts) else {
             return;
@@ -3025,7 +3098,7 @@ impl ReprCache {
         // before a policy stopped) in the same order as the legacy loop.
         state.bytes = bytes;
         for key in std::iter::once(first).chain(more) {
-            state.entries.remove(&key);
+            state.remove_slot(&key);
             state.evictions = state.evictions.saturating_add(1);
             if state.evicted_keys.len() >= EVICTED_KEYS {
                 state.evicted_keys.clear();
@@ -3039,14 +3112,19 @@ impl ReprCache {
         let bound = self.policy.capacity();
         let partitioned = self.policy.partitioned();
         loop {
-            let over = state.entries.len() > bound.max_entries || state.bytes > bound.max_bytes;
+            let over = state.slot_count() > bound.max_entries || state.bytes > bound.max_bytes;
             if !over && !partitioned {
                 return;
             }
-            let keys: Vec<_> = state.entries.keys().copied().collect();
+            let keys: Vec<_> = state.slots().map(|(key, _)| *key).collect();
             let facts: Vec<_> = keys
                 .iter()
-                .map(|key| state.entries[key].facts(key.request, state.request_tick))
+                .map(|key| {
+                    state
+                        .slot(key)
+                        .expect("resident")
+                        .facts(key.request, state.request_tick)
+                })
                 .collect();
             if !over && !self.policy.over_partition(&facts) {
                 return;
@@ -3057,7 +3135,7 @@ impl ReprCache {
             let Some(key) = keys.get(index).copied() else {
                 return;
             };
-            match state.entries.remove(&key) {
+            match state.remove_slot(&key) {
                 Some(evicted) => {
                     state.bytes = state.bytes.saturating_sub(evicted.bytes());
                     state.evictions = state.evictions.saturating_add(1);
@@ -3165,6 +3243,49 @@ pub(crate) struct Dependent<'a> {
 }
 
 impl CacheState {
+    /// Judge `entry` for a lookup without changing anything (ledger #4911): live and
+    /// answered, live and unusable, or stale (a leaf lookup never offers).
+    fn decide<T>(
+        &self,
+        entry: &Slot,
+        now: Option<Time>,
+        face: impl FnOnce(&Slot) -> Option<T>,
+        offer: impl FnOnce(&Slot) -> Option<Arc<Offer>>,
+        leaf_first: bool,
+    ) -> Decided<T> {
+        match self.state_of(entry, now) {
+            EntryState::Live => match face(entry) {
+                Some(answer) => Decided::Hit(answer),
+                None => Decided::Unusable,
+            },
+            stale @ (EntryState::Expired | EntryState::Cut) => {
+                let own = match stale {
+                    EntryState::Cut => MissCause::Cut,
+                    _ => MissCause::Expired,
+                };
+                // A leaf entry is never offered for revalidation, so a stale one is removed
+                // whatever it carries: nothing would read it again.
+                let offered = (!leaf_first
+                    && stale == EntryState::Expired
+                    && entry.representation.origin_validator().is_some())
+                .then(|| offer(entry));
+                Decided::Stale(own, offered)
+            }
+        }
+    }
+
+    /// Count a hit (a leaf hit for a leaf lookup) and advance the tick: what the entry served
+    /// is stamped with ([`Slot::served`]).
+    fn count_hit(&mut self, leaf: bool) -> (u64, u64, u64) {
+        if leaf {
+            self.counts.leaf_hits += 1;
+        } else {
+            self.counts.hits += 1;
+        }
+        self.tick += 1;
+        (self.tick, self.valid_point(), self.request_tick)
+    }
+
     /// Record a cut of `thread` as the next sequence and log it; returns the sequence,
     /// the thread's handle, and the sequence of its previous cut (`0` if none is tracked).
     /// The sequence an entry stored or re-checked now is valid at: the cut counter, or with
@@ -3217,8 +3338,7 @@ impl CacheState {
         let Some(thread) = thread else {
             return Vec::new();
         };
-        self.entries
-            .iter()
+        self.slots()
             .filter(|(_, entry)| entry.representation.thread_set().contains_id(thread.id()))
             .map(|(key, entry)| Dependent {
                 target: &entry.target,
@@ -3322,7 +3442,7 @@ impl CacheState {
             return;
         }
         self.shadow_dependents(thread, Some(seq));
-        for entry in self.entries.values() {
+        for (_, entry) in self.slots() {
             self.cut_since_stored(
                 entry.representation.thread_set(),
                 entry.cone.as_ref(),
@@ -3351,9 +3471,8 @@ impl CacheState {
         };
         let what = if cut.is_some() { "cut" } else { "dependents" };
         let rows = self
-            .entries
-            .values()
-            .map(|e| (&e.target, e.representation.thread_set(), e.cone.as_ref()))
+            .slots()
+            .map(|(_, e)| (&e.target, e.representation.thread_set(), e.cone.as_ref()))
             .chain(
                 self.failures
                     .values()
@@ -3473,6 +3592,11 @@ impl CacheState {
     }
 }
 
+#[path = "cache_index.rs"]
+mod index;
+use index::Bucket;
+pub(crate) use index::Indexed;
+
 #[cfg(test)]
 #[path = "cache_workloads.rs"]
 mod workloads;
@@ -3584,11 +3708,15 @@ mod tests {
     fn a_marker_stored_over_a_marker_names_both_sets() {
         // Two first runs of one leaf, one reading the clock and one the grant, each saw no
         // marker and stores its own: the marker only grows, so the second names both
-        // (ledger #4855), whichever order they land in.
-        for (first, second) in [
+        // (ledger #4855), whichever order they land in. Filed in the leaf key's index, it is
+        // ONE bucket's head (ledger #4911).
+        for ((first, second), filed) in [
             (ContextReads::TEMPORAL, ContextReads::GRANT),
             (ContextReads::GRANT, ContextReads::TEMPORAL),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|order| [(order, false), (order, true)])
+        {
             let cache = ReprCache::default();
             let identity = LeafIdentity {
                 endpoint: Arc::from("leaf"),
@@ -3600,7 +3728,7 @@ mod tests {
             for reads in [first, second] {
                 cache
                     .store_leaf_marker(
-                        base,
+                        (base, filed),
                         identity.clone(),
                         reads,
                         "urn:test:1".into(),
@@ -3615,13 +3743,115 @@ mod tests {
             );
             // A smaller set stored later never shrinks it.
             cache
-                .store_leaf_marker(base, identity, first, "urn:test:1".into(), cache.snapshot())
+                .store_leaf_marker(
+                    (base, filed),
+                    identity,
+                    first,
+                    "urn:test:1".into(),
+                    cache.snapshot(),
+                )
                 .expect("stored");
             assert_eq!(
                 cache.leaf_marker(&base),
                 Some(ContextReads::TEMPORAL.union(ContextReads::GRANT))
             );
+            let state = cache.state.lock().unwrap();
+            assert_eq!(state.slot_count(), 1, "one marker");
+            if filed {
+                assert!(state.entries.is_empty());
+                assert_eq!(state.index.len(), 1, "one bucket");
+                let head = state.index[&base]
+                    .head
+                    .as_ref()
+                    .expect("the marker heads it");
+                assert!(head.vary.marker);
+                assert_eq!(
+                    head.vary.reads,
+                    ContextReads::TEMPORAL.union(ContextReads::GRANT)
+                );
+            } else {
+                assert!(state.index.is_empty() && state.placed.is_empty());
+            }
         }
+    }
+
+    #[test]
+    fn no_leaf_entry_is_reached_from_a_bucket_of_another_identity() {
+        // Ledger #4911: a leaf answer and a secondary entry are filed only in their own
+        // identity's bucket and served only to a lookup for that identity; a lookup for
+        // another identity (another base key, or the same base key with another tag) misses.
+        let cache = ReprCache::default();
+        let id = |token| LeafIdentity {
+            endpoint: Arc::from("leaf"),
+            token,
+            generation: 0,
+        };
+        let (b1, b2, chain) = (
+            key(1).in_scope(111),
+            key(1).in_scope(222),
+            key(1).in_scope(333),
+        );
+        let varied = key(1).in_scope(444);
+        let store = |key: CacheKey, base: CacheKey, reads| {
+            cache
+                .store_leaf_outcome(
+                    (key, Some(base)),
+                    id(1),
+                    reads,
+                    "urn:test:1".into(),
+                    &repr(4).into_body(),
+                    cache.snapshot(),
+                    None,
+                    None,
+                    crate::constraint::NO_ROW,
+                )
+                .expect("stored");
+        };
+        store(b1, b1, ContextReads::NONE);
+        let lookup =
+            |base: &CacheKey, identity: &LeafIdentity, vary: &dyn Fn(ContextReads) -> CacheKey| {
+                match cache.get_indexed(
+                    (base, identity, vary),
+                    &chain,
+                    None,
+                    true,
+                    None,
+                    &mut Miss::default(),
+                    Admit::ANYWHERE,
+                ) {
+                    Indexed::Leaf(..) => "leaf",
+                    Indexed::Chain(..) => "chain",
+                    Indexed::Miss => "miss",
+                }
+            };
+        let none = |_| unreachable!("no marker");
+        assert_eq!(lookup(&b1, &id(1), &none), "leaf");
+        assert_eq!(lookup(&b2, &id(2), &none), "miss");
+        assert_eq!(lookup(&b1, &id(2), &none), "miss", "the tag is checked too");
+        // A marker and its secondary entry: the same.
+        cache
+            .store_leaf_marker(
+                (b2, true),
+                id(2),
+                ContextReads::TEMPORAL,
+                "urn:test:1".into(),
+                cache.snapshot(),
+            )
+            .expect("stored");
+        store(varied, b2, ContextReads::TEMPORAL);
+        let to_varied = |_| varied;
+        assert_eq!(
+            lookup(&b2, &id(1), &to_varied),
+            "miss",
+            "filed under identity 1's tag"
+        );
+        let state = cache.state.lock().unwrap();
+        assert_eq!(state.index.len(), 2);
+        assert!(state.index[&b1].get(&varied).is_none());
+        assert!(state.index[&b2].get(&varied).is_some());
+        drop(state);
+        // Neither base key's entry is in the other's bucket, and none is in the map.
+        assert_eq!(cache.index_census(), (0, 2, 3, 0));
     }
 
     fn key(n: u8) -> CacheKey {
@@ -3697,6 +3927,7 @@ mod tests {
                 Some(&up),
                 DepthFacts::ISSUED_NOTHING,
                 crate::constraint::NO_ROW,
+                None,
             )
             .unwrap();
         for buffer in [false, true] {
@@ -3902,6 +4133,7 @@ mod tests {
                     None,
                     depth,
                     crate::constraint::NO_ROW,
+                    None,
                 )
                 .unwrap();
         };

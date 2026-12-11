@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Leaf key: one probe per lookup, through an index by served identity** (ledger #4911,
+  design `docs/design/leaf-cache-across-arrangements.md`, "One probe per lookup"). Only with
+  `Kernel::with_leaf_key(true)`; off, no index is built and nothing changes. The cache keeps
+  one bucket per served identity (the leaf key's base key). It holds the leaf answer or the
+  marker as its head, the secondary entries, and the composite entries of requests with that
+  identity, matched by their exact key. A lookup makes one probe for the bucket instead of one
+  for the leaf key, one for a marker's secondary key and one for the chain's key. A chain key
+  stored by a first sighting costs the map's probe once, and its first hit files it in the
+  bucket. Answers, counts, cuts, eviction, the race check and the policy are unchanged: a
+  differential test compares every answer and count with the two-probe lookup over request
+  streams. One fix comes with it: a lookup through a marker advanced the request tick once,
+  not twice. No public signature changes. **Upgrade:** nothing to do; nothing persisted
+  changes (the cache is in memory).
+
 ## 0.5.13
 
 ### Added

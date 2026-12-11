@@ -55,7 +55,9 @@ grammar bindings. Then:
   computes the values of M's members for this request (both are known after resolution and before the
   endpoint runs: `scope.temporal()`, and `grant_at(target, asked, answering)` with the confinement check
   that dispatch already makes) and probes the secondary key. Nothing found there is a miss, and the
-  request takes the chain's key as today.
+  request takes the chain's key as today. As built since ledger #4911, the base key, the secondary key and the
+  chain's key are read from one bucket of the leaf key's index, reached by one probe, and the marker is
+  the bucket's head (the leaf note's "One probe per lookup").
 - **The marker only grows.** If a later run of the same identity reads a set R′ ≠ M, the marker becomes
   M ∪ R′, and the new answer is stored under R′. An entry stored under a set other than the marker's is
   never found again (the set is part of its key) and ages out. So an answer is served only to a request
@@ -100,8 +102,8 @@ terms, that is a vocabulary change: regenerate the context, publish the vocab cr
    and one for a leaf that reads its grant.
 
 **Order.** After ledger #4854, which makes the identity cheap, so each change is measured on its own.
-The one-probe index (a bucket per served identity) would make the marker the bucket's head; it stays a
-separate decision.
+The one-probe index (a bucket per served identity) makes the marker the bucket's head. It was built
+afterwards, as ledger #4911.
 
 **Upgrade from older versions.** Nothing persisted changes: the cache is in memory. Additive, behind the
 existing switch: a patch release, plus the vocab release if the readout adds terms.

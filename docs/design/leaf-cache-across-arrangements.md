@@ -201,12 +201,13 @@ that does not reach it.
     corridor builds afresh for each request, under a stable name, never returns, and the
     chain's key, keyed by names, still hits for it where an instance key never would. The
     cost is one computation per instance: sharing starts at its second sighting.
-- **Lookup.** Resolve first, then the leaf key, then the chain's key. The two lookups
-  count the request once (one leaf hit, one hit, or one miss by one cause), register its
-  miss once and advance the request tick once (`cache::Pass`). The leaf lookup counts only
-  its hit; the chain's-key lookup counts the rest, by the leaf entry's cause when there was
-  one. A stale leaf entry is removed on that miss: a leaf entry is never offered for
-  revalidation, so nothing would read it again.
+- **Lookup.** Resolve first, then the leaf key, then the chain's key. Since ledger #4911 both
+  are answered from one bucket of an index keyed by the leaf key's base key, reached by one
+  probe ("One probe per lookup" below). The request is counted once (one leaf hit, one hit,
+  or one miss by one cause), registers its miss once and advances the request tick once. The
+  leaf key's part counts only its hit; the chain key's part counts the rest, by the leaf
+  entry's cause when there was one. A stale leaf entry is removed on that miss: a leaf entry is
+  never offered for revalidation, so nothing would read it again.
 - **Identity.** A token per endpoint INSTANCE, assigned by the kernel from a counter and
   never reused, held in a registry keyed by the instance's address with a `Weak` that
   reserves it (the floor memo's pattern), bounded at 4,096 instances with a sweep of dead
@@ -375,3 +376,43 @@ Built as [context-reads.md](context-reads.md) designs it, behind the same switch
   deploy needed). A traced leaf step carries `LEAF_VARIES_NOTE` (`leaf-varies`) beside `leaf`.
 - `tests/leaf_key.rs` holds the design's tests, including one that fails when a public method of
   `Invocation` is missing from the table above.
+
+### One probe per lookup (ledger #4911)
+
+Behind the same switch; off, no index is built and no entry is filed in one.
+
+- The cache keeps an index beside its map (`cache_index.rs`): one BUCKET per served identity,
+  keyed by the leaf key's base key. The bucket's HEAD is the entry under the base key: the leaf
+  answer of a run that read nothing, or the marker. Beside it are the secondary entries and the
+  composite (chain-key) entries of requests with this identity. All of these keys share the base
+  key's request and capability, so the bucket matches them by their scope, which is already a
+  hash: a probe inside a bucket costs a few nanoseconds, not a SipHash of the whole key.
+- A request with a served identity makes ONE probe of the index. Inside the bucket it reads the
+  head. If the head is a marker, it reads the secondary key for this request's values. Then it
+  reads its chain key. Each entry is judged exactly as the map's lookup judges it (`decide`): the
+  same tag, provenance and depth checks, the same counts, the same eviction of a stale entry, and
+  the same offer of one expired by time only.
+- Every store from a request with a served identity is filed in its bucket: the leaf answer, the
+  marker, a secondary answer, and the composite answer of a run that reached out. A request with
+  no served identity (a first sighting, a forwarder, an instance only its resolution holds, any
+  ineligible request) stores in the map as before. A chain key the bucket does not hold (stored
+  by a first sighting, or filed for another identity) costs a second probe, of the map, as
+  before. A hit there files the entry in this request's bucket, so the next lookup finds it in
+  one probe. Moving it changes nothing a lookup by key sees.
+- Every entry keeps its full key. `placed` maps each filed key to its bucket, so the public faces
+  (`get`, `probe`), a request with no served identity, the readouts, cuts, eviction, the race
+  check and the policy all see the same entries as before. An entry is in the map or in one
+  bucket, never both. Removing a bucket's last entry removes the bucket.
+- A leaf entry (head or secondary) is filed only in its own identity's bucket and served only
+  under its tag. A composite entry is keyed by its chain, as it always was. It is filed in the
+  bucket of the identity that last stored or hit it, and it is served to any request with its
+  chain key, as before.
+- The marker still only grows, under the cache lock: a marker stored over the bucket's head
+  names the union of both sets.
+- The two-probe lookup this replaced stays behind a test-only switch
+  (`Kernel::with_two_probe_leaf_lookup`). A differential test runs request streams through both
+  and compares every answer, the counts and the entry count after each step. The streams include
+  cuts, reloads, expiry, offers, eviction, markers and grants.
+- One change from the two-probe path: a lookup through a marker advanced the request tick twice
+  there, against the rule that a request advances it once. The index advances it once. The
+  request tick is not a count. Only a decaying policy reads it, as the age of an entry's uses.
