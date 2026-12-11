@@ -6325,9 +6325,11 @@ impl Kernel {
         // grant (ledger #3769). Tracked only when the host declared grants, so the hot
         // path is the walk it always was.
         let mut confined_hit = false;
-        let (resolution, mut missed) = if crate::stream::is_stream(request.target.as_str()) {
+        let (resolution, mut missed, reached) = if crate::stream::is_stream(request.target.as_str())
+        {
             (
                 Ok(self.streams.resolve(&request, &Scope::empty())),
+                Vec::new(),
                 Vec::new(),
             )
         } else {
@@ -6340,7 +6342,8 @@ impl Kernel {
                 confined_hit = confined;
                 resolution
             };
-            (resolution, record.finish())
+            let (missed, reached) = record.finish();
+            (resolution, missed, reached)
         };
         // The endpoint the space answered with, before the kernel wraps it: the identity a
         // grant is checked against (ledger #3769, round 3). Only when grants exist.
@@ -6580,6 +6583,18 @@ impl Kernel {
                 hop,
                 &scope,
             );
+            // ★ And the dependencies a miss records (ledger #4795): the threads of every
+            // changeable space the walk reached. A miss of this name walks the same spaces
+            // and records each one it falls through; here the walk hit, so each space
+            // noted its thread on the way out (`dynamic::MissRecord`), whatever endpoint
+            // type a space further out decorated the hit with. Without them the catcher's
+            // answer would lack a thread a miss's answer carries, and
+            // `Representation::threads`, `urn:kernel:explain` and `urn:kernel:dependents`
+            // would tell the refusal from a miss. They are also what a cut must reach: a
+            // swap that unbinds the hidden door drops the cached "not there" too.
+            if let Some(failed) = failed.as_deref_mut() {
+                failed.threads.extend(reached);
+            }
             return Err(Error::Unresolved(target.clone()));
         }
         // What the cache-status probe will prefill this name with, so it keys the next
