@@ -48,7 +48,10 @@ fn record(version: u32, scopes: &[&str]) -> String {
         "<{ROLE}:version:{version}> a ik:RoleTemplate ;\n    ik:templateOf <{ROLE}> ;\n    ik:templateVersion {version} ;\n"
     );
     if version > 1 {
-        out.push_str(&format!("    ik:supersedes <{ROLE}:version:{}> ;\n", version - 1));
+        out.push_str(&format!(
+            "    ik:supersedes <{ROLE}:version:{}> ;\n",
+            version - 1
+        ));
     }
     for scope in sorted {
         out.push_str(&format!("    ik:scope <{scope}> ;\n"));
