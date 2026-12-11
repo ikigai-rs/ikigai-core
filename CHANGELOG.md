@@ -36,8 +36,6 @@
   edits), the cost per probed lookup fell from about +150 ns to about +50 ns. This is a
   patch-level change. **Upgrade:** nothing to do; the cache is in memory.
 
-## 0.5.11
-
 ### Added
 
 - **Leaf key: the pinned-clock and grant reads are recorded, and an answer varies on what its
@@ -51,6 +49,10 @@
   shows `varies` and marker rows; traces carry `LEAF_VARIES_NOTE`. The Turtle face adds
   `ik:variesOnClock`, `ik:variesOnGrant` and `ik:leafMarker`: the JSON-LD context is
   regenerated and needs a vocab publish and a `/ns` deploy. Nothing persisted changes.
+
+## 0.5.11
+
+### Added
 
 - **An opt-in leaf key: an answer computed without a sub-request is shared across scopes and
   survives a route cut** (ledger #4844, design `docs/design/leaf-cache-across-arrangements.md`).

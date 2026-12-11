@@ -2404,7 +2404,7 @@ impl ReprCache {
     #[allow(clippy::too_many_arguments)] // the key, the answer, its facts, its race check
     fn store_marked(
         &self,
-        (key, leaf, vary): (CacheKey, Option<LeafIdentity>, Vary),
+        (key, leaf, mut vary): (CacheKey, Option<LeafIdentity>, Vary),
         target: String,
         representation: &Representation<Body>,
         taken: CutSnapshot,
@@ -2429,6 +2429,15 @@ impl ReprCache {
             && state.entries.get(&key).is_some_and(|e| e.vary.marker)
         {
             return Err(Declined::Policy);
+        }
+        // The marker only grows (ledger #4855): a marker stored over a resident one names
+        // the union of both sets, taken under this lock. Two first runs that read different
+        // sets, each having seen no marker, leave one marker naming both, never whichever
+        // landed last.
+        if vary.marker {
+            if let Some(resident) = state.entries.get(&key).filter(|e| e.vary.marker) {
+                vary.reads = vary.reads.union(resident.vary.reads);
+            }
         }
 
         // ★ THE RACE CHECK. The representation was built from state observed before
@@ -3569,6 +3578,50 @@ mod tests {
             .as_ref()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn a_marker_stored_over_a_marker_names_both_sets() {
+        // Two first runs of one leaf, one reading the clock and one the grant, each saw no
+        // marker and stores its own: the marker only grows, so the second names both
+        // (ledger #4855), whichever order they land in.
+        for (first, second) in [
+            (ContextReads::TEMPORAL, ContextReads::GRANT),
+            (ContextReads::GRANT, ContextReads::TEMPORAL),
+        ] {
+            let cache = ReprCache::default();
+            let identity = LeafIdentity {
+                endpoint: Arc::from("leaf"),
+                token: 1,
+                generation: 0,
+            };
+            let base = key(1);
+            assert_eq!(cache.leaf_marker(&base), None);
+            for reads in [first, second] {
+                cache
+                    .store_leaf_marker(
+                        base,
+                        identity.clone(),
+                        reads,
+                        "urn:test:1".into(),
+                        cache.snapshot(),
+                    )
+                    .expect("stored");
+            }
+            assert_eq!(
+                cache.leaf_marker(&base),
+                Some(ContextReads::TEMPORAL.union(ContextReads::GRANT)),
+                "{first} then {second}"
+            );
+            // A smaller set stored later never shrinks it.
+            cache
+                .store_leaf_marker(base, identity, first, "urn:test:1".into(), cache.snapshot())
+                .expect("stored");
+            assert_eq!(
+                cache.leaf_marker(&base),
+                Some(ContextReads::TEMPORAL.union(ContextReads::GRANT))
+            );
+        }
     }
 
     fn key(n: u8) -> CacheKey {

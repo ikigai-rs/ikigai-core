@@ -1087,8 +1087,91 @@ fn a_pinned_clock_leaf_is_served_only_under_its_own_corridor() {
     let cache = readout(&kernel, "cache", &[]);
     assert!(cache.contains("marker clock"), "{cache}");
     assert!(cache.contains("varies clock"), "{cache}");
-    let graph = readout(&kernel, "cache", &[("format", "turtle")]);
-    let _ = graph;
+    let graph = readout(&kernel, "cache", &[("as", "text/turtle")]);
+    assert!(graph.contains("ik:variesOnClock true"), "{graph}");
+    assert!(graph.contains("ik:leafMarker true"), "{graph}");
+    assert!(
+        !graph.contains("ik:variesOnGrant"),
+        "it never read its grant: {graph}"
+    );
+    // The marker's own block names the set it marks.
+    let marker = graph
+        .split("\n\n")
+        .find(|block| block.contains("ik:leafMarker true"))
+        .expect("a marker block");
+    assert!(marker.contains("ik:variesOnClock true"), "{marker}");
+}
+
+/// Reads its corridor through ONE setter only, so each setter of `Temporal` is tested on
+/// its own: a missing one would share an answer across corridors that read the clock.
+fn one_setter(kernel_runs: &Arc<AtomicUsize>, read: fn(&Invocation<'_>) -> String) -> Kernel {
+    let runs = Arc::clone(kernel_runs);
+    Kernel::new(Arc::new(EndpointSpace::new().bind(
+        Exact::new("urn:clock"),
+        FnEndpoint::new("clock", move |inv| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Ok(text(read(inv)).cacheable())
+        }),
+    )))
+    .with_clock(Arc::new(FixedClock::at(2_000)))
+    .with_leaf_key(true)
+}
+
+#[test]
+fn a_leaf_that_reads_only_clock_pinned_varies_across_corridors() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let kernel = one_setter(&runs, |inv| {
+        if inv.clock_pinned() { "pinned" } else { "live" }.to_string()
+    });
+    first_sight(&kernel, "urn:clock");
+    runs.store(0, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert_eq!(
+            read_in(&kernel, "urn:clock", as_of("urn:ctx:time:a", 1_000)),
+            "pinned"
+        );
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "served again under A");
+    // Another corridor, same answer text: computed again, never A's entry.
+    assert_eq!(
+        read_in(&kernel, "urn:clock", as_of("urn:ctx:time:b", 1_000)),
+        "pinned"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "never A's entry under B");
+    assert_eq!(read(&kernel, "urn:clock"), "live");
+    assert_eq!(runs.load(Ordering::SeqCst), 3, "never a pinned entry live");
+    let cache = readout(&kernel, "cache", &[]);
+    assert!(cache.contains("marker clock"), "{cache}");
+}
+
+#[test]
+fn a_leaf_that_reads_only_now_in_a_fixed_corridor_varies_across_corridors() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let kernel = one_setter(&runs, |inv| {
+        inv.now().map_or(0, |t| t.as_millis()).to_string()
+    });
+    first_sight(&kernel, "urn:clock");
+    runs.store(0, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert_eq!(
+            read_in(&kernel, "urn:clock", as_of("urn:ctx:time:a", 1_000)),
+            "1000"
+        );
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "served again under A");
+    // The same instant in another corridor, and another instant in A: never A's entry.
+    assert_eq!(
+        read_in(&kernel, "urn:clock", as_of("urn:ctx:time:b", 1_000)),
+        "1000"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "never A's entry under B");
+    assert_eq!(
+        read_in(&kernel, "urn:clock", as_of("urn:ctx:time:a", 3_000)),
+        "3000"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 3, "never A at 1000 at 3000");
+    let cache = readout(&kernel, "cache", &[]);
+    assert!(cache.contains("marker clock"), "{cache}");
 }
 
 /// Reads its grant and counts its runs.
@@ -1145,6 +1228,18 @@ fn a_grant_reading_leaf_is_shared_between_equal_grants_and_never_after_a_confine
     assert_eq!(runs.load(Ordering::SeqCst), 2);
     assert_eq!(read(&kernel, "urn:who:x"), "granted");
     assert_eq!(runs.load(Ordering::SeqCst), 2);
+    // The cache's Turtle face: the entries vary on the grant, and the marker names it.
+    let graph = readout(&kernel, "cache", &[("as", "text/turtle")]);
+    assert!(graph.contains("ik:variesOnGrant true"), "{graph}");
+    assert!(
+        !graph.contains("ik:variesOnClock"),
+        "it never read the clock: {graph}"
+    );
+    let marker = graph
+        .split("\n\n")
+        .find(|block| block.contains("ik:leafMarker true"))
+        .expect("a marker block");
+    assert!(marker.contains("ik:variesOnGrant true"), "{marker}");
 }
 
 #[test]
