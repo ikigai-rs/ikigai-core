@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **The pinned clock and the grant as kernel resources** (ledger #4856, design
+  `docs/design/context-reads.md`, "The facts as resources"). `urn:kernel:clock` answers the
+  innermost temporal corridor of the chain it is asked in (name, pinned instant, `fixed` or
+  `ticking`), or `live`; it is keyed by the chain and cached only under a fixed corridor.
+  `urn:kernel:grant` answers the grant of the endpoint that issued the request, or "no grant"; it
+  is cached under a key that includes the grant's prefix and capability, so two issuers with
+  different grants never share an answer. Both have a text and a Turtle face, take no argument
+  naming an endpoint, and appear in the catalog. The Turtle faces add `ik:ClockReading`,
+  `ik:clockKind`, `ik:corridor`, `ik:pinnedMillis`, `ik:GrantReading` and `ik:granted`: the
+  JSON-LD context is regenerated and needs a vocab publish and a `/ns` deploy. Nothing
+  persisted changes.
+
 ## 0.5.13
 
 ### Added
