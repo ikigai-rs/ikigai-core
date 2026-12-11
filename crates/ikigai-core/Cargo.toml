@@ -58,7 +58,7 @@ oxrdf = { workspace = true, optional = true }
 # nothing for an RDF parser. `build` and `Registry` need no parser and are always on.
 # ⚠ The tests behind this feature run only in a job that enables it: CI's
 # `features: "*"` (--all-features) is that job.
-declare = ["dep:oxttl", "dep:oxrdf", "dep:getrandom"]
+declare = ["dep:oxttl", "dep:oxrdf", "dep:getrandom", "dep:getrandom04"]
 # Test support (ledger #4681): with the variable `IKIGAI_CONE_SHADOW` set, every cache in
 # the process decides validity by the cone AND by today's path, and a disagreement fails the
 # test that met it. Inert without the variable, so `--all-features` runs are unchanged.
@@ -79,6 +79,8 @@ futures-channel = { version = "0.3", default-features = false, features = ["allo
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # Only under `declare`, only in the browser: see oxttl/oxrdf above.
 getrandom = { version = "0.3.4", features = ["wasm_js"], optional = true }
+# oxrdf 0.3.6 also reaches getrandom 0.4 through rand 0.10.
+getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"], optional = true }
 
 [dev-dependencies]
 # This crate with the `testkit` feature, so its own tests, unit and integration and doc,
