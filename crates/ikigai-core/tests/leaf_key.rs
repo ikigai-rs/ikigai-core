@@ -1006,7 +1006,7 @@ fn grant_kernel(on: bool) -> Kernel {
 }
 
 #[test]
-fn reading_the_grant_is_chain_context_so_the_run_is_not_a_leaf() {
+fn a_confined_read_is_never_served_the_roots_grant() {
     for on in [false, true] {
         let kernel = grant_kernel(on);
         first_sight(&kernel, "urn:who:x");
@@ -1016,8 +1016,279 @@ fn reading_the_grant_is_chain_context_so_the_run_is_not_a_leaf() {
             "none",
             "switch {on}: a confined read was served the root's grant"
         );
-        assert_eq!(kernel.cache_counts().leaf_stores, 0);
+        // The root's answer is still the root's.
+        assert_eq!(read(&kernel, "urn:who:x"), "granted");
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Context reads, recorded (ledger #4855, docs/design/context-reads.md).
+
+#[test]
+fn a_leaf_that_reads_nothing_is_shared_across_corridors_and_live() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind(Exact::new("urn:plain"), counted("plain", "v", &runs)),
+    ))
+    .with_clock(Arc::new(FixedClock::at(2_000)))
+    .with_leaf_key(true);
+    first_sight(&kernel, "urn:plain");
+    runs.store(0, Ordering::SeqCst);
+    assert_eq!(
+        read_in(&kernel, "urn:plain", as_of("urn:ctx:time:a", 1_000)),
+        "v"
+    );
+    assert_eq!(
+        read_in(&kernel, "urn:plain", as_of("urn:ctx:time:b", 3_000)),
+        "v"
+    );
+    assert_eq!(read(&kernel, "urn:plain"), "v");
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "one evaluation");
+}
+
+#[test]
+fn a_pinned_clock_leaf_is_served_only_under_its_own_corridor() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind(Exact::new("urn:stamp"), stamp(&runs)),
+    ))
+    .with_clock(Arc::new(FixedClock::at(2_000)))
+    .with_leaf_key(true);
+    first_sight(&kernel, "urn:stamp");
+    runs.store(0, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert_eq!(
+            read_in(&kernel, "urn:stamp", as_of("urn:ctx:time:a", 1_000)),
+            "1000"
+        );
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "served again under A");
+    assert_eq!(
+        read_in(&kernel, "urn:stamp", as_of("urn:ctx:time:b", 3_000)),
+        "3000"
+    );
+    assert_eq!(
+        read_in(&kernel, "urn:stamp", as_of("urn:ctx:time:a", 3_000)),
+        "3000"
+    );
+    assert_eq!(read(&kernel, "urn:stamp"), "2000");
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        4,
+        "never under B, a moved A, or live"
+    );
+    // And A still hits.
+    assert_eq!(
+        read_in(&kernel, "urn:stamp", as_of("urn:ctx:time:a", 1_000)),
+        "1000"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 4);
+    // Readouts: the marker is a row of its own, the entries say what they vary on.
+    let cache = readout(&kernel, "cache", &[]);
+    assert!(cache.contains("marker clock"), "{cache}");
+    assert!(cache.contains("varies clock"), "{cache}");
+    let graph = readout(&kernel, "cache", &[("format", "turtle")]);
+    let _ = graph;
+}
+
+/// Reads its grant and counts its runs.
+fn grant_reader(runs: &Arc<AtomicUsize>) -> Arc<dyn Endpoint> {
+    let runs = Arc::clone(runs);
+    Arc::new(FnEndpoint::new("who", move |inv| {
+        runs.fetch_add(1, Ordering::SeqCst);
+        let said = if inv.grant().is_some() {
+            "granted"
+        } else {
+            "none"
+        };
+        Ok(text(said).cacheable())
+    }))
+}
+
+#[test]
+fn a_grant_reading_leaf_is_shared_between_equal_grants_and_never_after_a_confinement() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let who = grant_reader(&runs);
+    let inner = Arc::clone(&who);
+    let parent = AsyncFnEndpoint::new("parent", move |inv| {
+        let who = Arc::clone(&inner);
+        Box::pin(async move {
+            let space = Arc::new(EndpointSpace::new().bind_arc(Exact::new("urn:who:x"), who));
+            let confined = inv.confine(iri("urn:ctx:confined"), space);
+            let got = confined.source(&iri("urn:who:x")).await?;
+            Ok(text(got.bytes))
+        })
+    });
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new()
+            .bind_arc(Exact::new("urn:who:x"), who)
+            .bind(Exact::new("urn:parent"), parent),
+    ))
+    .with_grants(&Capability::root(), [("urn:who:", ["urn:cap:anything"])])
+    .with_leaf_key(true);
+    first_sight(&kernel, "urn:who:x");
+    runs.store(0, Ordering::SeqCst);
+    // Two chains, one grant: one evaluation, and now a leaf.
+    assert_eq!(read(&kernel, "urn:who:x"), "granted");
+    assert_eq!(
+        read_in(&kernel, "urn:who:x", elsewhere("urn:ctx:other")),
+        "granted"
+    );
+    assert_eq!(
+        read_in(&kernel, "urn:who:x", elsewhere("urn:ctx:another")),
+        "granted"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert!(kernel.cache_counts().leaf_stores >= 1);
+    // A confined read has no grant: never served the root's answer.
+    assert_eq!(read(&kernel, "urn:parent"), "none");
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert_eq!(read(&kernel, "urn:who:x"), "granted");
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn an_endpoint_whose_read_set_changes_is_never_served_another_sets_answer() {
+    // Run 1 reads the time, run 2 reads nothing, run 3 reads the grant too; the answer says
+    // which run made it and under what.
+    let n = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&n);
+    let kernel = Kernel::new(Arc::new(EndpointSpace::new().bind(
+        Exact::new("urn:shifty"),
+        FnEndpoint::new("shifty", move |inv| {
+            let run = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let at = match run {
+                1 | 4 => inv.pinned_now().map_or(0, |t| t.as_millis()),
+                3 => {
+                    let _ = inv.grant();
+                    inv.pinned_now().map_or(0, |t| t.as_millis())
+                }
+                _ => 0,
+            };
+            Ok(text(format!("run{run}@{at}")).cacheable())
+        }),
+    )))
+    .with_clock(Arc::new(FixedClock::at(2_000)))
+    .with_leaf_key(true);
+    first_sight(&kernel, "urn:shifty");
+    n.store(0, Ordering::SeqCst);
+    assert_eq!(
+        read_in(&kernel, "urn:shifty", as_of("urn:ctx:time:a", 1_000)),
+        "run1@1000"
+    );
+    // B, set empty this run (the marker holds {clock}): stored for B's values only.
+    assert_eq!(
+        read_in(&kernel, "urn:shifty", as_of("urn:ctx:time:b", 5_000)),
+        "run2@0"
+    );
+    // A is still served what ran under A, not what ran under B.
+    assert_eq!(
+        read_in(&kernel, "urn:shifty", as_of("urn:ctx:time:a", 1_000)),
+        "run1@1000"
+    );
+    // A new set (clock+grant): the marker grows; the old answers are never served again.
+    assert_eq!(
+        read_in(&kernel, "urn:shifty", as_of("urn:ctx:time:c", 7_000)),
+        "run3@7000"
+    );
+    assert_eq!(
+        read_in(&kernel, "urn:shifty", as_of("urn:ctx:time:a", 1_000)),
+        "run4@1000"
+    );
+    assert_eq!(
+        read_in(&kernel, "urn:shifty", as_of("urn:ctx:time:c", 7_000)),
+        "run3@7000"
+    );
+}
+
+#[test]
+fn every_public_invocation_method_is_in_the_classification() {
+    let source = include_str!("../src/endpoint.rs");
+    let note = include_str!("../../../docs/design/leaf-cache-across-arrangements.md");
+    let table: String = note
+        .lines()
+        .skip_while(|l| !l.starts_with("| Read | Class | Why |"))
+        .take_while(|l| l.starts_with('|'))
+        .collect();
+    let mut inside = false;
+    let mut missing = Vec::new();
+    let mut seen = 0;
+    for line in source.lines() {
+        if line.starts_with("impl") {
+            inside = line.contains("Invocation<") && !line.contains(" for ");
+        } else if line == "}" {
+            inside = false;
+        } else if inside {
+            if let Some(rest) = line
+                .strip_prefix("    pub fn ")
+                .or_else(|| line.strip_prefix("    pub async fn "))
+            {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                seen += 1;
+                if !table.contains(&format!("`{name}`")) {
+                    missing.push(name);
+                }
+            }
+        }
+    }
+    assert!(seen > 30, "the scan found {seen} methods");
+    assert!(missing.is_empty(), "not in the classification: {missing:?}");
+}
+
+#[test]
+fn the_recorded_reads_set_the_bits_and_the_trace_names_them() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let events = Arc::new(Collect(Mutex::new(Vec::new())));
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind(Exact::new("urn:stamp"), stamp(&runs)),
+    ))
+    .with_clock(Arc::new(FixedClock::at(2_000)))
+    .with_leaf_key(true);
+    kernel.set_tracer(events.clone() as Arc<dyn Tracer>);
+    first_sight(&kernel, "urn:stamp");
+    read_in(&kernel, "urn:stamp", as_of("urn:ctx:time:a", 1_000));
+    read_in(&kernel, "urn:stamp", as_of("urn:ctx:time:a", 1_000));
+    let seen = events.0.lock().unwrap();
+    let varies: Vec<_> = seen
+        .iter()
+        .filter_map(|e| {
+            e.notes
+                .iter()
+                .find(|(k, _)| k == ikigai_core::LEAF_VARIES_NOTE)
+        })
+        .collect();
+    assert!(
+        varies.len() >= 2,
+        "stored and hit both name the set: {varies:?}"
+    );
+    assert!(varies.iter().all(|(_, v)| v == "clock"));
+}
+
+#[test]
+fn off_the_context_reads_change_nothing() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind(Exact::new("urn:stamp"), stamp(&runs)),
+    ))
+    .with_clock(Arc::new(FixedClock::at(2_000)));
+    first_sight(&kernel, "urn:stamp");
+    assert_eq!(
+        read_in(&kernel, "urn:stamp", as_of("urn:ctx:time:a", 1_000)),
+        "1000"
+    );
+    assert_eq!(
+        read_in(&kernel, "urn:stamp", as_of("urn:ctx:time:b", 3_000)),
+        "3000"
+    );
+    let cache = readout(&kernel, "cache", &[]);
+    assert!(
+        !cache.contains("marker") && !cache.contains("varies"),
+        "{cache}"
+    );
+    assert_eq!(kernel.cache_counts().leaf_stores, 0);
 }
 
 /// An opaque wrapper, as an access log puts around every endpoint it resolves.

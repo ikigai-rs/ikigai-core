@@ -69,7 +69,7 @@ use serde::{Deserialize, Serialize};
 use crate::body::Body;
 use crate::cone::{Cone, ConeSet};
 use crate::error::Error;
-use crate::leaf::LeafIdentity;
+use crate::leaf::{ContextReads, LeafIdentity};
 use crate::repr::{Expiry, Provenance, Representation, Stale, Thread, Time};
 use crate::request::RequestId;
 use crate::thread_set::{lookup, Handle, Interned, ThreadSet};
@@ -358,6 +358,16 @@ struct Slot {
     /// leaf lookup serves only an entry marked with the identity it asks for, and every
     /// other lookup only an unmarked one, so the two kinds of key are told apart by tag.
     leaf: Option<LeafIdentity>,
+    /// What a leaf entry varies on (ledger #4855), and whether it is the MARKER under the
+    /// base key naming that set rather than an answer.
+    vary: Vary,
+}
+
+/// What a leaf entry varies on, and whether it is a marker (ledger #4855).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct Vary {
+    pub(crate) reads: ContextReads,
+    pub(crate) marker: bool,
 }
 
 /// One failure the cache holds until a stated time (ledger #2657).
@@ -557,6 +567,9 @@ pub(crate) enum Pass {
 pub(crate) enum LeafLookup {
     /// A live leaf entry.
     Hit((Answer, u32, u32, bool)),
+    /// A live MARKER under the base key (ledger #4855): the set this identity's answers
+    /// vary on. Counted nowhere; the caller probes the secondary key it names.
+    Marker(ContextReads),
     /// No hit, counted nowhere: `None` when there was no entry, else why the entry could
     /// not serve. Pass it to
     /// [`get_or_offer_after_leaf`](ReprCache::get_or_offer_after_leaf).
@@ -722,6 +735,12 @@ pub struct CacheRow {
     /// keyed by its chain. A leaf entry's `scope` is the leaf key's partition, not a
     /// chain's fingerprint.
     pub leaf: Option<LeafIdentity>,
+    /// What a leaf entry varies on (ledger #4855, `docs/design/context-reads.md`): empty
+    /// for every other entry. For a [`marker`](Self::marker), the set it names.
+    pub varies: ContextReads,
+    /// Whether the entry is a leaf MARKER: stored under the base key, it names the set
+    /// the identity's answers vary on and holds no answer of its own.
+    pub marker: bool,
 }
 
 /// Whether a resident entry would be served, and if not, why not.
@@ -1851,6 +1870,7 @@ impl ReprCache {
             incoming,
             (false, miss),
             Admit::ANYWHERE,
+            &std::cell::Cell::new(None),
         ) {
             Lookup::Hit((answer, ..)) => Some(answer),
             Lookup::Offer(_) | Lookup::Miss | Lookup::LeafMiss(_) => None,
@@ -1923,6 +1943,7 @@ impl ReprCache {
             incoming,
             (true, miss),
             admit,
+            &std::cell::Cell::new(None),
         ) {
             Lookup::Hit(answer) => Some(answer),
             Lookup::Offer(stale) => {
@@ -1948,6 +1969,7 @@ impl ReprCache {
         miss: &mut Miss<'a>,
         admit: Admit,
     ) -> LeafLookup {
+        let marked = std::cell::Cell::new(None);
         match self.lookup(
             (key, Some(leaf), Pass::LeafFirst),
             now,
@@ -1955,8 +1977,12 @@ impl ReprCache {
             incoming,
             (false, miss),
             admit,
+            &marked,
         ) {
             Lookup::Hit(answer) => LeafLookup::Hit(answer),
+            Lookup::LeafMiss(_) if marked.get().is_some() => {
+                LeafLookup::Marker(marked.get().expect("marker"))
+            }
             Lookup::LeafMiss(cause) => LeafLookup::Miss(cause),
             // A leaf lookup neither offers nor misses: it reports.
             Lookup::Offer(_) | Lookup::Miss => LeafLookup::Miss(None),
@@ -1972,6 +1998,7 @@ impl ReprCache {
         incoming: Option<&Provenance>,
         (offer, miss): (bool, &mut Miss<'a>),
         admit: Admit,
+        marked: &std::cell::Cell<Option<ContextReads>>,
     ) -> Lookup {
         let served = self.serve_or_offer(
             key,
@@ -1984,6 +2011,11 @@ impl ReprCache {
                     || entry.leaf.as_ref() != leaf
                     || !admit.admits(entry.consumed, entry.at, entry.clean)
                 {
+                    return None;
+                }
+                // A marker holds no answer: it reports the set (ledger #4855).
+                if entry.vary.marker {
+                    marked.set(Some(entry.vary.reads));
                     return None;
                 }
                 let stored = &entry.representation;
@@ -2275,7 +2307,7 @@ impl ReprCache {
         row: u32,
     ) -> Result<(), Declined> {
         self.store_marked(
-            (key, None),
+            (key, None, Vary::default()),
             target,
             representation,
             taken,
@@ -2294,6 +2326,7 @@ impl ReprCache {
         &self,
         key: CacheKey,
         leaf: LeafIdentity,
+        reads: ContextReads,
         target: String,
         representation: &Representation<Body>,
         taken: CutSnapshot,
@@ -2303,7 +2336,14 @@ impl ReprCache {
     ) -> Result<(), Declined> {
         // A leaf issued nothing: it consumed no depth, and nothing in it was refused.
         self.store_marked(
-            (key, Some(leaf)),
+            (
+                key,
+                Some(leaf),
+                Vary {
+                    reads,
+                    marker: false,
+                },
+            ),
             target,
             representation,
             taken,
@@ -2314,10 +2354,57 @@ impl ReprCache {
         )
     }
 
+    /// The set the MARKER under `key` names, if one is resident (ledger #4855): what a leaf
+    /// run's own read set is joined with, so the marker only grows. Read-only.
+    pub(crate) fn leaf_marker(&self, key: &CacheKey) -> Option<ContextReads> {
+        let state = self.state.lock().expect("cache lock");
+        state
+            .entries
+            .get(key)
+            .filter(|entry| entry.vary.marker)
+            .map(|entry| entry.vary.reads)
+    }
+
+    /// Store the MARKER under the base key `key` naming `reads` (ledger #4855): an entry
+    /// that holds no answer, hangs from nothing and is never counted as a store. Its key
+    /// names the instance's generation, so a reload leaves it unreachable and it ages out.
+    pub(crate) fn store_leaf_marker(
+        &self,
+        key: CacheKey,
+        leaf: LeafIdentity,
+        reads: ContextReads,
+        target: String,
+        taken: CutSnapshot,
+    ) -> Result<(), Declined> {
+        let empty = Representation::new(
+            crate::repr::ReprType::new("application/vnd.ikigai.leaf-marker"),
+            Vec::new(),
+        )
+        .cacheable()
+        .into_body();
+        self.store_marked(
+            (
+                key,
+                Some(leaf),
+                Vary {
+                    reads,
+                    marker: true,
+                },
+            ),
+            target,
+            &empty,
+            taken,
+            None,
+            None,
+            DepthFacts::ISSUED_NOTHING,
+            crate::constraint::NO_ROW,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)] // the key, the answer, its facts, its race check
     fn store_marked(
         &self,
-        (key, leaf): (CacheKey, Option<LeafIdentity>),
+        (key, leaf, vary): (CacheKey, Option<LeafIdentity>, Vary),
         target: String,
         representation: &Representation<Body>,
         taken: CutSnapshot,
@@ -2333,6 +2420,16 @@ impl ReprCache {
             return Err(Declined::Policy);
         }
         let mut state = self.state.lock().expect("cache lock");
+        // An answer that read nothing never replaces a marker under its key: the marker
+        // says answers of this identity vary, and one run's say-so is not theirs
+        // (ledger #4855). The next run that reads something grows the marker instead.
+        if leaf.is_some()
+            && !vary.marker
+            && vary.reads.is_empty()
+            && state.entries.get(&key).is_some_and(|e| e.vary.marker)
+        {
+            return Err(Declined::Policy);
+        }
 
         // ★ THE RACE CHECK. The representation was built from state observed before
         // any of this; if a thread it depends on was cut in the meantime, what came
@@ -2430,8 +2527,9 @@ impl ReprCache {
             row,
             cone,
             leaf,
+            vary,
         };
-        let counted_leaf = entry.leaf.is_some();
+        let counted_leaf = entry.leaf.is_some() && !vary.marker;
         let bytes = entry.bytes();
         // An answer supersedes a failure cached under the same key (ledger #2657).
         state.failures.remove(&key);
@@ -2751,6 +2849,8 @@ impl ReprCache {
                 scope: key.scope,
                 state: state.state_of(entry, now),
                 leaf: entry.leaf.clone(),
+                varies: entry.vary.reads,
+                marker: entry.vary.marker,
             })
             .collect()
     }
@@ -2773,6 +2873,8 @@ impl ReprCache {
                     scope: key.scope,
                     state: state.state_of(entry, now),
                     leaf: entry.leaf.clone(),
+                    varies: entry.vary.reads,
+                    marker: entry.vary.marker,
                 },
                 threads: entry
                     .representation

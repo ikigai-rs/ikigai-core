@@ -40,6 +40,18 @@
 
 ### Added
 
+- **Leaf key: the pinned-clock and grant reads are recorded, and an answer varies on what its
+  run read** (ledger #4855, design `docs/design/context-reads.md`). Only with
+  `Kernel::with_leaf_key(true)`; off, nothing changes. `Invocation::pinned_now`, `clock_pinned`,
+  `now` (on a fixed corridor's instant) and `grant` are recorded as `ContextReads`; `grant` no
+  longer makes a run reach out. The temporal corridor leaves the base leaf key, so a leaf that
+  never reads the time is shared across corridors and live, and a leaf that reads its grant is
+  shared between chains with an equal grant. A run that read a set stores a marker under the
+  base key and its answer under a secondary key of the set and its values. `urn:kernel:cache`
+  shows `varies` and marker rows; traces carry `LEAF_VARIES_NOTE`. The Turtle face adds
+  `ik:variesOnClock`, `ik:variesOnGrant` and `ik:leafMarker`: the JSON-LD context is
+  regenerated and needs a vocab publish and a `/ns` deploy. Nothing persisted changes.
+
 - **An opt-in leaf key: an answer computed without a sub-request is shared across scopes and
   survives a route cut** (ledger #4844, design `docs/design/leaf-cache-across-arrangements.md`).
   `Kernel::with_leaf_key(true)`, off by default; off, no answer, entry, count, trace note or

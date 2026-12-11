@@ -439,6 +439,10 @@
       "@id": "ik:leafGeneration",
       "@type": "xsd:nonNegativeInteger"
     },
+    "leafMarker": {
+      "@id": "ik:leafMarker",
+      "@type": "xsd:boolean"
+    },
     "leafToken": {
       "@id": "ik:leafToken",
       "@type": "xsd:nonNegativeInteger"
@@ -833,6 +837,14 @@
       "@type": "@id"
     },
     "var": "ik:var",
+    "variesOnClock": {
+      "@id": "ik:variesOnClock",
+      "@type": "xsd:boolean"
+    },
+    "variesOnGrant": {
+      "@id": "ik:variesOnGrant",
+      "@type": "xsd:boolean"
+    },
     "vendor": "ik:vendor",
     "verb": "ik:verb",
     "versionTag": "ik:versionTag",

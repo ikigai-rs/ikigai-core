@@ -171,8 +171,8 @@ that does not reach it.
 - **Leafness is per REQUEST, observed, never declared** (Brian, 2026-12-09, replacing the
   per-verb declaration this note asked for). A run is a leaf for its request identity,
   whatever the endpoint does for other arguments, when it issued no sub-request, did not
-  read its chain through `select_transreptor*` or `select_action`, and did not read its
-  grant. Everything else a run can read of its context is either in the key or not chain
+  read its chain through `select_transreptor*` or `select_action`, and (until ledger #4855) did not
+  read its grant. Everything else a run can read of its context is either in the key or not chain
   context: the table below classifies every public method of `Invocation`. A run that did
   reach out is stored under the chain's key with its route, as without the switch. The
   trust is the one the cache already places in an answer marked cacheable: that it depends
@@ -273,10 +273,10 @@ of `Invocation`, the only handle an endpoint gets from the kernel during a run:
 | `request` (target, verb, arguments); `inline_arg`, `inline_str`, `optional_arg`, `optional_str` | in the key | the settled request id |
 | `bindings` | in the key | the partition's grammar bindings |
 | `capability` | in the key | the capability fingerprint |
-| `pinned_now`, `clock_pinned` | in the key | the innermost temporal corridor (name, instant, kind) |
-| `now` | in the key, or never stored | a fixed corridor's pinned instant is in the key; any other reading makes the answer uncacheable |
+| `pinned_now`, `clock_pinned` | recorded (`Temporal`) | the answer varies on the innermost temporal corridor (name, instant, kind), in the secondary key; a run that reads neither is shared across corridors |
+| `now` | recorded (`Temporal`), or never stored | a fixed corridor's pinned instant sets `Temporal`; any other reading makes the answer uncacheable |
 | `content_body` | in the key, or ineligible | an inline argument is in the request id; a reference or content id makes the request ineligible (and a reference is read by a sub-request) |
-| `grant` | marks reaching out | none after a confinement answered, a space-reported name after a rewrite: chain context the key does not hold |
+| `grant` | recorded (`Grant`) | the answer varies on the grant's capability fingerprint and prefix, or none (after a confinement, or a space-reported name after a rewrite), in the secondary key |
 | `issue`, `issue_attenuated`, `issue_granted`, `source_granted`, `issue_body`, `source_body`, `source`, `source_attenuated`, `fan_out`, `scope_sync`, `transrept` | marks reaching out | each issues a recorded sub-request; `issue_granted` marks before its refusal when there is no grant |
 | `select_transreptor`, `select_transreptor_with`, `select_action` | marks reaching out | they read the chain's spaces |
 | `depth`, `retry_budget`, `memory_budget`, `not_after`, `time_left`, `time_left_checked`, `issue_context`, `attachments_reopenable`, `collect` | not chain context | the run's nesting, budgets, deadline and attachments, in neither key: the trust the cache already places in a cacheable answer |
@@ -290,9 +290,9 @@ of `Invocation`, the only handle an endpoint gets from the kernel during a run:
 Beyond the invocation, an endpoint can read its own state (its instance is the identity)
 and process state, as any cacheable answer can.
 
-The `pinned_now`/`clock_pinned` and `grant` rows are handled by hand: the corridor is in every
-leaf key, and a grant read gives up the leaf key. [context-reads.md](context-reads.md) designs
-recording both reads instead, so that an answer varies only on what its run read.
+The `pinned_now`/`clock_pinned` and `grant` rows were handled by hand (the corridor in every
+leaf key, a grant read giving up the leaf key); ledger #4855 records both reads instead, so that an
+answer varies only on what its run read ([context-reads.md](context-reads.md); "Context reads" below).
 
 **Other departures from the design above, each on the side of caution:**
 
@@ -345,3 +345,33 @@ readable without a sub-request (`Invocation::grant`), so reading it, or issuing 
 (`issue_granted`, including its refusal when there is none), marks the run as reaching
 out, and such a run is stored under the chain's key. A chain-keyed answer has exactly the
 exposure row 26 describes, unchanged by the switch.
+
+### Context reads (ledger #4855)
+
+Built as [context-reads.md](context-reads.md) designs it, behind the same switch (off, nothing differs).
+
+- `Invocation` records `ContextReads` (`Temporal`, `Grant`) in its shared `Recorded`: `pinned_now`,
+  `clock_pinned` and a `now` that returns a fixed corridor's pinned instant set `Temporal`; `grant`
+  sets `Grant` and no longer marks reaching out (`issue_granted` and `source_granted` still do).
+  A derived handle (`confine`, `with_bindings`, ...) shares the record.
+- `leaf::partition` no longer holds the corridor: it is the BASE key (instance token and
+  generation, session threads, bindings). A run that read nothing stores under it, shared across
+  corridors and live.
+- A run that read a set R stores its answer under a SECONDARY key (base key, set, the set's values
+  for the request: the corridor's name, instant and kind or live; the grant's capability
+  fingerprint and prefix or none) and a MARKER under the base key naming the set. A lookup probes
+  the base key; a marker there names M, and the kernel probes the secondary key with M's values
+  for this request (the grant by the rule dispatch uses, confinement included). A hit is a leaf
+  hit; anything else falls to the chain's key. A marker probe is counted nowhere: one request is
+  still counted once.
+- The marker only grows. The set an answer is stored under is the run's R joined with the
+  marker's: never less than the run read, so an entry is served only to a request whose values agree
+  with the run's on everything it read. A run that read nothing while a marker exists stores under
+  the marker's set (for its own values), and never replaces the marker (the cache declines it).
+  Entries stored under a set the marker no longer names are never found again and age out.
+- Readouts: `urn:kernel:cache` text shows `leaf <id> varies clock,grant` and a marker as its own
+  row (`leaf <id> marker clock`); the Turtle face adds `ik:variesOnClock`, `ik:variesOnGrant` and
+  `ik:leafMarker` (a vocabulary change: `context.jsonld` regenerated, vocab publish and `/ns`
+  deploy needed). A traced leaf step carries `LEAF_VARIES_NOTE` (`leaf-varies`) beside `leaf`.
+- `tests/leaf_key.rs` holds the design's tests, including one that fails when a public method of
+  `Invocation` is missing from the table above.

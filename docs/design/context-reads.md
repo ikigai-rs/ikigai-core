@@ -1,6 +1,6 @@
 # Context reads, recorded: the pinned clock and the grant
 
-Status: **design**, not built. Applies only with the leaf key on (`Kernel::with_leaf_key`,
+Status: **built** (ledger #4855; see "Context reads" in the leaf note's "As built"). Applies only with the leaf key on (`Kernel::with_leaf_key`,
 [leaf-cache-across-arrangements.md](leaf-cache-across-arrangements.md)); with it off nothing here changes.
 Decided (Brian, 2026-12-10): build the recorded reads below now (ledger #4855, after #4854). Serve the two
 facts as resources only when something needs them (ledger #4856, parked;

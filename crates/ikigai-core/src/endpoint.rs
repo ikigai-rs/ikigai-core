@@ -582,6 +582,9 @@ struct Recorded {
     /// #4844): what makes a run not a leaf. Set on every recorded sub-request,
     /// whatever its outcome, and by `select_transreptor*` and `select_action`.
     reached_out: AtomicBool,
+    /// What the run read of its context without a sub-request (ledger #4855): the pinned
+    /// clock and the grant, as [`ContextReads`](crate::ContextReads) bits.
+    context_reads: std::sync::atomic::AtomicU8,
 }
 
 /// What a resolution depended on before it FAILED: the meet of its sub-requests'
@@ -1228,6 +1231,7 @@ impl<'a> Invocation<'a> {
     /// assert!(!kernel.is_cached(&stamp(), &cap));
     /// ```
     pub fn clock_pinned(&self) -> bool {
+        self.read_context(crate::leaf::ContextReads::TEMPORAL);
         self.scope.clock().is_some()
     }
 
@@ -1369,6 +1373,7 @@ impl<'a> Invocation<'a> {
     /// assert_eq!(block_on(kernel.issue_in(stamp(), &cap, nested)).unwrap().bytes, b"3000");
     /// ```
     pub fn pinned_now(&self) -> Option<Time> {
+        self.read_context(crate::leaf::ContextReads::TEMPORAL);
         self.scope.instant()
     }
 
@@ -2097,12 +2102,12 @@ impl<'a> Invocation<'a> {
     /// no grant covers, for one a confinement answered, and for any invocation the kernel
     /// did not build.
     ///
-    /// Reading it makes the run not a leaf ([`Kernel::with_leaf_key`](crate::Kernel::with_leaf_key),
-    /// ledger #4844): the grant depends on how the chain answered (none after a
-    /// confinement, the space-reported name when a space rewrote it), which the leaf key
-    /// does not hold.
+    /// Reading it is recorded ([`ContextReads`](crate::ContextReads), ledger #4855): with
+    /// [`Kernel::with_leaf_key`](crate::Kernel::with_leaf_key) on, the answer is keyed by
+    /// the grant this request got (none after a confinement, the space-reported name when
+    /// a space rewrote it), so it is shared only with a request that got an equal one.
     pub fn grant(&self) -> Option<&Capability> {
-        self.recorded.reached_out.store(true, Ordering::Relaxed);
+        self.read_context(crate::leaf::ContextReads::GRANT);
         self.grant.as_deref().map(crate::grant::Grant::capability)
     }
 
@@ -2529,6 +2534,18 @@ impl<'a> Invocation<'a> {
         self.recorded.note_own(std::iter::once(thread));
     }
 
+    /// Record that the run read `fact` of its context (ledger #4855).
+    fn read_context(&self, fact: crate::leaf::ContextReads) {
+        self.recorded
+            .context_reads
+            .fetch_or(fact.bits(), Ordering::Relaxed);
+    }
+
+    /// What this run read of its context (ledger #4855). Kernel use.
+    pub(crate) fn context_reads(&self) -> crate::leaf::ContextReads {
+        crate::leaf::ContextReads::from_bits(self.recorded.context_reads.load(Ordering::Relaxed))
+    }
+
     /// Whether this invocation issued a sub-request or read its resolution chain through
     /// selection (ledger #4844): false makes this run's answer a leaf answer. Kernel use.
     pub(crate) fn reached_out(&self) -> bool {
@@ -2778,12 +2795,16 @@ impl<'a> Invocation<'a> {
     /// even if fixed. For cacheable as-of data use [`pinned_now`](Self::pinned_now).
     pub fn now(&self) -> Option<Time> {
         let now = self.world_time();
-        if now.is_some()
-            && !(self.clock.is_none()
+        if now.is_some() {
+            if self.clock.is_none()
                 && self.scope.clock().is_some_and(|clock| clock.is_fixed())
-                && now == self.pinned_now())
-        {
-            self.recorded.live_clock.store(true, Ordering::Relaxed);
+                && now == self.scope.instant()
+            {
+                // The corridor's pinned instant: a read of the corridor (ledger #4855).
+                self.read_context(crate::leaf::ContextReads::TEMPORAL);
+            } else {
+                self.recorded.live_clock.store(true, Ordering::Relaxed);
+            }
         }
         now
     }
