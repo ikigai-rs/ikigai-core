@@ -9,7 +9,9 @@
 //! for a resource whose existence is not sensitive); the collapse, byte-identical in
 //! the error and in the trace; every verb, `Meta` included; per verb, where the
 //! authoring forms differ; the cache, keyed by the capability; `urn:kernel:validate`
-//! and `urn:kernel:actions`; and the door in the topology.
+//! and `urn:kernel:actions`; the door in the topology; and the dependency set of a
+//! composite that catches the refusal, which is a miss's but for the name asked (ledger
+//! #4795).
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,8 +20,8 @@ use futures::executor::block_on;
 use ikigai_core::{
     ActionSpec, ArgRef, AsyncFnEndpoint, Capability, Confine, Description, EndpointSpace, Error,
     Exact, Fallback, FnEndpoint, Iri, Kernel, MetaRenderer, ReprType, Representation, Request,
-    Result, Space, Threaded, TraceEvent, Tracer, UriTemplate, Verb, DENIED_NOTE, DEPENDS_ON_NOTE,
-    VERB_NOTE,
+    Result, Space, Swappable, Threaded, TraceEvent, Tracer, UriTemplate, Verb, DENIED_NOTE,
+    DEPENDS_ON_NOTE, VERB_NOTE,
 };
 
 /// The grant the governor state face requires.
@@ -499,5 +501,190 @@ fn the_topology_marks_the_sensitive_door() {
         ikigai_core::Topology::from_turtle(&turtle).unwrap(),
         topology,
         "the flag round-trips"
+    );
+}
+
+// ---- 7. The dependency set -----------------------------------------------------------
+
+/// The corridor of section 7's composites: `HIDDEN` bound inside a space whose bindings
+/// can change, which a miss there depends on.
+type Corridor = fn(EndpointSpace) -> Arc<dyn Space>;
+
+fn threaded(inner: EndpointSpace) -> Arc<dyn Space> {
+    Arc::new(Threaded::new(Arc::new(inner), "urn:t:roots"))
+}
+
+fn swappable(inner: EndpointSpace) -> Arc<dyn Space> {
+    Arc::new(Swappable::new("roots").with_initial(Arc::new(inner)))
+}
+
+/// A cacheable composite at `urn:probe:{hidden,missing}` that sources `HIDDEN` or
+/// `MISSING` inside `corridor` and catches the miss.
+fn composites(corridor: Corridor) -> (Kernel, Arc<AtomicU32>) {
+    let calls = Arc::new(AtomicU32::new(0));
+    let corridor =
+        corridor(EndpointSpace::new().bind(Exact::new(HIDDEN), governor(sensitive(), &calls)));
+    (composites_over(corridor), calls)
+}
+
+fn composites_over(corridor: Arc<dyn Space>) -> Kernel {
+    let probe = |target: &'static str| {
+        AsyncFnEndpoint::new("probe", move |inv| {
+            Box::pin(async move {
+                let bytes = match inv.issue(source(target)).await {
+                    Ok(answer) => answer.bytes,
+                    Err(Error::Unresolved(_)) => b"not there".to_vec(),
+                    Err(other) => return Err(other),
+                };
+                Ok(Representation::new(ReprType::new("text/plain"), bytes).cacheable())
+            })
+        })
+    };
+    // A self-named space (the dynamic one) is confined under its own name.
+    let name = corridor.id().unwrap_or_else(|| iri("urn:ctx:probe"));
+    let confined = |target: &'static str| {
+        Arc::new(Confine::new(
+            name.clone(),
+            Arc::clone(&corridor),
+            Arc::new(probe(target)),
+        ))
+    };
+    let space = EndpointSpace::new()
+        .bind_arc(Exact::new("urn:probe:hidden"), confined(HIDDEN))
+        .bind_arc(Exact::new("urn:probe:missing"), confined(MISSING));
+    Kernel::new(Arc::new(space))
+}
+
+/// `threads` with the hidden half of each name renamed to its missing half.
+fn renamed(threads: &std::collections::BTreeSet<ikigai_core::Thread>) -> Vec<String> {
+    let mut names: Vec<String> = threads
+        .iter()
+        .map(|t| {
+            t.as_str()
+                .replace(HIDDEN, MISSING)
+                .replace("urn:probe:hidden", "urn:probe:missing")
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// The answer of a composite that caught a hidden refusal depends on what the same
+/// composite's answer over a real miss depends on, but for the name asked: the threads
+/// of the changeable spaces the walk reached included.
+#[track_caller]
+fn assert_same_dependencies(corridor: Corridor, space_thread: &str) {
+    let (kernel, calls) = composites(corridor);
+    let hidden = issue(&kernel, source("urn:probe:hidden"), &nobody()).unwrap();
+    let missing = issue(&kernel, source("urn:probe:missing"), &nobody()).unwrap();
+    assert_eq!(hidden.bytes, b"not there");
+    assert_eq!(missing.bytes, b"not there");
+    assert!(
+        missing.threads().iter().any(|t| t.as_str() == space_thread),
+        "{:?}",
+        missing.threads()
+    );
+    assert_eq!(renamed(hidden.threads()), renamed(missing.threads()));
+    for composite in ["urn:probe:hidden", "urn:probe:missing"] {
+        assert!(
+            kernel.is_cached(&source(composite), &nobody()),
+            "{composite}"
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_hidden_refusal_depends_on_what_a_miss_depends_on_through_a_threaded_space() {
+    assert_same_dependencies(threaded, "urn:t:roots");
+}
+
+#[test]
+fn a_hidden_refusal_depends_on_what_a_miss_depends_on_through_a_dynamic_space() {
+    assert_same_dependencies(swappable, "urn:iki:space:swappable:roots");
+}
+
+fn inspect(kernel: &Kernel, op: &str, arg: &str, value: &str) -> String {
+    let request = source(op).with_arg(arg, ArgRef::Inline(value.into()));
+    body(kernel, request, &Capability::root()).unwrap()
+}
+
+/// What shows a dependency set shows the two composites alike, but for the name asked:
+/// `urn:kernel:explain` of each, and `urn:kernel:dependents` of the name each asked
+/// and of the space's thread.
+#[test]
+fn explain_and_dependents_show_the_two_composites_alike() {
+    for (corridor, space_thread) in [
+        (threaded as Corridor, "urn:t:roots"),
+        (swappable, "urn:iki:space:swappable:roots"),
+    ] {
+        let (kernel, _) = composites(corridor);
+        issue(&kernel, source("urn:probe:hidden"), &nobody()).unwrap();
+        issue(&kernel, source("urn:probe:missing"), &nobody()).unwrap();
+        // The hidden side renamed, and both laid out alike: a column is as wide as its
+        // longest name, and the two names differ in length.
+        let words = |text: String| -> Vec<String> {
+            text.lines()
+                .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect()
+        };
+        let rename = |text: String| {
+            words(
+                text.replace(HIDDEN, MISSING)
+                    .replace("urn:probe:hidden", "urn:probe:missing"),
+            )
+        };
+
+        // The explanation is of the composite's door: its heading names it, and the rest
+        // (which lists both doors, the probe's id being shared) is the same text.
+        let explained = |target| inspect(&kernel, "urn:kernel:explain", "target", target);
+        assert_eq!(
+            explained("urn:probe:hidden").replacen("urn:probe:hidden", "urn:probe:missing", 1),
+            explained("urn:probe:missing")
+        );
+
+        let dependents = |thread| inspect(&kernel, "urn:kernel:dependents", "thread", thread);
+        assert_eq!(rename(dependents(HIDDEN)), words(dependents(MISSING)));
+        let space = dependents(space_thread);
+        assert!(space.contains("urn:probe:hidden "), "{space}");
+        assert!(space.contains("urn:probe:missing "), "{space}");
+    }
+}
+
+/// What the fix changes in what is cut: the composite that cached "not there" over the
+/// hidden door now also hangs from the corridor's thread, so a swap that changes the
+/// corridor's bindings recomputes it, as it recomputes the one over the real miss. A
+/// change of grant is a change of key, as it always was: the holder reads the door.
+#[test]
+fn a_cached_not_there_over_a_hidden_door_recomputes_when_the_bindings_or_the_grant_change() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let mount = Arc::new(Swappable::new("roots").with_initial(Arc::new(
+        EndpointSpace::new().bind(Exact::new(HIDDEN), governor(sensitive(), &calls)),
+    )));
+    let kernel = composites_over(mount.clone());
+    let hidden = source("urn:probe:hidden");
+    assert_eq!(
+        issue(&kernel, hidden.clone(), &nobody()).unwrap().bytes,
+        b"not there"
+    );
+    assert!(kernel.is_cached(&hidden, &nobody()));
+
+    // The grant: another capability, another key; the holder is answered by the door.
+    assert_eq!(
+        issue(&kernel, hidden.clone(), &holder()).unwrap().bytes,
+        b"tokens=3"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // The binding: the door is now open to everyone, and the swap drops "not there".
+    let open = Description::new("governor-state").verb(Verb::Source);
+    mount.swap(
+        &kernel,
+        Arc::new(EndpointSpace::new().bind(Exact::new(HIDDEN), governor(open, &calls))),
+    );
+    assert!(!kernel.is_cached(&hidden, &nobody()));
+    assert_eq!(
+        issue(&kernel, hidden, &nobody()).unwrap().bytes,
+        b"tokens=3"
     );
 }

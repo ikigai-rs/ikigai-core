@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A hidden refusal now depends on what a miss depends on** (ledger #4795). Since ledger
+  #2176, an existence-sensitive endpoint answers a caller it refuses with the same error
+  and trace as a name that is not bound. The dependency set still differed. A composite
+  that caught a real miss inside a `Threaded` or dynamic space depended on that space's
+  thread. A composite that caught a hidden refusal did not. `Representation::threads`,
+  `urn:kernel:explain` and `urn:kernel:dependents` showed the difference. A hidden refusal
+  now records the threads of the changeable spaces its walk reached, as a miss does, so
+  the two dependency sets differ only in the name asked. This also changes what a cut
+  reaches: a composite that cached "not there" over a hidden door is now recomputed when
+  that space's thread is cut, for example by a swap that changes its bindings. A change of
+  grant is a change of cache key, as before. This is a patch-level change. **Upgrade:**
+  nothing to do; nothing persisted changes.
+
 ## 0.5.12
 
 ### Changed

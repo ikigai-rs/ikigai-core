@@ -6580,6 +6580,24 @@ impl Kernel {
                 hop,
                 &scope,
             );
+            // ★ And the dependencies a miss records (ledger #4795): the threads of the
+            // changeable spaces the walk reached. A miss gets them from the spaces it
+            // fell through; here the walk hit, so they are the route hops the spaces
+            // wrapped around the endpoint they answered with (`Threaded`, a dynamic space,
+            // a frame), and the ones a hit through a missed space was hung from. Without
+            // them the catcher's answer would lack a thread a miss's answer carries, and
+            // `Representation::threads`, `urn:kernel:explain` and `urn:kernel:dependents`
+            // would tell the refusal from a miss. They are also what a cut must reach: a
+            // swap that unbinds the hidden door drops the cached "not there" too.
+            if let Some(failed) = failed.as_deref_mut() {
+                failed.threads.extend(
+                    crate::leaf::peel(&resolved.endpoint)
+                        .route
+                        .into_iter()
+                        .cloned(),
+                );
+                failed.threads.extend(missed);
+            }
             return Err(Error::Unresolved(target.clone()));
         }
         // What the cache-status probe will prefill this name with, so it keys the next
