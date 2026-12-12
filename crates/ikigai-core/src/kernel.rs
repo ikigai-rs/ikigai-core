@@ -41,7 +41,7 @@
 //! (see [`alias`](crate::alias)) with its per-rule hop and miss counters.
 //! `source urn:kernel:catalog` is the self-describing endpoint graph, and
 //! `source urn:kernel:actions types=<classes>` lists the endpoints those typed entities
-//! could drive (selection as a resource).
+//! could drive. Add `match=fitted` to omit actions that require no inputs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8448,7 +8448,7 @@ impl Kernel {
             // the RDF classes in `types` (comma/space-separated IRIs) — "given these typed
             // entities, what can I do with them?" (see [`crate::select_action`]). One endpoint
             // IRI per line, so it pipes into a `..` map. Cacheable like the catalog (a pure
-            // function of the binding set + `types`).
+            // function of the binding set, arguments, and capability).
             ("actions", Verb::Source) => {
                 let turtle = kernel_face(request)?;
                 // NO inspect gate, deliberately: unlike the catalog (which discloses the
@@ -8464,6 +8464,26 @@ impl Kernel {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .collect();
+                // Intrinsic operations bypass ordinary argument checks. Check the
+                // value against the same enumeration that Meta and the catalog expose.
+                let match_arg = crate::kernel_ops::action_match_arg();
+                let mode = kernel_arg(request, "match").ok_or_else(|| Error::InvalidArgument {
+                    name: match_arg.name.clone(),
+                    detail: "pass the match mode as inline UTF-8 text".to_string(),
+                })?;
+                if let Some(violation) = crate::check::check_value(&match_arg, mode) {
+                    return Err(Error::InvalidArgument {
+                        name: match_arg.name,
+                        detail: violation.message,
+                    });
+                }
+                let fitted_only = mode == "fitted";
+                if fitted_only && types.is_empty() {
+                    return Err(Error::InvalidArgument {
+                        name: "match".to_string(),
+                        detail: "Fitted matches need at least one class in `types`.".to_string(),
+                    });
+                }
                 let verb = match kernel_arg(request, "verb") {
                     None => None,
                     Some(v) => Some(parse_verb(v)?),
@@ -8471,6 +8491,7 @@ impl Kernel {
                 let want = kernel_arg(request, "want");
                 let query = crate::select::ActionQuery {
                     present: &types,
+                    fitted_only,
                     verb,
                     want,
                     // The AMBIENT capability: selection is cap-scoped by construction,
@@ -10784,6 +10805,117 @@ mod tests {
             body.contains("urn:test:to-upper"),
             "no type filter applied: {body}"
         );
+    }
+
+    #[test]
+    fn actions_resource_offers_a_fitted_only_mode_on_both_faces() {
+        let endpoint = |id, description| {
+            FnEndpoint::new(id, |_inv| {
+                Ok(Representation::new(ReprType::new("text/plain"), Vec::new()))
+            })
+            .with_description(description)
+        };
+        let mut space = EndpointSpace::new().bind(
+            Exact::new("urn:demo:greet"),
+            endpoint(
+                "greet",
+                Description::new("greet")
+                    .verb(Verb::Source)
+                    .input(crate::ArgSpec::new("who").class("https://schema.org/Person")),
+            ),
+        );
+        for (id, target) in [("about", "urn:demo:about"), ("help", "urn:demo:help")] {
+            space = space.bind(
+                Exact::new(target),
+                endpoint(id, Description::new(id).verb(Verb::Source)),
+            );
+        }
+        let kernel = Kernel::new(Arc::new(space));
+        let cap = Capability::scoped([] as [&str; 0]);
+        for face in ["text/plain", "text/turtle"] {
+            let request = |mode: Option<&str>, types: Option<&str>| {
+                let mut req = Request::new(Verb::Source, iri("urn:kernel:actions"))
+                    .with_arg("as", ArgRef::Inline(face.as_bytes().to_vec()));
+                if let Some(types) = types {
+                    req = req.with_arg("types", ArgRef::Inline(types.as_bytes().to_vec()));
+                }
+                if let Some(mode) = mode {
+                    req = req.with_arg("match", ArgRef::Inline(mode.as_bytes().to_vec()));
+                }
+                req
+            };
+            let person = Some("https://schema.org/Person");
+            let default = request(None, person);
+            let explicit_all = request(Some("all"), person);
+            let fitted = request(Some("fitted"), person);
+
+            // Exact output captured before adding the mode, including order and contract IRIs.
+            let (baseline, fitted_baseline) = if face == "text/plain" {
+                (
+                    "urn:demo:greet\nurn:demo:about\nurn:demo:help\n",
+                    "urn:demo:greet\n",
+                )
+            } else {
+                let all = include_str!("../tests/fixtures/actions-default.ttl");
+                let end = all
+                    .find("\n<urn:ikigai:match:source:urn:demo:about>")
+                    .unwrap();
+                (all, &all[..end])
+            };
+            let all = block_on(kernel.issue(default.clone(), &cap)).unwrap();
+            assert_eq!(all.repr_type.media_type, face);
+            assert_eq!(all.bytes, baseline.as_bytes());
+            assert!(kernel.is_cached(&default, &cap));
+            assert!(kernel.is_cached(&explicit_all, &cap));
+            assert!(!kernel.is_cached(&fitted, &cap));
+
+            let only = block_on(kernel.issue(fitted.clone(), &cap)).unwrap();
+            assert_eq!(only.repr_type, all.repr_type);
+            assert_eq!(only.bytes, fitted_baseline.as_bytes());
+            assert_eq!(only.expiry, all.expiry);
+            assert_eq!(only.threads(), all.threads());
+            assert!(only.threads().contains(&Thread::from(BINDINGS_THREAD)));
+            assert!(kernel.is_cached(&fitted, &cap));
+            assert_eq!(
+                block_on(kernel.issue(fitted.clone(), &cap)).unwrap().bytes,
+                only.bytes
+            );
+            assert_eq!(
+                block_on(kernel.issue(explicit_all, &cap)).unwrap().bytes,
+                all.bytes
+            );
+            kernel.cut_thread(BINDINGS_THREAD);
+            assert!(!kernel.is_cached(&fitted, &cap));
+            assert!(!kernel.is_cached(&default, &cap));
+
+            let invalid_match =
+                |mode, types| match block_on(kernel.issue(request(mode, types), &cap)) {
+                    Err(ref error @ Error::InvalidArgument { ref name, .. }) if name == "match" => {
+                        error.to_string()
+                    }
+                    other => panic!("expected invalid argument `match`, got {other:?}"),
+                };
+            assert_eq!(
+                invalid_match(Some("other"), person),
+                "invalid argument `match`: `other` is not an accepted value of `match` (one of: all, fitted)"
+            );
+            for types in [None, Some(" , \t")] {
+                assert_eq!(
+                    invalid_match(Some("fitted"), types),
+                    "invalid argument `match`: Fitted matches need at least one class in `types`."
+                );
+            }
+            for mode in [None, Some("fitted")] {
+                let missing = request(mode, Some("urn:demo:NoSuchClass"));
+                let empty = block_on(kernel.issue(missing, &cap)).unwrap();
+                let expected = if face == "text/plain" {
+                    ""
+                } else {
+                    "@prefix ik: <https://ikigai-rs.dev/ns#> .\n"
+                };
+                assert_eq!(empty.bytes, expected.as_bytes());
+            }
+        }
     }
 
     #[test]
@@ -13572,7 +13704,11 @@ mod tests {
                     .map(|(_, v)| v.clone())
             })
             .collect();
-        assert_eq!(filled, [Some("as".to_string()), None], "{events:?}");
+        assert_eq!(
+            filled,
+            [Some("match,as".to_string()), Some("match".to_string())],
+            "{events:?}"
+        );
     }
 
     /// A tracer that keeps every event, for the denial tests below.

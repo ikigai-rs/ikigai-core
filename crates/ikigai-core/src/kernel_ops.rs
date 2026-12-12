@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::describe::{ArgSpec, Description, InputGroup, ListSeparator};
+use crate::describe::{ArgSpec, Description, InputGroup, ListSeparator, ValueNote};
 use crate::endpoint::{Endpoint, Invocation};
 use crate::error::{Error, Result};
 use crate::grammar::Bindings;
@@ -120,6 +120,15 @@ pub(crate) fn required_scopes(op: &str, verb: Verb) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Shared by the action contract and the kernel's direct request validation.
+pub(crate) fn action_match_arg() -> ArgSpec {
+    ArgSpec::new("match")
+        .summary("include input-free actions by default, or return only fitted matches")
+        .one_of(["all", "fitted"])
+        .value("fitted", ValueNote::new().needs(["types"]))
+        .default_value("all")
+}
+
 /// The description of `urn:kernel:actions` — the capability-scoped action manifold.
 /// Declares `types` so the engine routes `types=` (it only names *declared* inputs)
 /// and `describe urn:kernel:actions` works, surfacing typed action-selection like any
@@ -128,9 +137,12 @@ fn actions() -> Description {
     Description::new("kernel-actions")
         .title("Action selection")
         .summary(
-            "Given the RDF classes of the entities you have, list the endpoints whose required \
-             typed inputs are all satisfied — \"what can I do with these?\". One endpoint IRI \
-             per line; pipe into a `..` map to act on each.",
+            "With `types`, the default lists fitted matches first (actions with at least one \
+             required input and all required inputs satisfied by those classes), then actions \
+             that need no inputs. If nothing fits, return no matches. Use `match=fitted` with \
+             at least one class in `types` to return only fitted matches. Without `types`, the \
+             default lists all actions allowed by the other filters. The text face lists one \
+             endpoint per line.",
         )
         .verb(Verb::Source)
         .verb(Verb::Meta)
@@ -151,6 +163,7 @@ fn actions() -> Description {
                 .summary("only actions that can produce this media type")
                 .optional(),
         )
+        .input(action_match_arg())
         .input(
             ArgSpec::new("as")
                 .summary("response face")

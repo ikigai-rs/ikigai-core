@@ -417,8 +417,12 @@ non-root principal (`docs/design/sub-request-authority.md`).
 `requires(d, v)` be the scopes door d declares for verb v. `Offered(c)` is the set of (d, v)
 with every declared scope satisfied by c under `cap_satisfies` (exact membership, or the
 trailing-`*` family form: `urn:cap:net:*` is satisfied by any held grant under the prefix).
-`urn:kernel:actions` under c lists Reach(Γ) ∩ Offered(c), where Reach is computed by
-**enumeration** of `entries()`. The kernel admits (d, v) for c iff the same predicate holds,
+`urn:kernel:actions` without selection filters lists Reach(Γ) ∩ Offered(c) under c, where
+Reach is computed by **enumeration** of `entries()`. With `types`, it applies class fitting
+after the capability, verb, and output filters. By default it lists the fitted matches first,
+then actions that take no inputs, and returns nothing when no fit survives. `match=fitted`
+omits the input-free matches and requires at least one class in `types`; the library equivalent,
+`ActionQuery::fitted_only`, returns no matches when there are no present classes. The kernel admits (d, v) for c iff the same predicate holds,
 evaluated after resolution and before the cache lookup. Hence what the manifold offers is
 exactly what the kernel admits, relative to the declarations — in both directions for the
 kernel's own operations, which the test sweeps verb by verb, withholding each declared scope

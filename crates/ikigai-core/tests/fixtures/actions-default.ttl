@@ -1,0 +1,16 @@
+@prefix ik: <https://ikigai-rs.dev/ns#> .
+
+<urn:ikigai:match:source:urn:demo:greet> a ik:ActionMatch ;
+    ik:endpoint <urn:demo:greet> ;
+    ik:contract <urn:ikigai:contract:greet:source:b3:d4cdeeccae835cdd914fd04e18c299f34c17050ba918bb12437716ef30c1b86c> ;
+    ik:verb "Source" .
+
+<urn:ikigai:match:source:urn:demo:about> a ik:ActionMatch ;
+    ik:endpoint <urn:demo:about> ;
+    ik:contract <urn:ikigai:contract:about:source:b3:c924efe2e222aadf49d8ca821ffbd209a7c00de678b2f05248de07ea674de7b5> ;
+    ik:verb "Source" .
+
+<urn:ikigai:match:source:urn:demo:help> a ik:ActionMatch ;
+    ik:endpoint <urn:demo:help> ;
+    ik:contract <urn:ikigai:contract:help:source:b3:0a1b1cb86c318c49219af2444b8632245fa62114698baa587fc4c055ce7724b2> ;
+    ik:verb "Source" .
