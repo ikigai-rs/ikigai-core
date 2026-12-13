@@ -277,6 +277,9 @@ pub enum GrantError {
         /// The prefix already in the table that it overlaps.
         other: String,
     },
+    /// The kernel has already served a request, so its grant table is fixed: a grant added
+    /// now could leave answers cached under the old authority (ledger #4959).
+    AfterServing,
 }
 
 impl std::fmt::Display for GrantError {
@@ -295,6 +298,11 @@ impl std::fmt::Display for GrantError {
             GrantError::Overlaps { prefix, other } => write!(
                 f,
                 "the grant for `{prefix}` overlaps the grant for `{other}`; grant prefixes must be disjoint"
+            ),
+            GrantError::AfterServing => write!(
+                f,
+                "the kernel has already served a request, so its grants are fixed; \
+                 declare every grant before the first request"
             ),
         }
     }

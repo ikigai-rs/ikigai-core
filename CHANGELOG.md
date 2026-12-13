@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A kernel's grants are fixed once it has served a request** (ledger #4959).
+  `Kernel::try_with_grants` returns the new `GrantError::AfterServing`, and `with_grants`
+  panics with it, once the kernel has served any request, internal and failed ones
+  included. Before this, grants could be added to a kernel that had served requests (it
+  is taken by value, so only before it is shared) with nothing flushed: a composite that
+  caught a refusal kept its cached answer, keyed without the grant table, and served it
+  under the new authority. Grants declared before the first request, and repeated calls
+  before it, work as before. `GrantError` is `#[non_exhaustive]`, so this is additive.
+
 ## 0.5.13
 
 ### Added

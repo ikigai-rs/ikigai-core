@@ -1030,6 +1030,10 @@ pub struct Kernel {
     /// The host's delegations ([`with_grants`](Self::with_grants)): fixed at construction,
     /// never named or enlarged by a request (ledger #3769).
     grants: crate::grant::Grants,
+    /// Whether the kernel has served any request, internal ones included. Once it has, the
+    /// grant table is fixed: [`try_with_grants`](Self::try_with_grants) refuses, because an
+    /// answer cached under the old table would outlive it (ledger #4959).
+    served: AtomicBool,
     /// The registered cut listeners ([`listen`](Self::listen)). With none registered
     /// a cut pays one atomic load for them.
     listeners: Listeners,
@@ -2551,6 +2555,7 @@ impl Kernel {
             uncached: Mutex::new(UncachedLog::default()),
             seals,
             grants: crate::grant::Grants::default(),
+            served: AtomicBool::new(false),
             listeners: Listeners::default(),
         }
     }
@@ -2780,7 +2785,14 @@ impl Kernel {
 
     /// [`with_grants`](Self::with_grants), with a refusal returned rather than panicked
     /// on, for a host whose grants come from configuration. On `Err` the kernel is
-    /// consumed. Calling it again adds to the table, under the same rules.
+    /// consumed. Calling it again adds to the table, under the same rules, until the
+    /// kernel serves its first request.
+    ///
+    /// ★ Once the kernel has served any request, internal ones included, the table is
+    /// fixed and this returns [`GrantError::AfterServing`](crate::GrantError::AfterServing)
+    /// (ledger #4959). A grant changes authority, and an answer cached under the old table
+    /// (a composite that caught a refusal, say) would otherwise be served under the new one.
+    /// Declare every grant before the first request.
     ///
     /// ```
     /// use std::sync::Arc;
@@ -2814,6 +2826,9 @@ impl Kernel {
         S: IntoIterator<Item = T>,
         T: Into<String>,
     {
+        if *self.served.get_mut() {
+            return Err(crate::GrantError::AfterServing);
+        }
         self.grants = self.grants.extend(&self.root, host, grants)?;
         Ok(self)
     }
@@ -5857,6 +5872,10 @@ impl Kernel {
         capability: &Capability,
         ctx: IssueCtx<'_>,
     ) -> Result<Answer> {
+        // Every request, top-level or not, passes here: from now on the grant table is
+        // fixed (`try_with_grants`). Relaxed is enough, since the table can only change
+        // while the kernel is owned, which orders it after every issue that set this.
+        self.served.store(true, Ordering::Relaxed);
         let Prepared {
             mut request,
             parent,
