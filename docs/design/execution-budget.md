@@ -1,6 +1,8 @@
 # Monotone execution budgets: set by a host, only narrowed
 
-**Status:** design only (ledger #4322). Nothing in the kernel changes. It answers the last
+**Status:** design (ledger #4322), recording the kernel as reviewed on 2026-11-24.
+Since ledger #4985, core also enforces a request pool; it charges cache hits, unlike the
+evaluation-pool recommendation below. Other proposed dimensions remain design only. It answers the last
 follow-up of [overlay-request.md](overlay-request.md) (ledger #1212). The claims about today's
 kernel are pinned by `crates/ikigai-core/tests/execution_budget.rs` and by the existing
 `retry_budget.rs`, `byte_budget.rs` and `negative_caching.rs`. Source reviewed on 2026-11-24

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Resolution trees now have a request limit** (ledger #4985). By default a root issue
+  may issue 1,000,000 sub-requests, including cache hits; further requests return
+  `OverBudget`. Hosts can set `Kernel::with_max_requests` and narrow a run with
+  `IssueContext::with_request_limit`. This changes behavior for larger trees; it is
+  a behavior change, while the additive API is patch-level. **Upgrade:** no persisted
+  state changes. A remote kernel has its own limit; the pool is not carried over the wire.
+
 ## 0.5.14
 
 ### Changed

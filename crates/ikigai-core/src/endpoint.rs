@@ -1648,6 +1648,16 @@ impl<'a> Invocation<'a> {
         self.reborrow_with_run(run)
     }
 
+    /// Reborrow with at most `requests` sub-requests remaining, shared with the parent.
+    pub fn with_request_limit(&self, requests: u64) -> Invocation<'_> {
+        self.reborrow_with_run(self.run.clone().with_request_limit(requests))
+    }
+
+    /// The remaining number of sub-requests in this run, if a pool is present.
+    pub fn requests_remaining(&self) -> Option<u64> {
+        self.run.requests_remaining()
+    }
+
     /// **The same invocation, with its run's byte pool no larger than `bytes`**: a reborrow
     /// like [`with_retries`](Self::with_retries) whose [`collect`](Self::collect) and
     /// sub-requests draw on a child pool of at most `bytes` that also draws from the
