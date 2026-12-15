@@ -900,3 +900,23 @@ fn a_change_opened_after_the_computation_started_and_still_open_at_validation_st
     assert_eq!(body(&quiet), "e[a1, b1]");
     assert!(!quiet.crossed_cut());
 }
+
+#[test]
+fn request_exhaustion_during_retry_returns_the_last_crossed_answer() {
+    let world = swap_world(|swap| {
+        EndpointSpace::new().bind(
+            Exact::new("urn:page"),
+            straddling("urn:test:x", "urn:test:y", true, swap),
+        )
+    });
+    let run = ikigai_core::IssueContext::new().with_request_limit(3);
+    let answer = block_on(world.kernel.issue_with_context(
+        source("urn:page"),
+        &Capability::root(),
+        run.clone(),
+    ))
+    .unwrap();
+    assert_eq!(body(&answer), "old + new");
+    assert_eq!(answer.crossed_cut_attempts(), Some(1));
+    assert_eq!(run.requests_remaining(), Some(0));
+}

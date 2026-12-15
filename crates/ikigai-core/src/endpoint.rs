@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -571,6 +571,8 @@ struct Recorded {
     /// #3792), absolute; `0` before the first. The kernel subtracts the invocation's own
     /// depth to get the depth its result consumed, which is stored with the cache entry.
     reach: AtomicU32,
+    // Sum child costs locally. A delta of the shared pool would include concurrent siblings.
+    descendants: AtomicU64,
     /// Set when a depth refusal occurred anywhere in this invocation's computation: a
     /// sub-request refused with [`Error::DepthExceeded`], or a sub-answer whose own
     /// computation met one, whether or not the endpoint propagated it (ledger #4581).
@@ -630,6 +632,8 @@ pub struct Dependencies {
     /// counts the sub-request's own depth, which is all a non-kernel issuer that restarts
     /// the count ([`Issuer::issue_at_depth`]) can be charged for.
     pub(crate) reach: u32,
+    /// Requests below this answer, including the descendants of cached children.
+    pub(crate) descendants: u64,
     /// Whether no depth refusal occurred anywhere in the resolution, including inside
     /// the computation of every cached entry it was served from (ledger #4581). Written
     /// by the kernel beside `reach`; `true` when the issuer cannot say, and the issuing
@@ -646,6 +650,7 @@ impl Dependencies {
             threads: BTreeSet::new(),
             failure_until: None,
             reach: 0,
+            descendants: 0,
             clean: true,
         }
     }
@@ -747,6 +752,8 @@ impl Recorded {
         at: u32,
     ) {
         self.reached_out.store(true, Ordering::Relaxed);
+        self.descendants
+            .fetch_add(carried.descendants.saturating_add(1), Ordering::Relaxed);
         self.reach
             .fetch_max(carried.reach.max(at), Ordering::Relaxed);
         if !carried.clean || matches!(result, Err(Error::DepthExceeded { .. })) {
@@ -3009,6 +3016,10 @@ impl<'a> Invocation<'a> {
         self.recorded.live_clock.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn descendants(&self) -> u64 {
+        self.recorded.descendants.load(Ordering::Relaxed)
+    }
+
     /// The deepest nesting level this invocation and everything it issued reached
     /// (ledger #3792), absolute: at least its own [`depth`](Self::depth).
     pub(crate) fn reach(&self) -> u32 {
@@ -3080,6 +3091,7 @@ impl<'a> Invocation<'a> {
             threads,
             failure_until: None,
             reach: self.reach(),
+            descendants: self.descendants(),
             clean: self.is_clean(),
         }
     }

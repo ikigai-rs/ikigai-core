@@ -55,8 +55,7 @@ not the capability.
 ## What the run context does today
 
 [`IssueContext`](../../crates/ikigai-core/src/run.rs#L663) is what a run carries from the door
-that issued it down every sub-request, beyond the request and its capability. It holds three
-budgets:
+that issued it down every sub-request, beyond the request and its capability. The original three budgets are compared below.
 
 | | Retries (#1546) | Deadline (#1546) | Bytes buffered (#2238) |
 |---|---|---|---|
@@ -69,9 +68,20 @@ budgets:
 | Missing | no pool; overlays keep their own `attempts` | no deadline | minted at the host's default (64 MiB) |
 | Remote | wire v9 `IssueWith`: what is left, as the server's pool limit | wire v9 `IssueWith`: time left in ms | not carried |
 
-This table describes the code:
+The request pool added in #4985 follows the same narrowing rule.
 
-- Every sub-request form inherits the context, including attenuated sub-requests, confinement
+| Property | Requests |
+|---|---|
+| Host limit | `Kernel::with_max_requests`, default 1,000,000 sub-requests per root |
+| Narrowing | `IssueContext::with_request_limit` and `Invocation::with_request_limit` |
+| Sharing | Fan-out branches and cut retries draw from one pool. Exhaustion during a cut retry returns the last completed answer marked as crossed. |
+| Cache hit | Charge one for each sub-request and add its stored descendant count, including nested hits. The root pays only for descendants. A refusal consumes the available units just as a cold evaluation would. |
+| Context dropped | The limit restarts at `Issuer::issue_at_depth`, `issue_recording`, `issue_in_scope`, `issue_scoped`, `issue_with_parent` and wrappers using the default `issue_in_context`. |
+| Remote | The remote kernel sets its own limit. The wire carries no request pool. |
+
+The tables describe the code:
+
+- Sub-requests through the kernel’s context-aware methods inherit the context, including attenuated sub-requests, confinement
   and a spawned fan-out branch. Each branch clones the same pools
   ([endpoint.rs:2296](../../crates/ikigai-core/src/endpoint.rs#L2296)).
 - At admission the kernel narrows each pool to what the request's capability is entitled to

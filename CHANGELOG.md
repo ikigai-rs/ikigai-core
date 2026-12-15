@@ -5,11 +5,17 @@
 ### Changed
 
 - **Resolution trees now have a request limit** (ledger #4985). By default a root issue
-  may issue 1,000,000 sub-requests, including cache hits; further requests return
-  `OverBudget`. Hosts can set `Kernel::with_max_requests` and narrow a run with
-  `IssueContext::with_request_limit`. This changes behavior for larger trees; it is
-  a behavior change, while the additive API is patch-level. **Upgrade:** no persisted
-  state changes. A remote kernel has its own limit; the pool is not carried over the wire.
+  may issue 1,000,000 sub-requests. A cache hit costs the same as the computation
+  it serves, including all nested requests. Further requests return `OverBudget`.
+  Hosts can set `Kernel::with_max_requests` and narrow a run with
+  `IssueContext::with_request_limit`. Cut retries share the pool. If a retry exhausts
+  it, the kernel returns the last completed answer marked as having crossed a cut.
+  The bound restarts where the run context is dropped, including the `Issuer` methods
+  `issue_at_depth`, `issue_recording`, `issue_in_scope`, `issue_scoped` and
+  `issue_with_parent`, and wrappers using the default `issue_in_context`.
+  Remote kernels have their own limits. **Upgrade** requires no persisted state changes.
+  The API is additive and patch-level. The default changes behavior for larger trees.
+
 
 ## 0.5.14
 

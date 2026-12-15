@@ -140,7 +140,10 @@ fn ackermann(requests: Arc<AtomicU64>) -> Kernel {
             Ok(text(value.to_string().into_bytes()).cacheable())
         })
     });
+    // A(3,10) issues 24,584 requests including the root. Charging each memoized
+    // subtree costs 44,698,324 units, the number of calls below the unmemoized root.
     kernel(EndpointSpace::new().bind(UriTemplate::parse("urn:ack:{m}:{n}").unwrap(), ack))
+        .with_max_requests(44_698_324)
 }
 
 fn number(rep: &Representation) -> u64 {

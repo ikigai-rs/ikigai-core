@@ -2389,6 +2389,7 @@ struct Computed<'c, 'f> {
     trace_notes: Vec<(String, String)>,
     pool: Option<crate::MemoryBudget>,
     reach: u32,
+    descendants: u64,
     clean: bool,
     nothing_written: bool,
     offer: Option<Arc<Offer>>,
@@ -3508,9 +3509,14 @@ impl Kernel {
     }
 
     /// Set the maximum number of sub-requests per root issue, including cache hits.
-    /// The root is free; zero refuses every sub-request. Defaults to
+    /// A hit spends the recorded cost of its whole subtree. Only the root itself is
+    /// free, so zero refuses even a cached root that issued sub-requests. Defaults to
     /// [`DEFAULT_MAX_REQUESTS`]. A host may narrow it further in the issue context.
-    /// This bounds accepted requests, not endpoint CPU time or remote work.
+    ///
+    /// The bound restarts when an issuer drops the run context. This includes
+    /// `Issuer::issue_at_depth`, `issue_recording`, `issue_in_scope`, `issue_scoped`,
+    /// `issue_with_parent` and wrappers using the default `issue_in_context`.
+    /// Remote work and endpoint CPU time are outside the bound.
     pub fn with_max_requests(mut self, max_requests: u64) -> Self {
         self.max_requests = max_requests;
         self
@@ -4235,6 +4241,9 @@ impl Kernel {
         };
         if self.cache.has_failures() {
             if let Some(cached) = self.cache.get_failure(key, started, incoming, admit) {
+                if let Err(error) = run.charge_requests(cached.facts.descendants) {
+                    return Some(Err(error));
+                }
                 if let Some(recording) = trace {
                     let mut notes = vec![
                         (FAILED_NOTE.to_string(), cached.error.kind().to_string()),
@@ -4263,8 +4272,9 @@ impl Kernel {
                         expiry: Expiry::At(cached.until),
                         threads: cached.threads,
                         failure_until: Some(cached.until),
-                        reach: depth + cached.consumed,
-                        clean: cached.clean,
+                        reach: depth + cached.facts.consumed,
+                        descendants: cached.facts.descendants,
+                        clean: cached.facts.clean,
                     };
                 }
                 return Some(Err(cached.error));
@@ -4277,7 +4287,7 @@ impl Kernel {
         // chain's key. The two lookups count the request once (`cache::Pass`). An offer the
         // second makes turns the request back into an ordinary one (`issue_answer`).
         let mut varies = crate::leaf::ContextReads::NONE;
-        let (cached, consumed, stored_row, clean, leaf_hit) = match leaf {
+        let (cached, facts, stored_row, leaf_hit) = match leaf {
             Some((leaf_key, plan)) => {
                 // The base key; a marker there names the set to probe the secondary key
                 // with (ledger #4855), under the values this request has for it.
@@ -4309,35 +4319,39 @@ impl Kernel {
                     }
                 }
                 match found {
-                    crate::cache::LeafLookup::Hit((cached, consumed, row, clean)) => {
+                    crate::cache::LeafLookup::Hit((cached, facts, row)) => {
                         let cached = cached.with_route(&plan.route, |set| {
                             self.cache
                                 .cone_set(plan.route.clone(), vec![Arc::clone(set)])
                         });
-                        (cached, consumed, row, clean, true)
+                        (cached, facts, row, true)
                     }
                     crate::cache::LeafLookup::Marker(_) => unreachable!("handled above"),
                     crate::cache::LeafLookup::Miss(cause) => {
-                        let (cached, consumed, row, clean) = self.cache.get_or_offer_after_leaf(
+                        let (cached, facts, row) = self.cache.get_or_offer_after_leaf(
                             key, cause, started, buffer, incoming, miss, admit,
                         )?;
-                        (cached, consumed, row, clean, false)
+                        (cached, facts, row, false)
                     }
                 }
             }
             None => {
-                let (cached, consumed, row, clean) = self
+                let (cached, facts, row) = self
                     .cache
                     .get_or_offer(key, started, buffer, incoming, miss, admit)?;
-                (cached, consumed, row, clean, false)
+                (cached, facts, row, false)
             }
         };
+        if let Err(error) = run.charge_requests(facts.descendants) {
+            return Some(Err(error));
+        }
         // A hit at depth `d` for an entry that consumed δ reaches `d + δ`: what the
         // issuing invocation's own δ counts (ledger #3792). And it is clean exactly when
         // the stored computation was (ledger #4581).
         if let Some(failed) = failed {
-            failed.reach = depth + consumed;
-            failed.clean = clean;
+            failed.reach = depth + facts.consumed;
+            failed.descendants = facts.descendants;
+            failed.clean = facts.clean;
         }
         // A stored `Replay` is collected by a buffer caller under the run's pool,
         // admitted here only for such a hit: a buffer hit admits nothing.
@@ -4428,7 +4442,8 @@ impl Kernel {
                 &depended,
                 taken,
                 incoming,
-                crate::cache::DepthFacts {
+                crate::cache::ComputationFacts {
+                    descendants: depended.descendants,
                     consumed: depended.reach.saturating_sub(invocation.depth()),
                     at: invocation.depth(),
                     clean: depended.clean,
@@ -4462,7 +4477,7 @@ impl Kernel {
         depended: &Dependencies,
         taken: crate::cache::CutSnapshot,
         incoming: Option<&Provenance>,
-        depth: crate::cache::DepthFacts,
+        facts: crate::cache::ComputationFacts,
         row: u32,
     ) -> Option<(Time, BTreeSet<Thread>)> {
         let stated = stated?;
@@ -4515,7 +4530,7 @@ impl Kernel {
                 &threads,
                 taken,
                 incoming,
-                depth,
+                facts,
                 row,
             )
             .ok()?;
@@ -5851,7 +5866,7 @@ impl Kernel {
                 incoming.as_ref(),
                 // A kernel operation issues no sub-request: it consumes no depth, and
                 // nothing in it can be refused for depth.
-                crate::cache::DepthFacts::ISSUED_NOTHING,
+                crate::cache::ComputationFacts::ISSUED_NOTHING,
                 // Nor is it a constraint: introspection, not throughput.
                 crate::constraint::NO_ROW,
             ) {
@@ -5891,10 +5906,8 @@ impl Kernel {
         if ctx.run.requests_remaining().is_none() {
             ctx.run = ctx.run.with_request_limit(self.max_requests);
         }
-        if ctx.depth > 0 && !ctx.run.take_request() {
-            return Err(Error::OverBudget {
-                detail: "request limit exceeded".into(),
-            });
+        if ctx.depth > 0 {
+            ctx.run.charge_requests(1)?;
         }
         // Every request, top-level or not, passes here: from now on the grant table is
         // fixed (`try_with_grants`). Relaxed is enough, since the table can only change
@@ -6041,6 +6054,7 @@ impl Kernel {
         // The deepest level this computation reached, absolute (ledger #3792): its own
         // depth, raised by every sub-request it issued, a hit counting its entry's δ.
         let mut reach = depth;
+        let mut descendants = 0;
         // Whether no depth refusal occurred anywhere in this computation (ledger #4581).
         let mut clean = true;
         let mut nothing_written = false;
@@ -6124,6 +6138,7 @@ impl Kernel {
             let representation = match endpoint.invoke_body(&invocation).await {
                 Ok(representation) => {
                     reach = invocation.reach();
+                    descendants = invocation.descendants();
                     clean = invocation.is_clean();
                     representation
                 }
@@ -6221,6 +6236,7 @@ impl Kernel {
             trace_notes,
             pool,
             reach,
+            descendants,
             clean,
             nothing_written,
             offer: miss.offer.take(),
@@ -7299,6 +7315,7 @@ impl Kernel {
             mut trace_notes,
             pool,
             reach,
+            descendants,
             clean,
             nothing_written,
             offer,
@@ -7432,8 +7449,9 @@ impl Kernel {
                     taken,
                     self.elapsed_since(started),
                     incoming.as_ref(),
-                    crate::cache::DepthFacts {
+                    crate::cache::ComputationFacts {
                         consumed,
+                        descendants,
                         at: depth,
                         clean,
                     },
@@ -7468,6 +7486,7 @@ impl Kernel {
         // How deep this computation went, for the invocation that issued it (ledger #3792).
         if let Some(failed) = failed {
             failed.reach = reach;
+            failed.descendants = descendants;
             failed.clean = clean;
         }
 
@@ -7703,7 +7722,8 @@ impl Kernel {
     /// a piped upstream), is returned marked: [`Representation::crossed_cut`], and
     /// `urn:kernel:uncached` says `cut-in-flight after N attempts` when the store declined it.
     /// `with_cut_retries(0)` validates and marks without retrying. A cache hit is never
-    /// marked.
+    /// marked. All attempts share the request pool. If a retry exhausts it, the last
+    /// completed answer is returned marked with its attempt number.
     ///
     /// Recommended, when a host opts in: `2`.
     pub fn with_cut_retries(mut self, retries: u32) -> Self {
@@ -7740,6 +7760,7 @@ impl Kernel {
             validated: _,
         } = ctx;
         let mut attempt = 0u32;
+        let mut last_crossed = None;
         loop {
             attempt += 1;
             let unresendable = Arc::new(std::sync::atomic::AtomicBool::new(piped));
@@ -7766,15 +7787,22 @@ impl Kernel {
                 .await;
             let mut answer = match answer {
                 Ok(answer) => answer,
+                Err(Error::OverBudget { detail })
+                    if detail == crate::run::REQUEST_LIMIT_EXCEEDED =>
+                {
+                    return last_crossed.ok_or(Error::OverBudget { detail });
+                }
                 Err(error) => return Err(error),
             };
             if hit || !self.cache.crossed(answer.thread_set(), taken) {
                 return Ok(answer);
             }
+            answer.mark_crossed(attempt);
             if attempt > retries || unresendable.load(Ordering::Relaxed) {
-                answer.mark_crossed(attempt);
                 return Ok(answer);
             }
+            // A retry shares the pool and may run out before it produces an answer.
+            last_crossed = Some(answer);
         }
     }
 

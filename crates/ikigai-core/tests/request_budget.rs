@@ -160,3 +160,111 @@ fn fan_out_and_context_clones_share_a_pool() {
             .is_ok()
     );
 }
+
+#[test]
+fn composite_hits_spend_the_same_pool_as_cold_evaluation() {
+    let mid = AsyncFnEndpoint::new("mid", |inv| {
+        Box::pin(async move {
+            for target in ["urn:a", "urn:b", "urn:c"] {
+                inv.issue(source(target)).await?;
+            }
+            Ok(text().cacheable())
+        })
+    });
+    let runner = AsyncFnEndpoint::new("runner", |inv| {
+        Box::pin(async move { inv.issue(source("urn:mid")).await })
+    });
+    let mut space = EndpointSpace::new()
+        .bind(Exact::new("urn:runner"), runner)
+        .bind(Exact::new("urn:mid"), mid);
+    for target in ["urn:a", "urn:b", "urn:c"] {
+        space = space.bind(
+            Exact::new(target),
+            FnEndpoint::new(target, |_| Ok(text().cacheable())),
+        );
+    }
+    let kernel = Kernel::new(Arc::new(space)).with_max_requests(3);
+    let root = Capability::root();
+    for warm in [false, true] {
+        if warm {
+            block_on(kernel.issue(source("urn:mid"), &root)).unwrap();
+            assert!(kernel.is_cached(&source("urn:mid"), &root));
+        }
+        let run = IssueContext::new().with_request_limit(3);
+        let result = block_on(kernel.issue_with_context(source("urn:runner"), &root, run.clone()));
+        assert!(
+            matches!(result, Err(Error::OverBudget { .. })),
+            "warm={warm}: {result:?}"
+        );
+        assert_eq!(run.requests_remaining(), Some(0));
+    }
+}
+
+#[test]
+fn dropping_the_run_restarts_the_pool_even_at_depth() {
+    use ikigai_core::{Issuer, Scope};
+    let leaf = FnEndpoint::new("leaf", |inv| {
+        assert_eq!(inv.requests_remaining(), Some(0));
+        Ok(text())
+    });
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind(Exact::new("urn:leaf"), leaf),
+    ))
+    .with_max_requests(1);
+    for _ in 0..2 {
+        block_on(kernel.issue_at_depth(
+            source("urn:leaf"),
+            &Capability::root(),
+            None,
+            None,
+            Scope::empty(),
+            7,
+        ))
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_cached_root_includes_the_subtrees_of_its_cached_children() {
+    let mid = AsyncFnEndpoint::new("mid", |inv| {
+        Box::pin(async move {
+            inv.issue(source("urn:leaf")).await?;
+            Ok(text().cacheable())
+        })
+    });
+    let runner = AsyncFnEndpoint::new("runner", |inv| {
+        Box::pin(async move {
+            for result in inv
+                .fan_out(vec![source("urn:mid"), source("urn:mid")])
+                .await
+            {
+                result?;
+            }
+            Ok(text().cacheable())
+        })
+    });
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new()
+            .bind(Exact::new("urn:runner"), runner)
+            .bind(Exact::new("urn:mid"), mid)
+            .bind(
+                Exact::new("urn:leaf"),
+                FnEndpoint::new("leaf", |_| Ok(text().cacheable())),
+            ),
+    ))
+    .with_leaf_key(true);
+    let root = Capability::root();
+    block_on(kernel.issue(source("urn:leaf"), &root)).unwrap();
+    block_on(kernel.issue(source("urn:mid"), &root)).unwrap();
+    for limit in [5, 4, 3] {
+        let run = IssueContext::new().with_request_limit(limit);
+        let result = block_on(kernel.issue_with_context(source("urn:runner"), &root, run.clone()));
+        if limit < 4 {
+            assert!(matches!(result, Err(Error::OverBudget { .. })));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(run.requests_remaining(), Some(limit.saturating_sub(4)));
+        assert!(kernel.is_cached(&source("urn:runner"), &root));
+    }
+}

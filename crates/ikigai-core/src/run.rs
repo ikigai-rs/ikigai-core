@@ -194,6 +194,8 @@ impl RetryBudget {
 #[derive(Clone, Debug)]
 struct Pool(Arc<PoolCell>);
 
+pub(crate) const REQUEST_LIMIT_EXCEEDED: &str = "request limit exceeded";
+
 #[derive(Debug)]
 struct PoolCell {
     left: AtomicU64,
@@ -790,8 +792,29 @@ impl IssueContext {
         self.requests.as_ref().map(Pool::remaining)
     }
 
-    pub(crate) fn take_request(&self) -> bool {
-        self.requests.as_ref().is_some_and(|pool| pool.try_take(1))
+    /// Spend the part of a cached subtree that would run before the first refusal.
+    /// Retry a contested take against the new remainder, including any narrower pool.
+    pub(crate) fn charge_requests(&self, amount: u64) -> crate::Result<()> {
+        if amount == 0 {
+            return Ok(());
+        }
+        let pool = self
+            .requests
+            .as_ref()
+            .expect("kernel admitted the request pool");
+        let mut charge = amount;
+        while !pool.try_take(charge) {
+            charge = pool.remaining().min(amount);
+            if charge == 0 {
+                break;
+            }
+        }
+        if charge < amount {
+            return Err(crate::Error::OverBudget {
+                detail: REQUEST_LIMIT_EXCEEDED.into(),
+            });
+        }
+        Ok(())
     }
 
     /// The run's byte pool, `None` until a door or the kernel mints one. Every request

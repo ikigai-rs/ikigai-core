@@ -473,3 +473,39 @@ fn an_answer_supersedes_a_cached_failure_under_the_same_key() {
     .unwrap();
     assert!(!cache.contains("failures"), "{cache}");
 }
+
+#[test]
+fn a_cached_failure_charges_its_subrequests() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let runs = calls.clone();
+    let failing = AsyncFnEndpoint::new("failing", move |inv| {
+        runs.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            inv.issue(source("urn:leaf")).await?;
+            inv.failure_expires_in(Duration::from_secs(10));
+            Err(Error::Unavailable("down".into()))
+        })
+    });
+    let space = EndpointSpace::new()
+        .bind(Exact::new("urn:down"), failing)
+        .bind(
+            Exact::new("urn:leaf"),
+            FnEndpoint::new("leaf", |_| Ok(text("ok").cacheable())),
+        );
+    let kernel = Kernel::new(Arc::new(space)).with_clock(Moving::at(START));
+    for limit in [1, 1, 0] {
+        let run = ikigai_core::IssueContext::new().with_request_limit(limit);
+        let result = block_on(kernel.issue_with_context(
+            source("urn:down"),
+            &Capability::root(),
+            run.clone(),
+        ));
+        if limit == 0 {
+            assert!(matches!(result, Err(Error::OverBudget { .. })));
+        } else {
+            assert!(matches!(result, Err(Error::Unavailable(_))));
+        }
+        assert_eq!(run.requests_remaining(), Some(0));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
