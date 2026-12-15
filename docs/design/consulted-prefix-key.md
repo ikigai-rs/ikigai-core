@@ -1,0 +1,216 @@
+# A cache key on the consulted prefix of the chain
+
+Status: **stage 1 built behind a switch** (ledger #4984, stage 1 of
+[#548](http://localhost:1062/l/default/item/548)), off by default:
+`Kernel::with_prefix_shadow(true)`. Stage 1 records and measures; it changes nothing that is
+served. Whether a later stage serves from a prefix key is decided from the numbers it
+produces. Brian, 2026-12-15: "record and measure first; serving must not change."
+
+## What the key is today, and what it over-partitions
+
+A kept answer is keyed on the request id after every rewrite, the capability's fingerprint,
+and the fingerprint of the **whole** resolution chain (`Scope::fingerprint`). That is exact
+and coarse: two chains that differ only in members the computation never consulted hold two
+entries for one answer. [Resolution context](resolution-context.md) calls this "sound and
+over-partitioned" and leaves the fix to #548.
+
+A key on the consulted **prefix** of the chain would share those entries. This note states
+the rules a prefix must follow to be sound, how stage 1 records it without serving it, and how
+a serving stage would look up.
+
+## The consulted order is the walk's order, not the injection order
+
+`Scope::consulted` is the one walk resolution and selection share: the host's corridors
+innermost first, then the level stack innermost first, then the confined corridors, then the
+root unless the chain is severed. A request is answered by the FIRST member of that walk that
+hits, after every member before it missed. So what an answer is a function of is a prefix of
+the walk, and the walk's order is the one the prefix must be counted in.
+
+The injection order is a different order. The level stack sits between the host's corridors
+and the confined ones although a level is never injected; a confined corridor is consulted
+after the levels although it was placed after the host's corridors; and the most recently
+injected corridor is consulted first. A prefix counted in injection order would cover members
+the walk never reached and miss members it did. `Scope::member_ids` lists the members in walk
+order, and `resolve_observed` reports positions in that same order
+(`chain_members_follow_the_consulted_order` pins the agreement).
+
+## The rules
+
+### R per resolution
+
+For one resolution, `R` is the position (one-based, in consulted order) of the member that
+answered. A miss runs off the end of the chain: every member was asked, so the answer to a
+miss is a function of the whole chain and is **EXACT**. An exact key covers the whole chain,
+never a prefix: a corridor added anywhere could bind the name.
+
+The walk already knows the position. Normal resolution passes a no-op observer to
+`resolve_observed`; with the shadow on, the kernel takes the walk through
+`resolve_noting_confined`, which now also returns the position of the hit. One walk, as
+before: the shadow adds no second traversal.
+
+A stream builtin is answered from the kernel's own space ahead of the chain, so its `R` is
+`0`.
+
+### Composition, re-based
+
+A kept answer's `R` is the greatest of its own resolution's `R` and each sub-request's `R`
+**re-based** onto the parent's chain. A sub-request runs in the parent's *resolved* scope:
+the level stack is replaced by the levels the parent's endpoint was found in
+(`Scope::descend`), and a confinement replaces the confined corridors and severs the root.
+So the sub-request's positions are not the parent's positions.
+
+Re-basing tags every member of the child's prefix with its position in the requesting chain,
+and takes the greatest tag. Members are compared by identity (`MemberId`): a corridor by the
+identity it was injected under and whether the host or a confinement placed it, a level by
+its name, the root as the root. A member the parent's chain does not have (a level the
+parent's endpoint was found in, a corridor the parent's endpoint confined itself to)
+contributes nothing: it was reached through the member that answered the parent, which the
+parent's own `R` already covers. A member on the chain twice (a level that recurs, not
+consecutively) is tagged with its later position, so the result is never short. EXACT is the
+OR over the answer and its children.
+
+Why re-basing is needed, the item's example (`a_sub_answer_is_rebased_onto_the_chain_that_issued_it`):
+`p` in ⟨N1, N2, C3a⟩ (two levels and a confined corridor) is answered at N2, position 2. Its
+endpoint was found in N2, so its sub-request runs in ⟨N2, C3a⟩, and is answered by C3a, the
+child's position 2. That is p's position 3. A raw `R` of 2 would key p's answer on the
+prefix ⟨N1, N2⟩, which ⟨N1, N2, C3b⟩ shares, and there a fresh evaluation differs (C3b
+binds the child's name to something else). Re-based, p's `R` is 3 and the two never share.
+
+### A cache hit contributes the `R` stored with its entry
+
+A sub-request served from the cache contributes the `R` recorded when its entry was kept,
+re-based the same way. Never a re-traversal (the hit does not re-run the computation, so it
+cannot observe its sub-requests), and never a mark counted from the chain's **tail**. An
+entry's key holds its whole chain's fingerprint, so a hit is always in the very chain the
+entry was kept in, and a count from the head names the same members it named then. A count
+from the **tail** ("all but the last k members") names members only relative to a chain's
+length, and re-basing hands the count to a chain of another length: the item's example is an
+entry kept in ⟨A, X, Z⟩ with `R` 2, hit as a child in ⟨A, X⟩, which must give the parent
+`R` 3, not 2. Stage 1 stores `R` counted from the head, with the entry's key, and re-bases
+the members it names. Pinned by
+`a_hit_reports_the_prefix_stored_with_its_entry`: the second parent's child is a hit, and the
+parent records exactly the `R` the first parent's computation did.
+
+### Answers that need the whole chain stay EXACT
+
+- `Meta`: its description and any transreption of it read the resolved scope.
+- Selection: `select_transreptor`, `select_transreptor_with` and `select_action` walk every
+  member of the chain (`Scope::view`), so an invocation that called one is EXACT.
+- Kernel operations: one whose subject includes the chain (`kernel_ops::depends_on_chain`) is
+  EXACT. Stage 1 also reports every kernel operation a sub-request reaches as EXACT, which is
+  conservative for the ones keyed with no chain at all.
+- A failure, a sub-request whose issuer is not this kernel, an entry the shadow did not
+  record, and a leaf hit (ledger #4844) report no prefix, and a parent counts that as EXACT.
+
+### Time
+
+A run reads the chain's clock without resolving anything (`Invocation::now`,
+`clock_pinned`). The prefix fingerprint therefore hashes the chain's pinned instant (and
+whether its clock is fixed) whenever the chain carries one, wherever its temporal corridor
+sits. That keeps exactly what the whole key keeps of time.
+
+## Stage 1: the shadow
+
+With `Kernel::with_prefix_shadow(true)`:
+
+1. The kernel records each request's own `R` from the walk.
+2. Each invocation folds in what its sub-answers report (`Dependencies::consulted`, beside
+   `reach` and `clean` on the channel a sub-answer already reports through), as members of
+   the chain the sub-request was issued in. A selection marks it EXACT.
+3. When the answer is computed, the kernel re-bases the children's members onto the
+   request's chain and takes the greatest of them and its own `R`.
+4. For every answer it keeps, it computes the prefix fingerprint `fp(R)`
+   (`Scope::prefix_fingerprint`) beside the real key and records `(request, capability,
+   fp(R))` against the whole key. A later hit on that entry reads its `R` from there.
+5. It counts, and exposes on `Kernel::prefix_shadow_counts` and the `urn:kernel:cache` text
+   face (a `prefix shadow` line, printed only with the switch on):
+   - `kept`, and of those `exact`;
+   - `shared` (*would share*): kept answers whose prefix key was already recorded under
+     another whole-chain key, the answers a prefix key would have shared;
+   - `consulted_members` against `chain_members`: per kept answer, the consulted closure's
+     size against the chain's length, summed;
+   - `whole_keys` against `prefix_keys`: the entries a prefix key would not have held;
+   - `untracked`: kept answers past the table's bound (`SHADOW_KEYS`, 65,536 whole keys),
+     whose later hits count as EXACT.
+
+No lookup, no store, no answer and no trace changes. Pinned by
+`the_shadow_changes_nothing_that_is_served`, and by the whole test suite run with the shadow
+forced on (the pull request reports that run).
+
+With the switch off the kernel holds `None`, and the hit path pays one branch on it; the walk
+is the one it always was unless grants are declared.
+
+## A serving stage, if the numbers justify one
+
+The lookup would follow the leaf key's two-stage lookup (ledger #4855), its precedent: a
+**marker** under `(request, capability)` lists the `R` values seen for that request and
+capability, at most a few, and the lookup makes at most that many probes, one per `R`, each
+under `(request, capability, fp(R))` computed from the requesting chain. A probe that hits is
+served. An EXACT answer is stored under its whole key and found by the probe the marker lists
+for it. The marker only grows, as the leaf marker does, and its bound is the number of
+distinct `R` values a request is answered at, which is small: the chain is short.
+
+The store keeps the whole key's answer under the prefix key instead, so the number of
+entries falls by exactly the `whole_keys - prefix_keys` stage 1 counts.
+
+**The cone.** Cone validity (ledger #4681) builds its sets for the chain's key, and today
+it refuses every key that is not the chain's: the leaf key is off whenever the cone decides
+validity. A serving stage must do the same (prefix key off under the cone), or build the
+cone's sets for the prefix key. Stage 1 serves nothing, so it runs under the cone unchanged.
+
+## "Same name, same doors"
+
+A prefix key shares an answer between two chains that agree on the members the answer
+consulted, by **name**: a corridor's claimed identity, a level's name. It relies on the claim
+every name in the chain already makes (`Scope` docs, "A corridor's name is a claim"): two
+members under one name have the same doors. The whole-chain fingerprint relies on that claim
+too; the prefix key relies on it for fewer members.
+
+The claim is safe for an **immutable** space that carries no thread: its doors never change,
+so the same name names the same doors for as long as the name lives. A mutable space hangs
+its answers from its thread (`Threaded`, `dynamic::MissRecord`): a swap cuts the thread and
+every answer that consulted it, under any key. The prefix adds one case to think through: a
+member *after* the prefix that later binds the name changes nothing, because the walk stops
+at the member that answered and never reaches it.
+
+## What stage 1 measured
+
+Release build, 16 cores, 2026-12-15, the median of each bench's own repetitions.
+
+**The switch off costs nothing measurable.** `examples/hot_path.rs`, ns per request,
+before this change (main at `b89eecf`) and after it with the switch off (two runs), and with
+`HOT_PATH_PREFIX_SHADOW=1` (two runs):
+
+| point | before | off | on |
+|---|---:|---:|---:|
+| chain 64, not stored | 2223 | 2204, 2176 | 2304, 2295 |
+| chain 64, stored | 3009 | 3010, 2970 | 3444, 3492 |
+| chain 1000, stored | 3184 | 3143, 2972 | 3451, 3499 |
+| hit at depth 1 | 979 | 925, 851 | 960, 963 |
+| hit at depth 32 | 981 | 925, 873 | 974, 962 |
+| Ackermann A(3,10) | 4103 | 4043, 3902 | 4385, 4399 |
+
+On, a stored answer pays about 450 ns (the member list, the prefix hash and the table's
+lock), a hit about 50 to 100 ns (its stored `R` and the member list it reports). That is a
+measurement's cost, paid only by a host that asks for the numbers.
+
+**On the existing benches a prefix key would share nothing.** `examples/leaf_key.rs` with
+`LEAF_KEY_PREFIX_SHADOW=1` runs its edit stream (leaves read in the empty chain and inside one
+of four rotating corridors, composites over them, an edit between passes) with the shadow on:
+
+```text
+prefix shadow  kept 1208, exact 0, would share 0; consulted 2056 of 2056 chain members; 85 whole keys, 85 prefix keys
+```
+
+Every answer consulted its whole chain. That is the walk's order at work, not a defect: the
+host's corridors are consulted FIRST, so an answer the root gives is a function of every
+corridor ahead of it, each of which missed. A prefix shares only where the member that
+answered sits ahead of the members two chains differ in: an inner corridor that answers
+ahead of differing outer ones (the `with_prefix_shadow` example), or a level that answers ahead
+of a confinement or of corridors placed after it. The hot path's kernels resolve in the empty
+chain, where the prefix is the root and nothing can differ.
+
+So the decision on a serving stage waits on the same counts from a real host (gonk, the cli),
+where levels and corridors are in use: the shape that would pay is many chains sharing their
+inner members and differing behind the member that answers. If a host's corridors are mostly
+"miss, then the root", the counts will say so, and a prefix key is not worth building.

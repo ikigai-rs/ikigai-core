@@ -161,7 +161,7 @@ struct Chain {
 /// — with no name — a process-unique number, so it shares a cache entry with its
 /// own clones and nothing else.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum CorridorIdentity {
+pub(crate) enum CorridorIdentity {
     Named(Iri),
     Anonymous(u64),
 }
@@ -627,6 +627,15 @@ impl Scope {
         self.clone().edit(|chain| chain.levels = path)
     }
 
+    /// This chain descended into `levels` (innermost first), for a test that needs a
+    /// chain with a level stack without a resolution to derive it (ledger #4984).
+    #[cfg(test)]
+    pub(crate) fn descend_into(&self, levels: &[&Level]) -> Scope {
+        self.descend(LevelPath(
+            levels.iter().map(|level| Arc::clone(&level.core)).collect(),
+        ))
+    }
+
     /// The level stack this chain consults after the host's corridors — the levels
     /// the endpoint issuing a request in this chain was found in, innermost first.
     /// Empty for every chain a host builds ([`Scope::empty`], injection,
@@ -789,12 +798,20 @@ impl Scope {
     /// which member each level was entered from, so the rule fails closed: a level
     /// entered from a host corridor of a confined chain gets no grant either. With no
     /// confinement on the chain, the levels are the host's tree and the root is the root.
+    ///
+    /// The third value is the position, in [`consulted`](Self::consulted) order, of the
+    /// member that answered (`None` on a miss): what the consulted-prefix shadow
+    /// (ledger #4984, `crate::prefix`) records as the request's own `R`.
     pub(crate) fn resolve_noting_confined(
         &self,
         request: &Request,
         root: &Arc<dyn Space>,
         seals: &Seals,
-    ) -> (std::result::Result<Resolution, SealBreach>, bool) {
+    ) -> (
+        std::result::Result<Resolution, SealBreach>,
+        bool,
+        Option<usize>,
+    ) {
         // The first position in `consulted` order that is not the host's, on a chain
         // with a confinement; `None` when every member is the host's.
         let endpoint_chosen_from = self
@@ -811,7 +828,74 @@ impl Scope {
             (Some(from), Some(at)) => at >= from,
             _ => false,
         };
-        (resolution, chosen)
+        (resolution, chosen, hit_at)
+    }
+
+    /// Every member of the chain by the identity it has in the chain, in
+    /// [`consulted`](Self::consulted) order (ledger #4984): what a sub-request's
+    /// consulted prefix is re-based by. Two members are the same member exactly when
+    /// their ids are equal; a corridor's id is its claimed identity and whether the
+    /// host put it there or a confinement did, a level's is its name, the root is the
+    /// root.
+    pub(crate) fn member_ids(&self) -> Vec<MemberId> {
+        let mut ids = Vec::new();
+        if let Some(chain) = self.chain.as_ref() {
+            let (behind, host) = chain.identities.split_at(chain.confined);
+            ids.extend(host.iter().rev().cloned().map(MemberId::Host));
+            ids.extend(
+                chain
+                    .levels
+                    .0
+                    .iter()
+                    .map(|level| MemberId::Level(level.name.clone())),
+            );
+            ids.extend(behind.iter().rev().cloned().map(MemberId::Confined));
+        }
+        if !self.is_severed() {
+            ids.push(MemberId::Root);
+        }
+        ids
+    }
+
+    /// How many members the chain consults when nothing answers: its length in
+    /// [`consulted`](Self::consulted) order, the root counted when it is present.
+    pub(crate) fn member_count(&self) -> usize {
+        match self.chain.as_ref() {
+            None => 1,
+            Some(chain) => {
+                chain.injected.len() + chain.levels.0.len() + usize::from(!chain.severed)
+            }
+        }
+    }
+
+    /// The fingerprint of the chain's first `r` members in
+    /// [`consulted`](Self::consulted) order (ledger #4984): what a key on the consulted
+    /// prefix would hold where today's key holds the whole chain's
+    /// [`fingerprint`](Self::fingerprint). Each member is hashed by its [`MemberId`],
+    /// kind included, so a host's corridor and a confined one under one name differ.
+    /// The chain's pinned instant is hashed whenever the chain has one, wherever its
+    /// corridor sits: a run reads the clock without resolving anything, so the prefix
+    /// keeps what the whole key keeps of time. Never equal to a whole chain's
+    /// fingerprint by construction (its own derive-key context), and only ever compared
+    /// with other prefix fingerprints.
+    pub(crate) fn prefix_fingerprint(&self, r: usize) -> u64 {
+        let mut hasher = blake3::Hasher::new_derive_key("ikigai.consulted-prefix.v0");
+        for id in self.member_ids().iter().take(r) {
+            id.feed(&mut hasher);
+        }
+        if let Some(chain) = self.chain.as_ref() {
+            if let Some(instant) = chain.instant {
+                let tag = if chain.clock.as_ref().is_some_and(|clock| clock.is_fixed()) {
+                    4
+                } else {
+                    5
+                };
+                crate::hashing::feed_u8(&mut hasher, tag);
+                hasher.update(&instant.as_millis().to_le_bytes());
+            }
+        }
+        let digest = hasher.finalize();
+        u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"))
     }
 
     /// [`resolve_in`](Self::resolve_in), telling `observe` what the walk did with
@@ -1014,6 +1098,51 @@ impl Scope {
         let mut spaces: Vec<Arc<dyn Space>> = ahead.into_iter().collect();
         spaces.extend(self.consulted(root).cloned());
         ChainView { spaces }
+    }
+}
+
+/// One member of a chain by the identity it has there ([`Scope::member_ids`]), for
+/// re-basing a sub-request's consulted prefix onto the chain that issued it (ledger
+/// #4984, `crate::prefix`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MemberId {
+    /// A corridor the host injected.
+    Host(CorridorIdentity),
+    /// A level on the level stack, by name.
+    Level(Iri),
+    /// A corridor a confinement placed.
+    Confined(CorridorIdentity),
+    /// The kernel's root space.
+    Root,
+}
+
+impl MemberId {
+    fn feed(&self, hasher: &mut blake3::Hasher) {
+        let corridor = |hasher: &mut blake3::Hasher, identity: &CorridorIdentity| match identity {
+            CorridorIdentity::Named(name) => {
+                crate::hashing::feed_u8(hasher, 1);
+                crate::hashing::feed_str(hasher, name.as_str());
+            }
+            CorridorIdentity::Anonymous(id) => {
+                crate::hashing::feed_u8(hasher, 2);
+                hasher.update(&id.to_le_bytes());
+            }
+        };
+        match self {
+            MemberId::Host(identity) => {
+                crate::hashing::feed_u8(hasher, 1);
+                corridor(hasher, identity);
+            }
+            MemberId::Level(name) => {
+                crate::hashing::feed_u8(hasher, 2);
+                crate::hashing::feed_str(hasher, name.as_str());
+            }
+            MemberId::Confined(identity) => {
+                crate::hashing::feed_u8(hasher, 3);
+                corridor(hasher, identity);
+            }
+            MemberId::Root => crate::hashing::feed_u8(hasher, 4),
+        }
     }
 }
 

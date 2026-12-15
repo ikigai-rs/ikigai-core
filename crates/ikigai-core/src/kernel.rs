@@ -973,6 +973,9 @@ pub struct Kernel {
     /// instead of the chain ([`with_leaf_key`](Self::with_leaf_key)). Off by default
     /// (ledger #4844).
     leaf_key: bool,
+    /// The consulted-prefix shadow ([`with_prefix_shadow`](Self::with_prefix_shadow)):
+    /// `None` unless a host turns it on (ledger #4984). It measures and serves nothing.
+    prefix_shadow: Option<Arc<crate::prefix::PrefixShadow>>,
     /// The leaf identities this kernel assigned (ledger #4844): one token per endpoint
     /// instance, never reused. Empty unless the leaf key is on.
     leaf_ids: crate::leaf::LeafIdentities,
@@ -2344,6 +2347,9 @@ impl Drop for OpenChange<'_> {
 /// rewritten and defaulted, where it resolved, and the facts of the resolution, moved back
 /// into the async body whole (ledger #4672).
 struct Prepared<'f> {
+    /// The members this request's own resolution consulted (ledger #4984), read only
+    /// with the consulted-prefix shadow on.
+    consulted_at: Option<usize>,
     request: Request,
     parent: Option<u64>,
     incoming: Option<Provenance>,
@@ -2378,6 +2384,9 @@ struct Prepared<'f> {
 /// What [`Kernel::store_computed`] finishes: a computed answer and the facts of the
 /// resolution that produced it, moved out of `issue_answer`'s frame whole (ledger #4672).
 struct Computed<'c, 'f> {
+    /// What this computation consulted of its chain (ledger #4984), read only with the
+    /// consulted-prefix shadow on.
+    consulted: crate::prefix::Reached,
     request: Request,
     capability: &'c Capability,
     representation: Representation<crate::Body>,
@@ -2540,6 +2549,7 @@ impl Kernel {
             clean_reuse: true,
             cone_validity: crate::cache::forced_shadow(),
             leaf_key: false,
+            prefix_shadow: None,
             leaf_ids: crate::leaf::LeafIdentities::default(),
             cut_retries: None,
             failure_ceiling: DEFAULT_FAILURE_CEILING,
@@ -3675,6 +3685,83 @@ impl Kernel {
         self
     }
 
+    /// Record, for every answer this kernel keeps, the PREFIX of its resolution chain the
+    /// answer was a function of, and count what a cache key on that prefix would have
+    /// shared (builder; ledger #4984, stage 1 of #548,
+    /// `docs/design/consulted-prefix-key.md`). **Off by default**, and a measurement
+    /// only, on or off: no lookup, no store, no answer, no trace changes. Read the counts
+    /// with [`prefix_shadow_counts`](Self::prefix_shadow_counts) or on the
+    /// `urn:kernel:cache` text face, which prints a `prefix shadow` line only with the
+    /// switch on.
+    ///
+    /// An answer's prefix is `R` members of its chain in consulted order: the member
+    /// that answered its own resolution, and every member a sub-answer consulted,
+    /// re-based onto this chain; a cache hit reports the `R` recorded with its entry. An
+    /// answer that needs the whole chain (a miss on the way, a `Meta`, a selection, a
+    /// chain-reading kernel operation) is EXACT. The table remembers at most
+    /// [`SHADOW_KEYS`](crate::SHADOW_KEYS) whole keys, so it is bounded beside a
+    /// bounded cache.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use futures::executor::block_on;
+    /// use ikigai_core::{
+    ///     Capability, EndpointSpace, Exact, FnEndpoint, Iri, Kernel, ReprType, Representation,
+    ///     Request, Scope, Verb,
+    /// };
+    ///
+    /// let door = || {
+    ///     let door = FnEndpoint::new("door", |_| {
+    ///         Ok(Representation::new(ReprType::new("text/plain"), b"hi".to_vec()).cacheable())
+    ///     });
+    ///     Arc::new(EndpointSpace::new().bind(Exact::new("urn:door"), door))
+    /// };
+    /// let kernel = Kernel::new(Arc::new(EndpointSpace::new())).with_prefix_shadow(true);
+    /// let cap = Capability::root();
+    /// let iri = |name: &str| Iri::parse(name).unwrap();
+    /// // The corridor `urn:ctx:a` answers, consulted first, ahead of an outer corridor
+    /// // that differs between the two chains and is never asked.
+    /// let chain = |outer: &str| {
+    ///     Scope::empty()
+    ///         .with_named(iri(outer), Arc::new(EndpointSpace::new()))
+    ///         .with_named(iri("urn:ctx:a"), door())
+    /// };
+    /// let get = || Request::new(Verb::Source, iri("urn:door"));
+    /// block_on(kernel.issue_in(get(), &cap, chain("urn:ctx:x"))).unwrap();
+    /// block_on(kernel.issue_in(get(), &cap, chain("urn:ctx:y"))).unwrap();
+    /// // Two entries, as without the switch: serving is unchanged.
+    /// assert_eq!(kernel.cache_len(), 2);
+    /// let counts = kernel.prefix_shadow_counts().unwrap();
+    /// assert_eq!((counts.kept, counts.whole_keys), (2, 2));
+    /// // A key on the consulted prefix ⟨urn:ctx:a⟩ would have held one, and shared it.
+    /// assert_eq!((counts.prefix_keys, counts.shared), (1, 1));
+    /// assert_eq!((counts.consulted_members, counts.chain_members), (2, 6));
+    /// ```
+    pub fn with_prefix_shadow(mut self, on: bool) -> Self {
+        self.prefix_shadow = on.then(Default::default);
+        self
+    }
+
+    /// What the consulted-prefix shadow recorded for `request`'s kept answer in
+    /// `scope`, for a test (ledger #4984).
+    #[cfg(test)]
+    pub(crate) fn prefix_reached(
+        &self,
+        request: &Request,
+        capability: &Capability,
+        scope: &Scope,
+    ) -> Option<crate::prefix::Reached> {
+        let key =
+            CacheKey::new(request.id(), capability_key(capability)).in_scope(scope.fingerprint());
+        self.prefix_shadow.as_ref()?.stored(&key)
+    }
+
+    /// What the consulted-prefix shadow has measured ([`with_prefix_shadow`](Self::with_prefix_shadow)),
+    /// `None` with the switch off.
+    pub fn prefix_shadow_counts(&self) -> Option<crate::prefix::PrefixShadowCounts> {
+        self.prefix_shadow.as_ref().map(|shadow| shadow.counts())
+    }
+
     /// Say that `endpoint` changed its behavior IN PLACE (ledger #4844): a reload or a
     /// reconfiguration that keeps the same instance. Its leaf identity's generation
     /// rotates and the instance's own thread is cut, so nothing it computed before is
@@ -4251,6 +4338,7 @@ impl Kernel {
                         failure_until: Some(cached.until),
                         reach: depth + cached.consumed,
                         clean: cached.clean,
+                        consulted: None,
                     };
                 }
                 return Some(Err(cached.error));
@@ -4324,6 +4412,15 @@ impl Kernel {
         if let Some(failed) = failed {
             failed.reach = depth + consumed;
             failed.clean = clean;
+            // ★ A HIT REPORTS THE PREFIX RECORDED WITH ITS ENTRY (ledger #4984), counted
+            // from the head of this very chain (the entry's key holds the whole chain's
+            // fingerprint), never a re-traversal. A leaf hit, or an entry the shadow did
+            // not record, reports none: EXACT.
+            if let (Some(shadow), false) = (self.prefix_shadow.as_deref(), leaf_hit) {
+                failed.consulted = shadow
+                    .stored(key)
+                    .and_then(|reached| reached.members(scope));
+            }
         }
         // A stored `Replay` is collected by a buffer caller under the run's pool,
         // admitted here only for such a hit: a buffer hit admits nothing.
@@ -5877,6 +5974,7 @@ impl Kernel {
         // while the kernel is owned, which orders it after every issue that set this.
         self.served.store(true, Ordering::Relaxed);
         let Prepared {
+            consulted_at,
             mut request,
             parent,
             incoming,
@@ -6019,6 +6117,9 @@ impl Kernel {
         let mut reach = depth;
         // Whether no depth refusal occurred anywhere in this computation (ledger #4581).
         let mut clean = true;
+        // What it consulted of its chain (ledger #4984): EXACT unless the invocation arm
+        // says otherwise, so a `Meta` needs its whole chain. Read only with the shadow on.
+        let mut consulted = crate::prefix::Reached::EXACT;
         let mut nothing_written = false;
         // ★ OPEN THE WRITE'S CHANGE BEFORE ITS ENDPOINT RUNS (ledger #4724, P2 of
         // `docs/design/validate-and-retry.md` §6). Closed when this frame ends, after the
@@ -6101,6 +6202,11 @@ impl Kernel {
                 Ok(representation) => {
                     reach = invocation.reach();
                     clean = invocation.is_clean();
+                    if self.prefix_shadow.is_some() {
+                        consulted = invocation
+                            .take_consulted()
+                            .reached(consulted_at, &scope.member_ids());
+                    }
                     representation
                 }
                 // ★ A FAILURE CARRIES ITS DEPENDENCIES (ledger #611). What this
@@ -6190,6 +6296,7 @@ impl Kernel {
         // only where `depth + consumed <= max_depth`. An answer of "still valid" to an
         // offer serves the offered computation's body, so it keeps that one's δ too.
         self.store_computed(Computed {
+            consulted,
             request,
             capability,
             representation,
@@ -6390,8 +6497,13 @@ impl Kernel {
         // grant (ledger #3769). Tracked only when the host declared grants, so the hot
         // path is the walk it always was.
         let mut confined_hit = false;
+        // The members its own resolution consulted, for the consulted-prefix shadow
+        // (ledger #4984): the answering member's position plus one. Read only with the
+        // shadow on; a stream builtin consults none of the chain.
+        let mut consulted_at = None;
         let (resolution, mut missed, reached) = if crate::stream::is_stream(request.target.as_str())
         {
+            consulted_at = Some(0);
             (
                 Ok(self.streams.resolve(&request, &Scope::empty())),
                 Vec::new(),
@@ -6399,12 +6511,13 @@ impl Kernel {
             )
         } else {
             let record = crate::dynamic::MissRecord::begin();
-            let resolution = if self.grants.is_empty() {
+            let resolution = if self.grants.is_empty() && self.prefix_shadow.is_none() {
                 scope.resolve_in(&request, &self.root, &self.seals)
             } else {
-                let (resolution, confined) =
+                let (resolution, confined, hit_at) =
                     scope.resolve_noting_confined(&request, &self.root, &self.seals);
-                confined_hit = confined;
+                confined_hit = confined && !self.grants.is_empty();
+                consulted_at = hit_at.map(|at| at + 1);
                 resolution
             };
             let (missed, reached) = record.finish();
@@ -6750,6 +6863,7 @@ impl Kernel {
         }
 
         *prepared = Some(Prepared {
+            consulted_at,
             request,
             parent,
             incoming,
@@ -6978,6 +7092,9 @@ impl Kernel {
                 self.grant_at(&request.target, probed_as, answering)
             });
         invocation.recording_cones(self.cone_validity);
+        if self.prefix_shadow.is_some() {
+            invocation.recording_prefix(true);
+        }
         invocation.offer(offer);
         // A body attached under a NONCE id (ledger #2239, #2402) makes this request one
         // that can never be asked for again, whether or not the endpoint reads it: its
@@ -7268,6 +7385,7 @@ impl Kernel {
     #[inline(never)]
     fn store_computed(&self, computed: Computed<'_, '_>) -> Result<Answer> {
         let Computed {
+            consulted,
             request,
             capability,
             representation,
@@ -7441,10 +7559,22 @@ impl Kernel {
             }
         }
 
+        // ★ THE CONSULTED-PREFIX SHADOW (ledger #4984): a kept answer is recorded under
+        // its whole key with what it consulted, and the counts say what a key on the prefix
+        // would have shared. Recorded, never read for serving.
+        if let Some(shadow) = self.prefix_shadow.as_deref() {
+            if tally.stored {
+                shadow.record(key, &scope, consulted);
+            }
+        }
         // How deep this computation went, for the invocation that issued it (ledger #3792).
         if let Some(failed) = failed {
             failed.reach = reach;
             failed.clean = clean;
+            // …and, with the shadow on, what it consulted of the chain it was issued in.
+            if self.prefix_shadow.is_some() {
+                failed.consulted = consulted.members(&scope);
+            }
         }
 
         // A leaf's delivery hangs from the route that reached it (ledger #4844).
@@ -8030,6 +8160,23 @@ impl Kernel {
                     body.push_str(&format!(
                         "  leaf  hits {}, stores {}\n",
                         c.leaf_hits, c.leaf_stores
+                    ));
+                }
+                // The consulted-prefix shadow (ledger #4984): what a key on each kept
+                // answer's consulted prefix would have shared. Printed only with the switch
+                // on, so the face is unchanged off.
+                if let Some(p) = self.prefix_shadow_counts() {
+                    body.push_str(&format!(
+                        "  prefix shadow  kept {}, exact {}, would share {}; consulted {} of {} \
+                         chain members; {} whole keys, {} prefix keys; untracked {}\n",
+                        p.kept,
+                        p.exact,
+                        p.shared,
+                        p.consulted_members,
+                        p.chain_members,
+                        p.whole_keys,
+                        p.prefix_keys,
+                        p.untracked
                     ));
                 }
                 if overlap_counting {
