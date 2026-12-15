@@ -3687,7 +3687,7 @@ impl Kernel {
 
     /// Record, for every answer this kernel keeps, the PREFIX of its resolution chain the
     /// answer was a function of, and count what a cache key on that prefix would have
-    /// shared (builder; ledger #4984, stage 1 of #548,
+    /// shared (builder; ledger #4984, stage 1 of ledger #548,
     /// `docs/design/consulted-prefix-key.md`). **Off by default**, and a measurement
     /// only, on or off: no lookup, no store, no answer, no trace changes. Read the counts
     /// with [`prefix_shadow_counts`](Self::prefix_shadow_counts) or on the
@@ -7564,7 +7564,7 @@ impl Kernel {
         // would have shared. Recorded, never read for serving.
         if let Some(shadow) = self.prefix_shadow.as_deref() {
             if tally.stored {
-                shadow.record(key, &scope, consulted);
+                shadow.record(key, &scope, consulted, !self.grants.is_empty());
             }
         }
         // How deep this computation went, for the invocation that issued it (ledger #3792).

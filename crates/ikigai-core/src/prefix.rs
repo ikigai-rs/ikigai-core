@@ -1,4 +1,4 @@
-//! The consulted-prefix SHADOW (ledger #4984, stage 1 of #548;
+//! The consulted-prefix SHADOW (ledger #4984, stage 1 of ledger #548;
 //! `docs/design/consulted-prefix-key.md`): for every kept answer, the prefix of its
 //! resolution chain it was a function of, and what a key on that prefix would have
 //! shared. Measured beside the real key and never used: no lookup, store or answer
@@ -154,15 +154,17 @@ pub(crate) struct PrefixShadow {
 
 impl PrefixShadow {
     /// Record a kept answer: `key` is its whole-chain key, `scope` the chain its
-    /// request was issued in.
-    pub(crate) fn record(&self, key: CacheKey, scope: &Scope, reached: Reached) {
+    /// request was issued in, `grants` whether the kernel declared host grants (then
+    /// the prefix key also holds whether the chain is confined; see
+    /// [`Scope::prefix_fingerprint`]).
+    pub(crate) fn record(&self, key: CacheKey, scope: &Scope, reached: Reached, grants: bool) {
         let length = scope.member_count();
         let (r, prefix) = if reached.exact {
             // An EXACT answer's prefix is its whole chain: its own key, apart from every
             // prefix fingerprint by a tag no prefix hashes.
             (length, exact_prefix(key.scope))
         } else {
-            (reached.r, scope.prefix_fingerprint(reached.r))
+            (reached.r, scope.prefix_fingerprint(reached.r, grants))
         };
         let mut state = self.state.lock().expect("prefix shadow lock");
         let state = &mut *state;
@@ -355,8 +357,14 @@ mod tests {
         assert_eq!(reached, Reached { r: 3, exact: false });
         // So the two chains' answers, which differ, never share a prefix key; the raw R
         // of 2 would have put them under one.
-        assert_ne!(a.prefix_fingerprint(3), b.prefix_fingerprint(3));
-        assert_eq!(a.prefix_fingerprint(2), b.prefix_fingerprint(2));
+        assert_ne!(
+            a.prefix_fingerprint(3, false),
+            b.prefix_fingerprint(3, false)
+        );
+        assert_eq!(
+            a.prefix_fingerprint(2, false),
+            b.prefix_fingerprint(2, false)
+        );
         assert_eq!(kernel.prefix_shadow_counts().unwrap().shared, 0);
     }
 
@@ -404,6 +412,180 @@ mod tests {
         let served = kernel.prefix_reached(&get("urn:p2"), &cap, &chain);
         assert_eq!(computed, Some(Reached { r: 3, exact: false }));
         assert_eq!(served, computed);
+    }
+
+    /// A hit whose child `R` is SHORTER than its child's chain (review of PR 451): the
+    /// entry `x` is kept in ⟨A, X⟩ (level A, confined X) answered at X, `R` 2; then `p`
+    /// in ⟨N, A, X⟩ is answered at A and its `x` is a hit on that entry. Counted from the
+    /// head and re-based, the hit's X is p's position 3; a raw `R` would give 2.
+    #[test]
+    fn a_hit_is_rebased_from_the_head_of_its_entry_chain() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&runs);
+        let x = FnEndpoint::new("x", move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(text("x"))
+        });
+        let n = Level::new(iri("urn:level:n"), space(vec![]));
+        let a = Level::new(
+            iri("urn:level:a"),
+            space(vec![("urn:p", Arc::new(sourcing("urn:x")))]),
+        );
+        let x_space = space(vec![("urn:x", Arc::new(x))]);
+        let confined_x = || crate::Scope::empty().confined(iri("urn:ctx:x"), Arc::clone(&x_space));
+        let kernel = Kernel::new(space(vec![])).with_prefix_shadow(true);
+        let cap = Capability::root();
+        let child_chain = confined_x().descend_into(&[&a]);
+        assert_eq!(child_chain.member_count(), 2);
+        block_on(kernel.issue_in(get("urn:x"), &cap, child_chain.clone())).unwrap();
+        assert_eq!(
+            kernel.prefix_reached(&get("urn:x"), &cap, &child_chain),
+            Some(Reached { r: 2, exact: false })
+        );
+        let chain = confined_x().descend_into(&[&n, &a]);
+        assert_eq!(
+            block_on(kernel.issue_in(get("urn:p"), &cap, chain.clone()))
+                .unwrap()
+                .bytes,
+            b"x"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "p's `x` is a hit");
+        assert_eq!(
+            kernel.prefix_reached(&get("urn:p"), &cap, &chain),
+            Some(Reached { r: 3, exact: false })
+        );
+    }
+
+    /// The same, where a count from the TAIL would differ: `x` is kept in ⟨H, root⟩
+    /// answered at H (`R` 1, one member unconsulted behind it); `p`, also in H, runs in
+    /// ⟨H, L, root⟩, its scope resolved to ⟨H, root⟩, so its `x` is a hit. From the head,
+    /// the hit's H is p's position 1; the tail mark (one member left) read against p's
+    /// chain of three would say 2.
+    #[test]
+    fn a_hit_is_never_counted_from_the_tail() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&runs);
+        let x = FnEndpoint::new("x", move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(text("x"))
+        });
+        let h = space(vec![
+            ("urn:x", Arc::new(x)),
+            ("urn:p", Arc::new(sourcing("urn:x"))),
+        ]);
+        let l = Level::new(iri("urn:level:l"), space(vec![]));
+        let kernel = Kernel::new(space(vec![])).with_prefix_shadow(true);
+        let cap = Capability::root();
+        let child_chain = crate::Scope::empty().with_named(iri("urn:ctx:h"), h);
+        assert_eq!(child_chain.member_count(), 2);
+        block_on(kernel.issue_in(get("urn:x"), &cap, child_chain.clone())).unwrap();
+        assert_eq!(
+            kernel.prefix_reached(&get("urn:x"), &cap, &child_chain),
+            Some(Reached { r: 1, exact: false })
+        );
+        let chain = child_chain.descend_into(&[&l]);
+        assert_eq!(chain.member_count(), 3);
+        block_on(kernel.issue_in(get("urn:p"), &cap, chain.clone())).unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "p's `x` is a hit");
+        assert_eq!(
+            kernel.prefix_reached(&get("urn:p"), &cap, &chain),
+            Some(Reached { r: 1, exact: false })
+        );
+    }
+
+    /// A `Meta` describes its endpoint with the grant it would run under and reads its
+    /// chain as a whole: EXACT, even when a corridor ahead of an unconsulted one answered.
+    #[test]
+    fn a_meta_is_exact() {
+        let chain = crate::Scope::empty()
+            .with_named(iri("urn:ctx:outer"), space(vec![]))
+            .with_named(
+                iri("urn:ctx:a"),
+                space(vec![("urn:x", Arc::new(says("x")))]),
+            );
+        struct IdRenderer;
+        impl crate::MetaRenderer for IdRenderer {
+            fn render(
+                &self,
+                description: &crate::Description,
+                _target: &ReprType,
+            ) -> crate::Result<Representation> {
+                Ok(Representation::new(
+                    ReprType::new("text/plain"),
+                    description.id.clone().into_bytes(),
+                )
+                .cacheable())
+            }
+        }
+        let kernel = Kernel::with_meta_renderer(space(vec![]), Arc::new(IdRenderer))
+            .with_prefix_shadow(true);
+        let cap = Capability::root();
+        let meta = || Request::new(Verb::Meta, iri("urn:x"));
+        block_on(kernel.issue_in(meta(), &cap, chain.clone())).unwrap();
+        assert_eq!(
+            kernel.prefix_reached(&meta(), &cap, &chain),
+            Some(Reached::EXACT)
+        );
+        let counts = kernel.prefix_shadow_counts().unwrap();
+        assert_eq!((counts.kept, counts.exact), (1, 1));
+        assert_eq!((counts.consulted_members, counts.chain_members), (3, 3));
+    }
+
+    /// A GRANT DECIDED BEYOND R (review of PR 451): an endpoint answering from a level
+    /// gets the host's grant only when the chain carries no confinement, and the
+    /// confined corridor is consulted after the levels. So with grants declared,
+    /// ⟨A, L, C⟩ (confined: no grant) and ⟨A, L, root⟩ (the grant) must not share a
+    /// prefix key though both are answered at L, position 2. With no grants declared
+    /// the bit decides nothing, and they share.
+    #[test]
+    fn a_confinement_beyond_r_splits_the_prefix_when_grants_are_declared() {
+        let l = Level::new(
+            iri("urn:level:l"),
+            space(vec![("urn:g:x", Arc::new(says("x")))]),
+        );
+        let host = || crate::Scope::empty().with_named(iri("urn:ctx:a"), space(vec![]));
+        let confined = host()
+            .confined(iri("urn:ctx:c"), space(vec![]))
+            .descend_into(&[&l]);
+        let open = host().descend_into(&[&l]);
+        assert_eq!((confined.member_count(), open.member_count()), (3, 3));
+        let counts = |grants: bool| {
+            let mut kernel = Kernel::new(space(vec![])).with_prefix_shadow(true);
+            if grants {
+                kernel = kernel.with_grants(&Capability::root(), [("urn:g:", ["urn:cap:g"])]);
+            }
+            let cap = Capability::root();
+            for chain in [&confined, &open] {
+                block_on(kernel.issue_in(get("urn:g:x"), &cap, chain.clone())).unwrap();
+                assert_eq!(
+                    kernel.prefix_reached(&get("urn:g:x"), &cap, chain),
+                    Some(Reached { r: 2, exact: false })
+                );
+            }
+            kernel.prefix_shadow_counts().unwrap()
+        };
+        let granted = counts(true);
+        assert_eq!(
+            (granted.whole_keys, granted.prefix_keys, granted.shared),
+            (2, 2, 0)
+        );
+        let ungranted = counts(false);
+        assert_eq!(
+            (
+                ungranted.whole_keys,
+                ungranted.prefix_keys,
+                ungranted.shared
+            ),
+            (2, 1, 1)
+        );
+        assert_ne!(
+            confined.prefix_fingerprint(2, true),
+            open.prefix_fingerprint(2, true)
+        );
+        assert_eq!(
+            confined.prefix_fingerprint(2, false),
+            open.prefix_fingerprint(2, false)
+        );
     }
 
     /// A sub-answer that missed (an `Unresolved` the parent caught) needs the whole

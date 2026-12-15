@@ -878,10 +878,23 @@ impl Scope {
     /// keeps what the whole key keeps of time. Never equal to a whole chain's
     /// fingerprint by construction (its own derive-key context), and only ever compared
     /// with other prefix fingerprints.
-    pub(crate) fn prefix_fingerprint(&self, r: usize) -> u64 {
+    ///
+    /// With `grants` (the kernel declared host grants), whether the chain carries a
+    /// confinement is hashed too, wherever the confined corridor sits: it decides
+    /// whether an endpoint answering from a level or the root runs with the host's
+    /// grant ([`resolve_noting_confined`](Self::resolve_noting_confined)), for this
+    /// request and for every sub-request its resolved scope inherits the confinement
+    /// in, so it is a fact the answer reads even when the confined corridor lies beyond
+    /// `r` (ledger #4984, review of PR 451).
+    pub(crate) fn prefix_fingerprint(&self, r: usize, grants: bool) -> u64 {
         let mut hasher = blake3::Hasher::new_derive_key("ikigai.consulted-prefix.v0");
         for id in self.member_ids().iter().take(r) {
             id.feed(&mut hasher);
+        }
+        if grants {
+            let confined = self.chain.as_ref().is_some_and(|chain| chain.confined > 0);
+            crate::hashing::feed_u8(&mut hasher, 6);
+            crate::hashing::feed_u8(&mut hasher, u8::from(confined));
         }
         if let Some(chain) = self.chain.as_ref() {
             if let Some(instant) = chain.instant {
@@ -2902,6 +2915,78 @@ mod tests {
         let confined = scope.confined(Iri::parse("urn:ctx:c").unwrap(), leaf("urn:t:c"));
         let members = same_order(&confined);
         assert!(members.iter().all(|m| m.label != "root"));
+    }
+
+    /// `member_ids` is a third copy of the walk's order (beside `consulted` and
+    /// `members`), so it is pinned against the walk itself (ledger #4984, review of
+    /// PR 451): on a chain of host corridors (named and anonymous), levels and a
+    /// confined corridor, and on the same chain open to the root, the member a name
+    /// is bound in is the `member_ids` entry at the position `resolve_observed`
+    /// reports its hit at.
+    #[test]
+    fn member_ids_follow_the_positions_the_walk_reports() {
+        let iri = |name: &str| Iri::parse(name).unwrap();
+        let leaf = |name: &str| -> Arc<dyn Space> {
+            Arc::new(EndpointSpace::new().bind(Exact::new(name), builtins::to_upper()))
+        };
+        let l1 = Level::new(iri("urn:level:l1"), leaf("urn:t:l1"));
+        let l2 = Level::new(iri("urn:level:l2"), leaf("urn:t:l2"));
+        let root = leaf("urn:t:root");
+        let host = || {
+            Scope::empty()
+                .with_named(iri("urn:ctx:a"), leaf("urn:t:a"))
+                .with(leaf("urn:t:anon"))
+                .with_named(iri("urn:ctx:b"), leaf("urn:t:b"))
+        };
+        let named = |name: &str| CorridorIdentity::Named(iri(name));
+        let hit_at = |scope: &Scope, name: &str| {
+            let mut hit = None;
+            let resolution =
+                scope.resolve_observed(&source(name), &root, &Seals::default(), |at, c| {
+                    if c == Consulted::Hit {
+                        hit = Some(at);
+                    }
+                });
+            assert!(matches!(resolution, Ok(Resolution::Hit(_))), "{name}");
+            hit.expect(name)
+        };
+        let check = |scope: &Scope, last: (&str, MemberId)| {
+            let ids = scope.member_ids();
+            assert_eq!(ids.len(), scope.member_count());
+            let expected = [
+                ("urn:t:b", Some(MemberId::Host(named("urn:ctx:b")))),
+                ("urn:t:anon", None),
+                ("urn:t:a", Some(MemberId::Host(named("urn:ctx:a")))),
+                ("urn:t:l1", Some(MemberId::Level(iri("urn:level:l1")))),
+                ("urn:t:l2", Some(MemberId::Level(iri("urn:level:l2")))),
+                (last.0, Some(last.1)),
+            ];
+            assert_eq!(ids.len(), expected.len(), "{ids:?}");
+            for (position, (name, id)) in expected.into_iter().enumerate() {
+                assert_eq!(hit_at(scope, name), position, "{name}");
+                match id {
+                    Some(id) => assert_eq!(ids[position], id, "{name}"),
+                    None => assert!(
+                        matches!(
+                            ids[position],
+                            MemberId::Host(CorridorIdentity::Anonymous(_))
+                        ),
+                        "{name}: {:?}",
+                        ids[position]
+                    ),
+                }
+            }
+        };
+        check(
+            &host()
+                .confined(iri("urn:ctx:c"), leaf("urn:t:c"))
+                .descend_into(&[&l1, &l2]),
+            ("urn:t:c", MemberId::Confined(named("urn:ctx:c"))),
+        );
+        check(
+            &host().descend_into(&[&l1, &l2]),
+            ("urn:t:root", MemberId::Root),
+        );
     }
 
     #[test]

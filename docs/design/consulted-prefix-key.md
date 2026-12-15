@@ -12,7 +12,7 @@ A kept answer is keyed on the request id after every rewrite, the capability's f
 and the fingerprint of the **whole** resolution chain (`Scope::fingerprint`). That is exact
 and coarse: two chains that differ only in members the computation never consulted hold two
 entries for one answer. [Resolution context](resolution-context.md) calls this "sound and
-over-partitioned" and leaves the fix to #548.
+over-partitioned" and leaves the fix to ledger #548.
 
 A key on the consulted **prefix** of the chain would share those entries. This note states
 the rules a prefix must follow to be sound, how stage 1 records it without serving it, and how
@@ -31,8 +31,13 @@ and the confined ones although a level is never injected; a confined corridor is
 after the levels although it was placed after the host's corridors; and the most recently
 injected corridor is consulted first. A prefix counted in injection order would cover members
 the walk never reached and miss members it did. `Scope::member_ids` lists the members in walk
-order, and `resolve_observed` reports positions in that same order
-(`chain_members_follow_the_consulted_order` pins the agreement).
+order, and `resolve_observed` reports positions in that same order. Three copies of the order
+exist (`consulted`, `Scope::members` and `member_ids`), so each is pinned against the walk:
+`chain_members_follow_the_consulted_order` pins `members`, and
+`member_ids_follow_the_positions_the_walk_reports` pins `member_ids` on a chain of named and
+anonymous host corridors, two levels and a confined corridor, and on the same chain open to
+the root: the member a name is bound in is the `member_ids` entry at the position the walk
+reports its hit at.
 
 ## The rules
 
@@ -89,11 +94,18 @@ entry kept in ⟨A, X, Z⟩ with `R` 2, hit as a child in ⟨A, X⟩, which must
 `R` 3, not 2. Stage 1 stores `R` counted from the head, with the entry's key, and re-bases
 the members it names. Pinned by
 `a_hit_reports_the_prefix_stored_with_its_entry`: the second parent's child is a hit, and the
-parent records exactly the `R` the first parent's computation did.
+parent records exactly the `R` the first parent's computation did. Its child's `R` equals the
+child's chain length, so two more tests take a child `R` SHORTER than its chain:
+`a_hit_is_rebased_from_the_head_of_its_entry_chain` (an entry `x` kept in ⟨A, X⟩ with `R` 2,
+then `p` in ⟨N, A, X⟩ answered at A with `x` a hit: `p`'s `R` is 3, not the raw 2) and
+`a_hit_is_never_counted_from_the_tail` (an entry kept in ⟨H, root⟩ with `R` 1, then a parent
+in ⟨H, L, root⟩ answered at H with the entry a hit: `R` 1, where the tail mark, one member
+left, read against the parent's chain of three would say 2).
 
 ### Answers that need the whole chain stay EXACT
 
-- `Meta`: its description and any transreption of it read the resolved scope.
+- `Meta`: its description and any transreption of it read the resolved scope, and it states
+  the grant the endpoint would run under (`a_meta_is_exact`).
 - Selection: `select_transreptor`, `select_transreptor_with` and `select_action` walk every
   member of the chain (`Scope::view`), so an invocation that called one is EXACT.
 - Kernel operations: one whose subject includes the chain (`kernel_ops::depends_on_chain`) is
@@ -108,6 +120,43 @@ A run reads the chain's clock without resolving anything (`Invocation::now`,
 `clock_pinned`). The prefix fingerprint therefore hashes the chain's pinned instant (and
 whether its clock is fixed) whenever the chain carries one, wherever its temporal corridor
 sits. That keeps exactly what the whole key keeps of time.
+
+### Grants: whether the chain is confined
+
+Whether an endpoint runs with the host's grant (ledger #3769) is decided by more than the
+member that answered. `Scope::resolve_noting_confined` withholds the grant from an endpoint
+found anywhere but the host's corridors on a chain that carries a confinement: the confined
+corridor itself, and also every level, since a confinement empties the level stack. The
+confined corridors are consulted AFTER the levels, so for an answer from a level that fact
+lies beyond `R`. ⟨host A, level L, confined C⟩ (no grant) and ⟨host A, level L, root⟩ (the
+grant) are both answered at L, position 2, yet the endpoint at L runs with different
+authority there, and a prefix key on ⟨A, L⟩ alone would share answers that differ (review of
+PR 451).
+
+So when the kernel declares grants, the prefix fingerprint also hashes one bit: whether the
+chain carries a confinement, whatever `R` is. Of the two ways to cover the fact, this one was
+chosen over extending `R` to the first confined member:
+
+- It is what decides the grant. With grants declared, the grant of an endpoint answering
+  at a level or the root depends on that bit and on nothing else past `R`; the confined
+  corridor's identity is irrelevant to it. Extending `R` would also hash the corridor's
+  identity and every member between, splitting chains a grant cannot tell apart.
+- It also covers the sub-requests. A sub-request runs in a scope that inherits the
+  confinement (`descend` keeps it), so a child's grant is decided by the same bit, also
+  beyond the parent's `R`. One bit on the parent's key covers every descendant's grant
+  decision that the parent's chain makes; a confinement a child adds itself is the child's
+  computation, which the parent's own `R` covers.
+- It is cheap and changes nothing when grants are not declared: then no endpoint receives a
+  grant, the bit decides nothing, and it is not hashed, so a confined and an open chain that
+  agree on the prefix still share.
+
+The bit is coarser than the per-resolution `chosen` flag (a hit in a host corridor of a
+confined chain gets the grant like one in an open chain, yet the two no longer share), and
+that is the price of covering the sub-requests: `chosen` describes only the request's own
+resolution. Grants cannot change once the kernel has served a request (ledger #4959 refuses
+it), so the bit is stable for a kernel's life. Pinned by
+`a_confinement_beyond_r_splits_the_prefix_when_grants_are_declared`: with a grant declared,
+the two chains above keep two prefix keys and share nothing; without one, they share.
 
 ## Stage 1: the shadow
 
@@ -207,7 +256,7 @@ host's corridors are consulted FIRST, so an answer the root gives is a function 
 corridor ahead of it, each of which missed. A prefix shares only where the member that
 answered sits ahead of the members two chains differ in: an inner corridor that answers
 ahead of differing outer ones (the `with_prefix_shadow` example), or a level that answers ahead
-of a confinement or of corridors placed after it. The hot path's kernels resolve in the empty
+of corridors placed after it, or of a confinement when the host declares no grants. The hot path's kernels resolve in the empty
 chain, where the prefix is the root and nothing can differ.
 
 So the decision on a serving stage waits on the same counts from a real host (gonk, the cli),
