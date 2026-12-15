@@ -145,6 +145,8 @@ fn kernel(bound: usize) -> Kernel {
             bound,
             usize::MAX,
         ))))
+        // Each step pays for the entire cached accumulator and chain below it.
+        .with_max_requests(u64::MAX)
         .with_max_depth(u32::MAX / 2)
 }
 
@@ -190,6 +192,11 @@ fn disjoint(size: u64, interleaved: bool) -> String {
 
 /// `ladder` at `size` rungs, per request over the next rungs.
 fn ladder(name: &str, size: u64) -> String {
+    // Rung k costs 2^(k+1) - 2 sub-requests. Even the largest pool cannot
+    // cover rung 64. Report this explicitly instead of timing a partial sample.
+    if size > u64::BITS as u64 - SAMPLES / 2 {
+        return "exceeds the 64-bit request limit".into();
+    }
     let kernel = kernel(64);
     for k in 0..size {
         source(&kernel, format!("urn:{name}:a:{k}"));
@@ -236,7 +243,7 @@ fn main() {
                 .map(|d| d.trim().parse().expect("a size"))
                 .collect()
         })
-        .unwrap_or_else(|| vec![1_000, 2_000, 4_000, 8_000]);
+        .unwrap_or_else(|| vec![32, 1_000, 2_000, 4_000, 8_000]);
     println!(
         "| size | disjoint, interleaved | disjoint, contiguous | ladder, one order | ladder, crossed | accumulator | accumulator, build | accumulator, stride 3 |"
     );
