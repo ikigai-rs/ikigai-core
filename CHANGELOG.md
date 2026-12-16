@@ -5,8 +5,9 @@
 ### Changed
 
 - **Resolution trees now have a request limit** (ledger #4985). By default a root issue
-  may issue 1,000,000 sub-requests. A cache hit costs the same as the computation
-  it serves, including all nested requests. Further requests return `OverBudget`.
+  may issue 1,000,000 sub-requests. Each costs one unit, including a cache hit.
+  A warm cache can answer where a cold one is refused, never with a different answer;
+  clean reuse makes the same trade for depth. Further requests return `OverBudget`.
   Hosts can set `Kernel::with_max_requests` and narrow a run with
   `IssueContext::with_request_limit`. Cut retries share the pool. If a retry exhausts
   it, the kernel returns the last completed answer marked as having crossed a cut.

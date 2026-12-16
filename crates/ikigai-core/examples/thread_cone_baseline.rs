@@ -328,9 +328,7 @@ fn sheet() -> Kernel {
     });
     let space = bind(EndpointSpace::new(), "urn:sheet:{r}:{c}", cell);
     let space = space.bind(ikigai_core::Exact::new("urn:sheet:total"), total);
-    // Each cell charges both predecessors, including their shared subtrees.
-    // The total over the bottom row costs 2,703,342,303,382,594,077 requests.
-    kernel(space, 4_096).with_max_requests(u64::MAX)
+    kernel(space, 4_096)
 }
 
 fn books() -> Kernel {

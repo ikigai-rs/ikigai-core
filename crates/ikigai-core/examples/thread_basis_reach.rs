@@ -101,8 +101,6 @@ fn kernel() -> Kernel {
     Kernel::new(Arc::new(space))
         .with_cone_validity(cone())
         .with_cache_policy(Arc::new(Lru::with_bound(CacheBound::new(64, usize::MAX))))
-        // Each step pays for the entire cached accumulator and chain below it.
-        .with_max_requests(u64::MAX)
         .with_max_depth(u32::MAX / 2)
 }
 

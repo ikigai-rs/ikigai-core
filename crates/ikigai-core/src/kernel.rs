@@ -2389,7 +2389,6 @@ struct Computed<'c, 'f> {
     trace_notes: Vec<(String, String)>,
     pool: Option<crate::MemoryBudget>,
     reach: u32,
-    descendants: u64,
     clean: bool,
     nothing_written: bool,
     offer: Option<Arc<Offer>>,
@@ -3509,8 +3508,9 @@ impl Kernel {
     }
 
     /// Set the maximum number of sub-requests per root issue, including cache hits.
-    /// A hit spends the recorded cost of its whole subtree. Only the root itself is
-    /// free, so zero refuses even a cached root that issued sub-requests. Defaults to
+    /// Each sub-request costs one unit, including a cache hit; the root is free.
+    /// A warm cache can answer where a cold one is refused, never with a different
+    /// answer, the same trade clean reuse makes for depth. Defaults to
     /// [`DEFAULT_MAX_REQUESTS`]. A host may narrow it further in the issue context.
     ///
     /// The bound restarts when an issuer drops the run context. This includes
@@ -4241,9 +4241,6 @@ impl Kernel {
         };
         if self.cache.has_failures() {
             if let Some(cached) = self.cache.get_failure(key, started, incoming, admit) {
-                if let Err(error) = run.charge_requests(cached.facts.descendants) {
-                    return Some(Err(error));
-                }
                 if let Some(recording) = trace {
                     let mut notes = vec![
                         (FAILED_NOTE.to_string(), cached.error.kind().to_string()),
@@ -4273,7 +4270,6 @@ impl Kernel {
                         threads: cached.threads,
                         failure_until: Some(cached.until),
                         reach: depth + cached.facts.consumed,
-                        descendants: cached.facts.descendants,
                         clean: cached.facts.clean,
                     };
                 }
@@ -4342,15 +4338,11 @@ impl Kernel {
                 (cached, facts, row, false)
             }
         };
-        if let Err(error) = run.charge_requests(facts.descendants) {
-            return Some(Err(error));
-        }
         // A hit at depth `d` for an entry that consumed δ reaches `d + δ`: what the
         // issuing invocation's own δ counts (ledger #3792). And it is clean exactly when
         // the stored computation was (ledger #4581).
         if let Some(failed) = failed {
             failed.reach = depth + facts.consumed;
-            failed.descendants = facts.descendants;
             failed.clean = facts.clean;
         }
         // A stored `Replay` is collected by a buffer caller under the run's pool,
@@ -4443,7 +4435,6 @@ impl Kernel {
                 taken,
                 incoming,
                 crate::cache::ComputationFacts {
-                    descendants: depended.descendants,
                     consumed: depended.reach.saturating_sub(invocation.depth()),
                     at: invocation.depth(),
                     clean: depended.clean,
@@ -6054,7 +6045,6 @@ impl Kernel {
         // The deepest level this computation reached, absolute (ledger #3792): its own
         // depth, raised by every sub-request it issued, a hit counting its entry's δ.
         let mut reach = depth;
-        let mut descendants = 0;
         // Whether no depth refusal occurred anywhere in this computation (ledger #4581).
         let mut clean = true;
         let mut nothing_written = false;
@@ -6138,7 +6128,6 @@ impl Kernel {
             let representation = match endpoint.invoke_body(&invocation).await {
                 Ok(representation) => {
                     reach = invocation.reach();
-                    descendants = invocation.descendants();
                     clean = invocation.is_clean();
                     representation
                 }
@@ -6236,7 +6225,6 @@ impl Kernel {
             trace_notes,
             pool,
             reach,
-            descendants,
             clean,
             nothing_written,
             offer: miss.offer.take(),
@@ -7315,7 +7303,6 @@ impl Kernel {
             mut trace_notes,
             pool,
             reach,
-            descendants,
             clean,
             nothing_written,
             offer,
@@ -7451,7 +7438,6 @@ impl Kernel {
                     incoming.as_ref(),
                     crate::cache::ComputationFacts {
                         consumed,
-                        descendants,
                         at: depth,
                         clean,
                     },
@@ -7486,7 +7472,6 @@ impl Kernel {
         // How deep this computation went, for the invocation that issued it (ledger #3792).
         if let Some(failed) = failed {
             failed.reach = reach;
-            failed.descendants = descendants;
             failed.clean = clean;
         }
 

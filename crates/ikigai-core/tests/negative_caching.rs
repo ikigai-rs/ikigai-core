@@ -475,7 +475,7 @@ fn an_answer_supersedes_a_cached_failure_under_the_same_key() {
 }
 
 #[test]
-fn a_cached_failure_charges_its_subrequests() {
+fn a_cached_failure_costs_one_request() {
     let calls = Arc::new(AtomicUsize::new(0));
     let runs = calls.clone();
     let failing = AsyncFnEndpoint::new("failing", move |inv| {
@@ -486,26 +486,25 @@ fn a_cached_failure_charges_its_subrequests() {
             Err(Error::Unavailable("down".into()))
         })
     });
+    let runner = AsyncFnEndpoint::new("runner", |inv| {
+        Box::pin(async move { inv.issue(source("urn:down")).await })
+    });
     let space = EndpointSpace::new()
+        .bind(Exact::new("urn:runner"), runner)
         .bind(Exact::new("urn:down"), failing)
         .bind(
             Exact::new("urn:leaf"),
             FnEndpoint::new("leaf", |_| Ok(text("ok").cacheable())),
         );
     let kernel = Kernel::new(Arc::new(space)).with_clock(Moving::at(START));
-    for limit in [1, 1, 0] {
-        let run = ikigai_core::IssueContext::new().with_request_limit(limit);
-        let result = block_on(kernel.issue_with_context(
-            source("urn:down"),
-            &Capability::root(),
-            run.clone(),
-        ));
-        if limit == 0 {
-            assert!(matches!(result, Err(Error::OverBudget { .. })));
-        } else {
-            assert!(matches!(result, Err(Error::Unavailable(_))));
-        }
-        assert_eq!(run.requests_remaining(), Some(0));
-    }
+    assert!(matches!(
+        block_on(kernel.issue(source("urn:down"), &Capability::root())),
+        Err(Error::Unavailable(_))
+    ));
+    let run = ikigai_core::IssueContext::new().with_request_limit(1);
+    let result =
+        block_on(kernel.issue_with_context(source("urn:runner"), &Capability::root(), run.clone()));
+    assert!(matches!(result, Err(Error::Unavailable(_))));
+    assert_eq!(run.requests_remaining(), Some(0));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

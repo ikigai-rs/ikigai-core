@@ -68,14 +68,14 @@ that issued it down every sub-request, beyond the request and its capability. Th
 | Missing | no pool; overlays keep their own `attempts` | no deadline | minted at the host's default (64 MiB) |
 | Remote | wire v9 `IssueWith`: what is left, as the server's pool limit | wire v9 `IssueWith`: time left in ms | not carried |
 
-The request pool added in #4985 follows the same narrowing rule.
+The request pool added in ledger #4985 follows the same narrowing rule.
 
 | Property | Requests |
 |---|---|
 | Host limit | `Kernel::with_max_requests`, default 1,000,000 sub-requests per root |
 | Narrowing | `IssueContext::with_request_limit` and `Invocation::with_request_limit` |
 | Sharing | Fan-out branches and cut retries draw from one pool. Exhaustion during a cut retry returns the last completed answer marked as crossed. |
-| Cache hit | Charge one for each sub-request and add its stored descendant count, including nested hits. The root pays only for descendants. A refusal consumes the available units just as a cold evaluation would. |
+| Cache hit | Each sub-request costs one unit, including a hit; the root is free. A warm cache can answer where a cold one is refused, never with a different answer, the same trade clean reuse (B1) makes for depth. Subtree charging prices memoized computations at their unshared tree size; one unit per issued request bounds the work actually done. |
 | Context dropped | The limit restarts at `Issuer::issue_at_depth`, `issue_recording`, `issue_in_scope`, `issue_scoped`, `issue_with_parent` and wrappers using the default `issue_in_context`. |
 | Remote | The remote kernel sets its own limit. The wire carries no request pool. |
 

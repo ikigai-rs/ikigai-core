@@ -202,12 +202,9 @@ impl CacheEntry {
     }
 }
 
-/// What an answer records about its request count and depth (ledger #3792, #4581).
+/// What an answer records about its depth (ledger #3792, #4581).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ComputationFacts {
-    /// The request itself is charged on entry unless it is the root. A hit also
-    /// spends this many units for the requests below it.
-    pub(crate) descendants: u64,
     /// δ: the deepest level any part of the computation reached, minus `at`.
     pub(crate) consumed: u32,
     /// The depth it was computed at.
@@ -221,7 +218,6 @@ impl ComputationFacts {
     /// What the public [`ReprCache::store`] records: it issued nothing, so δ = 0, and
     /// nothing in it was refused.
     pub(crate) const ISSUED_NOTHING: ComputationFacts = ComputationFacts {
-        descendants: 0,
         consumed: 0,
         at: 0,
         clean: true,
@@ -2279,7 +2275,7 @@ impl ReprCache {
     /// over the byte budget was cloned in full and then thrown away, so it cost twice its
     /// size (ledger #1734, measured 832 MB against 509 MB on a store dump).
     ///
-    /// `facts` records the computation's depth, cleanliness and request count, and `row` the
+    /// `facts` records the computation's depth and cleanliness, and `row` the
     /// constraint-totals row of the endpoint that computed it, which a hit credits.
     #[allow(clippy::too_many_arguments)] // the key, the answer, its facts, its race check
     pub(crate) fn store_outcome(
@@ -3892,7 +3888,6 @@ mod tests {
         store(
             1,
             ComputationFacts {
-                descendants: 0,
                 consumed: 5,
                 at: 0,
                 clean: true,
@@ -3901,7 +3896,6 @@ mod tests {
         store(
             2,
             ComputationFacts {
-                descendants: 0,
                 consumed: 5,
                 at: 2,
                 clean: false,
@@ -3948,7 +3942,6 @@ mod tests {
         fail(
             10,
             ComputationFacts {
-                descendants: 0,
                 consumed: 5,
                 at: 0,
                 clean: true,
@@ -3957,7 +3950,6 @@ mod tests {
         fail(
             11,
             ComputationFacts {
-                descendants: 0,
                 consumed: 5,
                 at: 2,
                 clean: false,

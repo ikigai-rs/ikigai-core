@@ -1,10 +1,9 @@
 # Request limit
 
 A root issue now permits 1,000,000 sub-requests by default, including cache hits.
-A hit charges the requests in the cached subtree, even when the hit is at the root.
-The root itself is free. A memoized computation can therefore spend many more units than
-the number of endpoint calls it makes. For example, the `hot_path` benchmark sets its
-own limit of 44,698,324 for Ackermann A(3,10).
+Each sub-request costs one unit, including a cache hit; the root is free. A warm cache
+can answer where a cold one is refused, never with a different answer. Clean reuse makes
+the same trade for depth.
 
 A request past the limit returns `OverBudget`. This changes behavior for larger resolution trees. Hosts
 can choose a different limit with `Kernel::with_max_requests` and narrow individual runs with
