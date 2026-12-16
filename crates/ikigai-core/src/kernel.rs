@@ -638,6 +638,121 @@ pub const LEAF_NOTE: &str = "leaf";
 /// Absent when the run read nothing of its context.
 pub const LEAF_VARIES_NOTE: &str = "leaf-varies";
 
+/// The [`TraceEvent::notes`] key under which the **consulted-prefix shadow** (ledger
+/// #4984, [`Kernel::with_prefix_shadow`]) reports what the answer a span served was a
+/// function of (ledger #4991): `R/length`, the number of the chain's members it consulted
+/// in [`Scope`] order beside the chain's length (the root counted), e.g. `2/4`; or `exact`
+/// when it needed the whole chain (a miss on the way, a selection, a `Meta`, a sub-answer
+/// that could not say). On every answer's span, computed or served from the cache, under
+/// the chain's key or the leaf key. Never on a kernel with the shadow off, so its events
+/// are byte-identical to before; and never on a failure's or a kernel operation's span.
+///
+/// ```
+/// use std::sync::{Arc, Mutex};
+/// use futures::executor::block_on;
+/// use ikigai_core::{
+///     AsyncFnEndpoint, Capability, EndpointSpace, Error, Exact, FnEndpoint, Iri, Kernel,
+///     ReprType, Representation, Request, Scope, TraceEvent, Tracer, Verb, PREFIX_NOTE,
+/// };
+///
+/// fn text(body: &str) -> Representation {
+///     Representation::new(ReprType::new("text/plain"), body.as_bytes().to_vec()).cacheable()
+/// }
+/// struct Collect(Mutex<Vec<TraceEvent>>);
+/// impl Tracer for Collect {
+///     fn record(&self, event: TraceEvent) {
+///         self.0.lock().unwrap().push(event);
+///     }
+/// }
+/// let iri = |s: &str| Iri::parse(s).unwrap();
+/// // ⟨A, B, root⟩: A answers `urn:x`, so B and the root are never consulted for it.
+/// // `urn:f` asks for a name nothing binds and catches the miss: it needed every member.
+/// let a = EndpointSpace::new()
+///     .bind(Exact::new("urn:x"), FnEndpoint::new("x", |_| Ok(text("x"))))
+///     .bind(
+///         Exact::new("urn:f"),
+///         AsyncFnEndpoint::new("f", |inv| {
+///             Box::pin(async move {
+///                 match inv.source(&Iri::parse("urn:absent").unwrap()).await {
+///                     Err(Error::Unresolved(_)) => Ok(text("fallback")),
+///                     other => other,
+///                 }
+///             })
+///         }),
+///     );
+/// let chain = Scope::empty()
+///     .with_named(iri("urn:ctx:b"), Arc::new(EndpointSpace::new()))
+///     .with_named(iri("urn:ctx:a"), Arc::new(a));
+/// let kernel = Kernel::new(Arc::new(EndpointSpace::new())).with_prefix_shadow(true);
+/// let collect = Arc::new(Collect(Mutex::new(Vec::new())));
+/// kernel.set_tracer(collect.clone());
+/// let cap = Capability::root();
+/// for name in ["urn:x", "urn:x", "urn:f"] {
+///     block_on(kernel.issue_in(Request::new(Verb::Source, iri(name)), &cap, chain.clone()))
+///         .unwrap();
+/// }
+/// let prefixes: Vec<(String, bool, String)> = collect.0.lock().unwrap().iter()
+///     .filter(|e| e.target != "urn:absent")
+///     .map(|e| {
+///         let note = e.notes.iter().find(|(k, _)| k == PREFIX_NOTE).unwrap();
+///         (e.target.clone(), e.cache_hit, note.1.clone())
+///     })
+///     .collect();
+/// assert_eq!(prefixes, [
+///     ("urn:x".to_string(), false, "1/3".to_string()), // computed
+///     ("urn:x".to_string(), true, "1/3".to_string()),  // served: the R kept with its entry
+///     ("urn:f".to_string(), false, "exact".to_string()),
+/// ]);
+/// ```
+pub const PREFIX_NOTE: &str = "prefix";
+
+/// The [`TraceEvent::notes`] key under which the **consulted-prefix shadow** (ledger
+/// #4984, [`Kernel::with_prefix_shadow`]) names the members of the chain the request's OWN
+/// resolution entered, in the order it walked them (ledger #4991): space-separated, each by
+/// the label [`SCOPE_NOTE`] gives it (a named corridor's IRI, `_:{n}` for an anonymous one,
+/// `@` and its name for a level, `root`), up to and including the member that answered; a
+/// member a sealed name was walked past is left out. `none` when it entered no member (a
+/// stream builtin, answered ahead of the chain). It is this request's walk only, never its
+/// sub-requests': [`PREFIX_NOTE`] is the answer's whole closure. On the same spans as
+/// [`PREFIX_NOTE`], served or computed; never with the shadow off.
+///
+/// ```
+/// use std::sync::{Arc, Mutex};
+/// use futures::executor::block_on;
+/// use ikigai_core::{
+///     Capability, EndpointSpace, Exact, FnEndpoint, Iri, Kernel, ReprType, Representation,
+///     Request, Scope, TraceEvent, Tracer, Verb, ENTERED_NOTE,
+/// };
+///
+/// struct Collect(Mutex<Vec<TraceEvent>>);
+/// impl Tracer for Collect {
+///     fn record(&self, event: TraceEvent) {
+///         self.0.lock().unwrap().push(event);
+///     }
+/// }
+/// let iri = |s: &str| Iri::parse(s).unwrap();
+/// let root = EndpointSpace::new().bind(
+///     Exact::new("urn:x"),
+///     FnEndpoint::new("x", |_| {
+///         Ok(Representation::new(ReprType::new("text/plain"), b"x".to_vec()))
+///     }),
+/// );
+/// // ⟨urn:ctx:a, urn:ctx:b, root⟩ (the corridor injected last is walked first): the walk
+/// // enters A and B, both miss, and the root answers.
+/// let chain = Scope::empty()
+///     .with_named(iri("urn:ctx:b"), Arc::new(EndpointSpace::new()))
+///     .with_named(iri("urn:ctx:a"), Arc::new(EndpointSpace::new()));
+/// let kernel = Kernel::new(Arc::new(root)).with_prefix_shadow(true);
+/// let collect = Arc::new(Collect(Mutex::new(Vec::new())));
+/// kernel.set_tracer(collect.clone());
+/// block_on(kernel.issue_in(Request::new(Verb::Source, iri("urn:x")), &Capability::root(), chain))
+///     .unwrap();
+/// let events = collect.0.lock().unwrap();
+/// let entered = events[0].notes.iter().find(|(k, _)| k == ENTERED_NOTE).unwrap();
+/// assert_eq!(entered.1, "urn:ctx:a urn:ctx:b root");
+/// ```
+pub const ENTERED_NOTE: &str = "entered";
+
 /// The [`TraceEvent::notes`] key under which the kernel marks a **revalidated** step
 /// (ledger #2534), paired with the deadline the endpoint gave in milliseconds since the
 /// epoch, e.g. `("revalidated", "1000000")`: the request's cache entry had expired by
@@ -2354,6 +2469,9 @@ struct Prepared<'f> {
     /// The members this request's own resolution consulted (ledger #4984), read only
     /// with the consulted-prefix shadow on.
     consulted_at: Option<usize>,
+    /// The members that resolution entered, as [`ENTERED_NOTE`] writes them: only when
+    /// the request is traced and the shadow is on (ledger #4991).
+    entered: Option<String>,
     request: Request,
     parent: Option<u64>,
     incoming: Option<Provenance>,
@@ -2391,6 +2509,9 @@ struct Computed<'c, 'f> {
     /// What this computation consulted of its chain (ledger #4984), read only with the
     /// consulted-prefix shadow on.
     consulted: crate::prefix::Reached,
+    /// The members this request's own resolution entered, for [`ENTERED_NOTE`]: only
+    /// when traced with the shadow on (ledger #4991).
+    entered: Option<String>,
     request: Request,
     capability: &'c Capability,
     representation: Representation<crate::Body>,
@@ -4314,6 +4435,8 @@ impl Kernel {
             started,
             scope,
             row,
+            consulted_at,
+            entered,
             ..
         } = hit;
         // A hit credits the row that computed the entry; one the host stored through the
@@ -4429,17 +4552,27 @@ impl Kernel {
         // A hit at depth `d` for an entry that consumed δ reaches `d + δ`: what the
         // issuing invocation's own δ counts (ledger #3792). And it is clean exactly when
         // the stored computation was (ledger #4581).
+        // ★ A HIT REPORTS THE PREFIX RECORDED WITH ITS ENTRY (ledger #4984), counted from
+        // the head of this very chain (the entry's key holds the whole chain's fingerprint),
+        // never a re-traversal. An entry the shadow did not record reports none: EXACT.
+        // ★ A LEAF HIT REPORTS ITS OWN RESOLUTION'S POSITION (ledger #4991): a leaf entry
+        // is kept only for a run that issued no sub-request, so it consulted exactly the
+        // members up to the one that answered it HERE, whatever chain it was kept in (the
+        // soundness argument is in `docs/design/consulted-prefix-key.md`). Read only for a
+        // caller that folds it in or a trace that prints it.
+        let reached = match self.prefix_shadow.as_deref() {
+            Some(shadow) if failed.is_some() || trace.is_some() => Some(if leaf_hit {
+                consulted_at.map(|r| crate::prefix::Reached { r, exact: false })
+            } else {
+                shadow.stored(key)
+            }),
+            _ => None,
+        };
         if let Some(failed) = failed {
             failed.reach = depth + facts.consumed;
             failed.clean = facts.clean;
-            // ★ A HIT REPORTS THE PREFIX RECORDED WITH ITS ENTRY (ledger #4984), counted
-            // from the head of this very chain (the entry's key holds the whole chain's
-            // fingerprint), never a re-traversal. A leaf hit, or an entry the shadow did
-            // not record, reports none: EXACT.
-            if let (Some(shadow), false) = (self.prefix_shadow.as_deref(), leaf_hit) {
-                failed.consulted = shadow
-                    .stored(key)
-                    .and_then(|reached| reached.members(scope));
+            if let Some(reached) = reached {
+                failed.consulted = reached.and_then(|reached| reached.members(scope));
             }
         }
         // A stored `Replay` is collected by a buffer caller under the run's pool,
@@ -4457,6 +4590,9 @@ impl Kernel {
                 if !varies.is_empty() {
                     notes.push((LEAF_VARIES_NOTE.to_string(), varies.to_string()));
                 }
+            }
+            if let Some(reached) = reached {
+                notes.extend(prefix_notes(reached, scope, entered));
             }
             self.trace_record(
                 recording,
@@ -6020,6 +6156,7 @@ impl Kernel {
         self.served.store(true, Ordering::Relaxed);
         let Prepared {
             consulted_at,
+            entered,
             mut request,
             parent,
             incoming,
@@ -6135,6 +6272,7 @@ impl Kernel {
                 (&trace, &scope, &run),
                 (span, parent, started, row, depth, buffer),
                 (alias, answered, levels, &defaulted, &collected),
+                (consulted_at, entered.as_deref()),
                 incoming.as_ref(),
                 &mut miss,
                 failed.as_deref_mut(),
@@ -6342,6 +6480,7 @@ impl Kernel {
         // offer serves the offered computation's body, so it keeps that one's δ too.
         self.store_computed(Computed {
             consulted,
+            entered,
             request,
             capability,
             representation,
@@ -6546,9 +6685,14 @@ impl Kernel {
         // (ledger #4984): the answering member's position plus one. Read only with the
         // shadow on; a stream builtin consults none of the chain.
         let mut consulted_at = None;
+        // …and, traced, the members it ENTERED, by their labels (ledger #4991, `ENTERED_NOTE`).
+        let mut entered = None;
         let (resolution, mut missed, reached) = if crate::stream::is_stream(request.target.as_str())
         {
             consulted_at = Some(0);
+            if trace.is_some() && self.prefix_shadow.is_some() {
+                entered = Some(entered_labels(&scope, &self.root, 0, &[]));
+            }
             (
                 Ok(self.streams.resolve(&request, &Scope::empty())),
                 Vec::new(),
@@ -6559,10 +6703,15 @@ impl Kernel {
             let resolution = if self.grants.is_empty() && self.prefix_shadow.is_none() {
                 scope.resolve_in(&request, &self.root, &self.seals)
             } else {
-                let (resolution, confined, hit_at) =
+                let (resolution, confined, hit_at, skipped) =
                     scope.resolve_noting_confined(&request, &self.root, &self.seals);
                 confined_hit = confined && !self.grants.is_empty();
                 consulted_at = hit_at.map(|at| at + 1);
+                if let (Some(upto), true, true) =
+                    (consulted_at, trace.is_some(), self.prefix_shadow.is_some())
+                {
+                    entered = Some(entered_labels(&scope, &self.root, upto, &skipped));
+                }
                 resolution
             };
             let (missed, reached) = record.finish();
@@ -6909,6 +7058,7 @@ impl Kernel {
 
         *prepared = Some(Prepared {
             consulted_at,
+            entered,
             request,
             parent,
             incoming,
@@ -7025,6 +7175,7 @@ impl Kernel {
             &[String],
             &[String],
         ),
+        (consulted_at, entered): (Option<usize>, Option<&str>),
         incoming: Option<&Provenance>,
         miss: &mut Miss<'a>,
         failed: Option<&mut Dependencies>,
@@ -7044,6 +7195,8 @@ impl Kernel {
             defaulted,
             collected,
             row,
+            consulted_at,
+            entered,
         };
         let served =
             self.served_from_cache((key, leaf, buffer, incoming, miss, run, depth), failed, hit)?;
@@ -7431,6 +7584,7 @@ impl Kernel {
     fn store_computed(&self, computed: Computed<'_, '_>) -> Result<Answer> {
         let Computed {
             consulted,
+            entered,
             request,
             capability,
             representation,
@@ -7629,6 +7783,10 @@ impl Kernel {
             if !leaf_varies.is_empty() {
                 trace_notes.push((LEAF_VARIES_NOTE.to_string(), leaf_varies.to_string()));
             }
+        }
+        // What this answer consulted, and what its resolution entered (ledger #4991).
+        if let (true, true) = (trace.is_some(), self.prefix_shadow.is_some()) {
+            trace_notes.extend(prefix_notes(Some(consulted), &scope, entered.as_deref()));
         }
 
         // Computed (not served from cache) — record after the invocation completes.
@@ -9453,6 +9611,11 @@ struct Hit<'x> {
     /// The resolved endpoint's constraint-totals row (ledger #4096): what a hit on an
     /// entry that names no computing row (one the host stored itself) credits.
     row: u32,
+    /// The request's own resolution's `R` (ledger #4984): what a LEAF hit reports
+    /// (ledger #4991). Read only with the consulted-prefix shadow on.
+    consulted_at: Option<usize>,
+    /// The members that resolution entered, for [`ENTERED_NOTE`] (ledger #4991).
+    entered: Option<&'x str>,
 }
 
 impl Hit<'_> {
@@ -9580,6 +9743,43 @@ fn refuse_attached_to_kernel_op(request: &Request, run: &crate::run::IssueContex
 /// before.
 fn collected_note(collected: &[String]) -> Option<(String, String)> {
     (!collected.is_empty()).then(|| (COLLECTED_NOTE.to_string(), collected.join(",")))
+}
+
+/// The consulted-prefix shadow's notes for one answer's span (ledger #4991): its
+/// [`PREFIX_NOTE`] (`R/length`, or `exact` for `None` and an EXACT answer) and, when the
+/// request's own resolution was walked, its [`ENTERED_NOTE`].
+fn prefix_notes(
+    reached: Option<crate::prefix::Reached>,
+    scope: &Scope,
+    entered: Option<&str>,
+) -> Vec<(String, String)> {
+    let prefix = match reached {
+        Some(reached) if !reached.exact => format!("{}/{}", reached.r, scope.member_count()),
+        _ => "exact".to_string(),
+    };
+    let mut notes = vec![(PREFIX_NOTE.to_string(), prefix)];
+    notes.extend(entered.map(|entered| (ENTERED_NOTE.to_string(), entered.to_string())));
+    notes
+}
+
+/// The [`ENTERED_NOTE`] value: the members at positions before `upto` in consulted order
+/// that the walk asked (`skipped` are the ones a seal passed by), by the labels the
+/// [`SCOPE_NOTE`] uses, space-separated; `none` when it entered no member (a stream
+/// builtin, answered ahead of the chain).
+fn entered_labels(scope: &Scope, root: &Arc<dyn Space>, upto: usize, skipped: &[usize]) -> String {
+    let labels: Vec<String> = scope
+        .members(root)
+        .into_iter()
+        .take(upto)
+        .enumerate()
+        .filter(|(at, _)| !skipped.contains(at))
+        .map(|(_, member)| member.label)
+        .collect();
+    if labels.is_empty() {
+        "none".to_string()
+    } else {
+        labels.join(" ")
+    }
 }
 
 /// The trace notes disclosing the resolution chain — and, when the chain carries a

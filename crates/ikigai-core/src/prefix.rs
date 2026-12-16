@@ -667,6 +667,335 @@ mod tests {
         );
     }
 
+    // ---- A leaf hit (ledger #4991) ----
+
+    /// A cacheable leaf counting its runs.
+    fn counted_leaf(name: &'static str, runs: &Arc<AtomicUsize>) -> FnEndpoint {
+        let runs = Arc::clone(runs);
+        FnEndpoint::new(name, move |_| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Ok(text(name))
+        })
+    }
+
+    /// A LEAF HIT REPORTS ITS OWN RESOLUTION'S POSITION (ledger #4991). A leaf entry is
+    /// kept only for a run that issued no sub-request, so what it consulted of a chain is
+    /// exactly where its own resolution answered there. `p` in ⟨A, X, Z, root⟩ is answered
+    /// at A and reads `urn:leaf`, answered at X: `R` 2 of 4, the same with the leaf key on
+    /// (the leaf a hit) as off (the leaf computed). Before, the leaf hit reported nothing
+    /// and `p` was EXACT.
+    #[test]
+    fn a_composite_over_a_leaf_hit_reports_the_leaf_position() {
+        let reached = |leaf_key: bool| {
+            let runs = Arc::new(AtomicUsize::new(0));
+            let x = space(vec![("urn:leaf", Arc::new(counted_leaf("leaf", &runs)))]);
+            let a = space(vec![("urn:p", Arc::new(sourcing("urn:leaf")))]);
+            let kernel = Kernel::new(space(vec![]))
+                .with_leaf_key(leaf_key)
+                .with_prefix_shadow(true);
+            let cap = Capability::root();
+            // Two sightings of the leaf's instance in chains of its own: the first is
+            // chain-keyed, the second (a returning instance) is stored under the leaf key.
+            for outer in ["urn:ctx:w1", "urn:ctx:w2"] {
+                let elsewhere = crate::Scope::empty()
+                    .with_named(iri(outer), space(vec![]))
+                    .with_named(iri("urn:ctx:x"), Arc::clone(&x));
+                block_on(kernel.issue_in(get("urn:leaf"), &cap, elsewhere)).unwrap();
+            }
+            let chain = crate::Scope::empty()
+                .with_named(iri("urn:ctx:z"), space(vec![]))
+                .with_named(iri("urn:ctx:x"), Arc::clone(&x))
+                .with_named(iri("urn:ctx:a"), a);
+            assert_eq!(chain.member_count(), 4);
+            block_on(kernel.issue_in(get("urn:p"), &cap, chain.clone())).unwrap();
+            let leaf_hits = kernel.cache_counts().leaf_hits;
+            (
+                kernel.prefix_reached(&get("urn:p"), &cap, &chain),
+                runs.load(Ordering::SeqCst),
+                leaf_hits,
+            )
+        };
+        // Off: the leaf is computed under `p` (three runs) and reports its position.
+        assert_eq!(reached(false), (Some(Reached { r: 2, exact: false }), 3, 0));
+        // On: the leaf under `p` is a leaf hit (two runs), and reports the same.
+        assert_eq!(reached(true), (Some(Reached { r: 2, exact: false }), 2, 1));
+    }
+
+    /// The leaf hit's position is RE-BASED like any sub-answer's: `p` in ⟨N1, N2, C⟩ is
+    /// answered at N2; its sub-request runs in ⟨N2, C⟩ and the leaf there is answered at
+    /// C, the child's position 2, which is p's position 3. A raw 2 would let ⟨N1, N2, C'⟩
+    /// share p's answer.
+    #[test]
+    fn a_leaf_hit_is_rebased_onto_the_chain_that_issued_it() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let c = space(vec![("urn:c", Arc::new(counted_leaf("c", &runs)))]);
+        let n1 = Level::new(iri("urn:level:n1"), space(vec![]));
+        let n2 = Level::new(
+            iri("urn:level:n2"),
+            space(vec![("urn:p", Arc::new(sourcing("urn:c")))]),
+        );
+        let confined = || crate::Scope::empty().confined(iri("urn:ctx:c"), Arc::clone(&c));
+        let kernel = Kernel::new(space(vec![]))
+            .with_leaf_key(true)
+            .with_prefix_shadow(true);
+        let cap = Capability::root();
+        // Two sightings of `c` outside p's chain: the second is a leaf store.
+        for level in ["urn:level:w1", "urn:level:w2"] {
+            let w = Level::new(iri(level), space(vec![]));
+            block_on(kernel.issue_in(get("urn:c"), &cap, confined().descend_into(&[&w]))).unwrap();
+        }
+        let chain = confined().descend_into(&[&n1, &n2]);
+        block_on(kernel.issue_in(get("urn:p"), &cap, chain.clone())).unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "p's `c` is a leaf hit");
+        assert_eq!(kernel.cache_counts().leaf_hits, 1);
+        assert_eq!(
+            kernel.prefix_reached(&get("urn:p"), &cap, &chain),
+            Some(Reached { r: 3, exact: false })
+        );
+    }
+
+    /// THE GRANTS CASE for a leaf hit: a leaf answering from a level runs with the host's
+    /// grant only when the chain carries no confinement, a fact beyond `R`. Its report
+    /// carries members only; the confinement bit is on the PARENT's prefix key, whose
+    /// chain the leaf's sub-request inherited the confinement from. So with grants
+    /// declared, `p` over the leaf in ⟨A, L, C⟩ (no grant) and in ⟨A, L, root⟩ (the grant)
+    /// answer differently and never share; with none, they answer alike and share.
+    #[test]
+    fn a_leaf_hit_under_a_confinement_beyond_r_splits_when_grants_are_declared() {
+        // A grant is given to a door the root enumerates, by identity: the level binds the
+        // root's own instance, so it answers with the grant wherever the rule allows.
+        let reader: Arc<dyn crate::Endpoint> = Arc::new(FnEndpoint::new("reads-grant", |inv| {
+            Ok(text(if inv.grant().is_some() {
+                "granted"
+            } else {
+                "none"
+            }))
+        }));
+        let l = Level::new(
+            iri("urn:level:l"),
+            space(vec![
+                ("urn:g:x", Arc::clone(&reader)),
+                ("urn:p", Arc::new(sourcing("urn:g:x"))),
+            ]),
+        );
+        let host = || crate::Scope::empty().with_named(iri("urn:ctx:a"), space(vec![]));
+        let confined = host()
+            .confined(iri("urn:ctx:c"), space(vec![]))
+            .descend_into(&[&l]);
+        let open = host().descend_into(&[&l]);
+        let run = |grants: bool| {
+            let mut kernel = Kernel::new(space(vec![("urn:g:x", Arc::clone(&reader))]))
+                .with_leaf_key(true)
+                .with_prefix_shadow(true);
+            if grants {
+                kernel = kernel.with_grants(&Capability::root(), [("urn:g:", ["urn:cap:g"])]);
+            }
+            let cap = Capability::root();
+            // The first sighting, then a leaf store in each chain.
+            let elsewhere = crate::Scope::empty()
+                .with_named(iri("urn:ctx:w"), space(vec![]))
+                .descend_into(&[&l]);
+            block_on(kernel.issue_in(get("urn:g:x"), &cap, elsewhere)).unwrap();
+            for chain in [&confined, &open] {
+                block_on(kernel.issue_in(get("urn:g:x"), &cap, chain.clone())).unwrap();
+            }
+            let shared_before = kernel.prefix_shadow_counts().unwrap().shared;
+            // Without grants the open chain's leaf was already a hit: the leaf read the
+            // grant, absent in both chains.
+            let hits_before = kernel.cache_counts().leaf_hits;
+            let mut answers = Vec::new();
+            for chain in [&confined, &open] {
+                let answer = block_on(kernel.issue_in(get("urn:p"), &cap, chain.clone())).unwrap();
+                answers.push(String::from_utf8(answer.bytes).unwrap());
+                assert_eq!(
+                    kernel.prefix_reached(&get("urn:p"), &cap, chain),
+                    Some(Reached { r: 2, exact: false })
+                );
+            }
+            assert_eq!(
+                kernel.cache_counts().leaf_hits - hits_before,
+                2,
+                "both leaves are hits"
+            );
+            let shared = kernel.prefix_shadow_counts().unwrap().shared - shared_before;
+            (answers, shared)
+        };
+        assert_eq!(run(true), (vec!["none".into(), "granted".into()], 0));
+        assert_eq!(run(false), (vec!["none".into(), "none".into()], 1));
+    }
+
+    // ---- The trace notes (ledger #4991) ----
+
+    struct Collect(std::sync::Mutex<Vec<crate::TraceEvent>>);
+
+    impl crate::Tracer for Collect {
+        fn record(&self, event: crate::TraceEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    /// One traced span: its target, whether a hit served it, and its notes.
+    type Span = (String, bool, Vec<(String, String)>);
+
+    /// One traced session over ⟨A, X, Z, root⟩ (A binds `urn:p` over `urn:leaf` and
+    /// `urn:f`, which catches a miss; X binds the leaf), with the leaf key on: two
+    /// sightings of the leaf in chains of their own, `p` (its leaf a leaf hit), `p` again
+    /// (a chain-key hit), and `f` (EXACT). Each event as (target, hit, notes).
+    fn traced_session(shadow: bool) -> Vec<Span> {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let x = space(vec![("urn:leaf", Arc::new(counted_leaf("leaf", &runs)))]);
+        let fallback = AsyncFnEndpoint::new("fallback", |inv| {
+            Box::pin(async move {
+                match inv.source(&iri("urn:absent")).await {
+                    Err(Error::Unresolved(_)) => Ok(text("fallback")),
+                    other => other,
+                }
+            })
+        });
+        let a = space(vec![
+            ("urn:p", Arc::new(sourcing("urn:leaf"))),
+            ("urn:f", Arc::new(fallback)),
+        ]);
+        let kernel = Kernel::new(space(vec![]))
+            .with_leaf_key(true)
+            .with_prefix_shadow(shadow);
+        let collect = Arc::new(Collect(std::sync::Mutex::new(Vec::new())));
+        kernel.set_tracer(collect.clone());
+        let cap = Capability::root();
+        for outer in ["urn:ctx:w1", "urn:ctx:w2"] {
+            let elsewhere = crate::Scope::empty()
+                .with_named(iri(outer), space(vec![]))
+                .with_named(iri("urn:ctx:x"), Arc::clone(&x));
+            block_on(kernel.issue_in(get("urn:leaf"), &cap, elsewhere)).unwrap();
+        }
+        let chain = crate::Scope::empty()
+            .with_named(iri("urn:ctx:z"), space(vec![]))
+            .with_named(iri("urn:ctx:x"), Arc::clone(&x))
+            .with_named(iri("urn:ctx:a"), a);
+        for name in ["urn:p", "urn:p", "urn:f"] {
+            block_on(kernel.issue_in(get(name), &cap, chain.clone())).unwrap();
+        }
+        let events = collect.0.lock().unwrap();
+        events
+            .iter()
+            .map(|event| (event.target.clone(), event.cache_hit, event.notes.clone()))
+            .collect()
+    }
+
+    /// The value of `key` among `notes`.
+    fn note<'n>(notes: &'n [(String, String)], key: &str) -> Option<&'n str> {
+        notes
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Both notes on a computed answer, a leaf store, a leaf hit, a chain-key hit and an
+    /// EXACT answer; neither on the miss's span.
+    #[test]
+    fn the_trace_says_what_each_answer_consulted_and_entered() {
+        let events = traced_session(true);
+        let seen: Vec<(&str, bool, Option<&str>, Option<&str>)> = events
+            .iter()
+            .map(|(target, hit, notes)| {
+                (
+                    target.as_str(),
+                    *hit,
+                    note(notes, crate::PREFIX_NOTE),
+                    note(notes, crate::ENTERED_NOTE),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                // The first sighting, chain-keyed: answered at X, ahead of W1 and the root.
+                ("urn:leaf", false, Some("1/3"), Some("urn:ctx:x")),
+                // The second, a leaf store.
+                ("urn:leaf", false, Some("1/3"), Some("urn:ctx:x")),
+                // Under `p`: a LEAF hit, answered here at X behind A.
+                ("urn:leaf", true, Some("2/4"), Some("urn:ctx:a urn:ctx:x")),
+                // `p` computed: its own walk entered A; its answer consulted A and X.
+                ("urn:p", false, Some("2/4"), Some("urn:ctx:a")),
+                // `p` again: a chain-key hit, the R kept with its entry.
+                ("urn:p", true, Some("2/4"), Some("urn:ctx:a")),
+                // The miss `f` catches: a failure's span carries neither.
+                ("urn:absent", false, None, None),
+                // `f`: EXACT, the miss needed every member; its own walk entered A.
+                ("urn:f", false, Some("exact"), Some("urn:ctx:a")),
+            ]
+        );
+        // The leaf hit is the leaf key's.
+        assert!(note(&events[2].2, crate::LEAF_NOTE).is_some());
+    }
+
+    /// With the shadow off neither note appears, and the events are otherwise the ones
+    /// the shadow's session records: the notes are all it adds.
+    #[test]
+    fn the_trace_notes_appear_only_with_the_shadow_on() {
+        let off = traced_session(false);
+        assert!(off.iter().all(|(_, _, notes)| {
+            note(notes, crate::PREFIX_NOTE).is_none() && note(notes, crate::ENTERED_NOTE).is_none()
+        }));
+        let on: Vec<_> = traced_session(true)
+            .into_iter()
+            .map(|(target, hit, mut notes)| {
+                notes.retain(|(k, _)| k != crate::PREFIX_NOTE && k != crate::ENTERED_NOTE);
+                (target, hit, notes)
+            })
+            .collect();
+        assert_eq!(on, off);
+    }
+
+    /// A severed chain has no root to enter, and a sealed name walks past a level that
+    /// does not own it: neither is in `entered`, while `R` still counts positions.
+    #[test]
+    fn entered_leaves_out_what_the_walk_did_not_ask() {
+        let entered = |kernel: Kernel, name: &str, chain: crate::Scope| {
+            let collect = Arc::new(Collect(std::sync::Mutex::new(Vec::new())));
+            kernel.set_tracer(collect.clone());
+            block_on(kernel.issue_in(get(name), &Capability::root(), chain)).unwrap();
+            let events = collect.0.lock().unwrap();
+            let notes = &events[0].notes;
+            (
+                note(notes, crate::PREFIX_NOTE).map(str::to_string),
+                note(notes, crate::ENTERED_NOTE).map(str::to_string),
+            )
+        };
+        let l = Level::new(iri("urn:level:l"), space(vec![]));
+        // ⟨A, @L, C⟩, severed by the confinement: answered at C, the third of three.
+        let severed = crate::Scope::empty()
+            .with_named(iri("urn:ctx:a"), space(vec![]))
+            .confined(
+                iri("urn:ctx:c"),
+                space(vec![("urn:x", Arc::new(says("x")))]),
+            )
+            .descend_into(&[&l]);
+        assert_eq!(
+            entered(
+                Kernel::new(space(vec![])).with_prefix_shadow(true),
+                "urn:x",
+                severed
+            ),
+            (
+                Some("3/3".to_string()),
+                Some("urn:ctx:a @urn:level:l urn:ctx:c".to_string())
+            )
+        );
+        // ⟨A, @L, root⟩ with `urn:s:` sealed by the host: the walk asks A, passes L by,
+        // and the root answers. `R` is the root's position, 3; L was never entered.
+        let open = crate::Scope::empty()
+            .with_named(iri("urn:ctx:a"), space(vec![]))
+            .descend_into(&[&l]);
+        let sealed = Kernel::new(space(vec![("urn:s:x", Arc::new(says("s")))]))
+            .with_sealed(["urn:s:"])
+            .with_prefix_shadow(true);
+        assert_eq!(
+            entered(sealed, "urn:s:x", open),
+            (Some("3/3".to_string()), Some("urn:ctx:a root".to_string()))
+        );
+    }
+
     /// The shadow serves nothing: the same requests, on and off, give the same
     /// answers, the same entries, the same counts and the same computations.
     #[test]

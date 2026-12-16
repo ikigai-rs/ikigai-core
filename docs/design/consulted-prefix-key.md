@@ -1,7 +1,8 @@
 # A cache key on the consulted prefix of the chain
 
 Status: **stage 1 built behind a switch** (ledger #4984, stage 1 of
-[#548](http://localhost:1062/l/default/item/548)), off by default:
+[#548](http://localhost:1062/l/default/item/548); a leaf hit's report and the trace notes,
+ledger #4991), off by default:
 `Kernel::with_prefix_shadow(true)`. Stage 1 records and measures; it changes nothing that is
 served. Whether a later stage serves from a prefix key is decided from the numbers it
 produces. Brian, 2026-12-15: "record and measure first; serving must not change."
@@ -111,8 +112,57 @@ left, read against the parent's chain of three would say 2).
 - Kernel operations: one whose subject includes the chain (`kernel_ops::depends_on_chain`) is
   EXACT. Stage 1 also reports every kernel operation a sub-request reaches as EXACT, which is
   conservative for the ones keyed with no chain at all.
-- A failure, a sub-request whose issuer is not this kernel, an entry the shadow did not
-  record, and a leaf hit (ledger #4844) report no prefix, and a parent counts that as EXACT.
+- A failure, a sub-request whose issuer is not this kernel, and an entry the shadow did
+  not record report no prefix, and a parent counts that as EXACT. (A leaf hit did too until
+  ledger #4991; it now reports its own resolution's position, below.)
+
+### A leaf hit reports its own resolution's position
+
+A hit on a leaf entry (ledger #4844) reports `Reached { r: consulted_at, exact: false }`:
+the position plus one of the member that answered the request's OWN resolution in the
+chain it was issued in, read as members of that chain and re-based by the parent like any
+sub-answer. Resolution runs in `prepare`, before the cache lookup, so the position is known
+on a hit. A leaf entry is kept only for a run that issued no sub-request (leafness is
+observed per request), so its `R` is exactly its own resolution's. A stream builtin reports
+`0`, as when computed. A resolution with no position (none reaches a hit today) stays EXACT.
+
+Why that is sound, in two parts.
+
+**What the leaf key holds, and what no other member can change.** The leaf key
+(`crate::leaf`) holds the settled request identity (canonical target, verb, every argument
+by content), the capability fingerprint, the endpoint instance's identity (a token never
+reused, with the generation `endpoint_reloaded` rotates), the grammar bindings the endpoint
+reads, the threads of any session space on the route, and, behind the marker, the values of
+the context the run READ (`ContextReads`: the innermost temporal corridor, the grant). Of the
+requesting chain, the answer is then a function only of what made the request reach THIS
+instance with THESE bindings, which is the walk up to the member that answered: every member
+before it missed (and a dynamic one that missed hangs the answer from its thread), and the
+member that answered supplied the instance. A member after it is never asked: the walk stops
+at the first hit, and the run issued no sub-request and made no selection that could reach
+it (either would have made the run a composite, stored under the chain's key). The temporal
+corridor is the one context read that can sit anywhere in the chain; the prefix fingerprint
+already hashes the chain's pinned instant wherever its corridor sits, so a parent keyed on a
+prefix keeps what the leaf varied on. Pinned by
+`a_composite_over_a_leaf_hit_reports_the_leaf_position` (⟨A, X, Z, root⟩, `p` at A over a
+leaf at X: `R` 2 of 4, the same with the leaf key off, where the leaf is computed, as on,
+where it is a leaf hit) and `a_leaf_hit_is_rebased_onto_the_chain_that_issued_it` (the
+re-basing example above, with the child a leaf hit: `R` 3, not the raw 2).
+
+**The grants case.** A leaf's authority can depend on a fact beyond `R`: an endpoint
+answering from a level runs with the host's grant only on a chain with no confinement, and
+the confined corridors are walked after the levels. The leaf report carries members only,
+and needs nothing more, for the reason the section on grants gives for any sub-answer: the
+leaf's sub-request runs in the parent's resolved scope, which inherits the confinement
+(`descend` keeps it), so the bit that decided the leaf's grant is the same bit the parent's
+prefix fingerprint hashes whenever grants are declared. A confinement the parent's endpoint
+added itself is the parent's computation, which its own `R` covers. So the leaf report is
+not kept EXACT when grants are declared. When the leaf IS the top request, its hit is not
+recorded at all (the shadow records kept answers); its kept computation was recorded with
+the bit as any answer is. Pinned by
+`a_leaf_hit_under_a_confinement_beyond_r_splits_when_grants_are_declared`: `p` over a leaf
+hit that reads its grant, in ⟨A, L, C⟩ (no grant, answers `none`) and ⟨A, L, root⟩ (the
+grant, answers `granted`), each `R` 2: with grants declared the two never share; with none
+declared they answer alike and share.
 
 ### Time
 
@@ -182,9 +232,45 @@ With `Kernel::with_prefix_shadow(true)`:
    - `untracked`: kept answers past the table's bound (`SHADOW_KEYS`, 65,536 whole keys),
      whose later hits count as EXACT.
 
-No lookup, no store, no answer and no trace changes. Pinned by
+No lookup, no store and no answer changes. Pinned by
 `the_shadow_changes_nothing_that_is_served`, and by the whole test suite run with the shadow
-forced on (the pull request reports that run).
+forced on (the pull request reports that run). The trace gains two notes, below, and nothing
+else.
+
+### What one request recorded: two trace notes
+
+The trace is the kernel's public per-request face, so the shadow reports there, and only
+with the switch on (ledger #4991). On every answer's span, computed or served, under the
+chain's key or the leaf key:
+
+- `PREFIX_NOTE` (`"prefix"`): `R` and the chain's length, `R/length` (`2/4`), or `exact`.
+  A computed answer prints the `R` it computed; a chain-key hit the `R` kept with its entry
+  (`exact` when the shadow did not record it); a leaf hit its own resolution's.
+- `ENTERED_NOTE` (`"entered"`): the members the request's OWN walk entered, in walk order,
+  by the labels the `scope` note uses (a named corridor's IRI, `_:{n}`, `@` and a level's
+  name, `root`), up to and including the member that answered, without a member a sealed
+  name was walked past; `none` for a stream builtin. This request's walk only: `prefix` is
+  the whole closure, sub-requests included.
+
+An example, from `the_trace_says_what_each_answer_consulted_and_entered` (⟨A, X, Z, root⟩,
+A binding `p` over `urn:leaf` and `f`, which catches a miss; X binding the leaf; the leaf
+key on, the leaf already seen twice), one row per span as `target [hit]: prefix, entered`:
+
+```text
+urn:leaf [hit]  prefix 2/4    entered urn:ctx:a urn:ctx:x   (a leaf hit, under p)
+urn:p           prefix 2/4    entered urn:ctx:a             (computed)
+urn:p    [hit]  prefix 2/4    entered urn:ctx:a             (a chain-key hit)
+urn:absent      (a failure: neither note)
+urn:f           prefix exact  entered urn:ctx:a             (EXACT: the miss needed every member)
+```
+
+A failure's span and a kernel operation's carry neither note: a failure reports no prefix
+to its parent (EXACT), and a kernel operation is answered ahead of the chain. `R` stays
+crate-private (`Reached`, `Kernel::prefix_reached` under `cfg(test)`): the note is the
+public face, so a harness reads each request's record from its span rather than by
+differencing `prefix_shadow_counts` around every sub-request. With the shadow off no note
+is added and the events are otherwise identical, pinned by
+`the_trace_notes_appear_only_with_the_shadow_on`.
 
 With the switch off the kernel holds `None`, and the hit path pays one branch on it; the walk
 is the one it always was unless grants are declared.
@@ -250,6 +336,15 @@ of four rotating corridors, composites over them, an edit between passes) with t
 ```text
 prefix shadow  kept 1208, exact 0, would share 0; consulted 2056 of 2056 chain members; 85 whole keys, 85 prefix keys
 ```
+
+With the leaf key on as well (ledger #4991; the example now runs that case too), 2026-12-16:
+
+```text
+prefix shadow  kept 361, exact 0, would share 0; consulted 362 of 362 chain members; 26 whole keys, 26 prefix keys
+```
+
+Before a leaf hit reported its position, the same run said `exact 145`: every composite over
+a leaf hit. The leaf-key-off line is unchanged, byte for byte.
 
 Every answer consulted its whole chain. That is the walk's order at work, not a defect: the
 host's corridors are consulted FIRST, so an answer the root gives is a function of every

@@ -801,7 +801,12 @@ impl Scope {
     ///
     /// The third value is the position, in [`consulted`](Self::consulted) order, of the
     /// member that answered (`None` on a miss): what the consulted-prefix shadow
-    /// (ledger #4984, `crate::prefix`) records as the request's own `R`.
+    /// (ledger #4984, `crate::prefix`) records as the request's own `R`. The fourth is
+    /// the positions the walk passed by without asking (a sealed name the member's frame
+    /// does not own), in walk order: empty, and so unallocated, unless a seal skipped one.
+    /// The members the walk ENTERED are the positions before the hit less these (ledger
+    /// #4991, the trace's `entered` note).
+    #[allow(clippy::type_complexity)] // four facts of one walk, read at one call site
     pub(crate) fn resolve_noting_confined(
         &self,
         request: &Request,
@@ -811,6 +816,7 @@ impl Scope {
         std::result::Result<Resolution, SealBreach>,
         bool,
         Option<usize>,
+        Vec<usize>,
     ) {
         // The first position in `consulted` order that is not the host's, on a chain
         // with a confinement; `None` when every member is the host's.
@@ -819,16 +825,18 @@ impl Scope {
             .as_ref()
             .and_then(|chain| (chain.confined > 0).then(|| chain.injected.len() - chain.confined));
         let mut hit_at = None;
-        let resolution = self.resolve_observed(request, root, seals, |at, consulted| {
-            if matches!(consulted, Consulted::Hit) {
-                hit_at = Some(at);
-            }
-        });
+        let mut skipped = Vec::new();
+        let resolution =
+            self.resolve_observed(request, root, seals, |at, consulted| match consulted {
+                Consulted::Hit => hit_at = Some(at),
+                Consulted::Skipped => skipped.push(at),
+                Consulted::Miss => {}
+            });
         let chosen = match (endpoint_chosen_from, hit_at) {
             (Some(from), Some(at)) => at >= from,
             _ => false,
         };
-        (resolution, chosen, hit_at)
+        (resolution, chosen, hit_at, skipped)
     }
 
     /// Every member of the chain by the identity it has in the chain, in

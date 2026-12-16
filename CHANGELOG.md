@@ -15,6 +15,22 @@
   `ik:clockKind`, `ik:corridor`, `ik:pinnedMillis`, `ik:GrantReading` and `ik:granted`: the
   JSON-LD context is regenerated and needs a vocab publish and a `/ns` deploy. Nothing
   persisted changes.
+- **The consulted-prefix shadow says what each request recorded** (ledger #4991, design
+  `docs/design/consulted-prefix-key.md`). With `Kernel::with_prefix_shadow(true)`, every
+  answer's trace span carries `PREFIX_NOTE` (`"prefix"`: `R/length`, e.g. `2/4`, or `exact`)
+  and `ENTERED_NOTE` (`"entered"`: the members the request's own resolution entered, in walk
+  order, by the labels the `scope` note uses), computed or served, under the chain's key or
+  the leaf key. With the shadow off no note is added. Nothing persisted changes.
+
+### Changed
+
+- **A leaf hit reports its own resolution's position to the shadow** (ledger #4991). With the
+  leaf key and the shadow both on, a hit on a leaf entry used to report no prefix, which made
+  every composite above it EXACT and left the two keys together unmeasurable; it now reports
+  `R` as the position of the member that answered it in the current chain, re-based by its
+  parent like any sub-answer. The design note states why that is sound, the grants case
+  included. Only the shadow's counts change; nothing served does, and counts with the leaf key
+  off are unchanged.
 
 ## 0.5.16
 
