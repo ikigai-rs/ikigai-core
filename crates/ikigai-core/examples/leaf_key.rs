@@ -32,9 +32,10 @@
 //!   all. Reported per probed lookup, with the evaluations each side ran and the switch's
 //!   cost per probe (on minus off).
 //!
-//! With `LEAF_KEY_PREFIX_SHADOW=1` the edit stream also runs once more with the leaf key off
-//! and the consulted-prefix shadow on (ledger #4984, `Kernel::with_prefix_shadow`), and
-//! prints what a key on each kept answer's consulted prefix would have shared.
+//! With `LEAF_KEY_PREFIX_SHADOW=1` the edit stream also runs twice more with the
+//! consulted-prefix shadow on (ledger #4984, `Kernel::with_prefix_shadow`), the leaf key off
+//! and then on (ledger #4991), and prints what a key on each kept answer's consulted prefix
+//! would have shared.
 //!
 //! A release build is what the numbers mean.
 
@@ -409,6 +410,19 @@ fn main() {
             "edit stream, leaf key off, prefix shadow on  {:>8} µs   (off and no shadow {:>8} µs)",
             shadowed.as_micros(),
             off.as_micros(),
+        );
+        println!(
+            "  prefix shadow  kept {}, exact {}, would share {}; consulted {} of {} chain members; {} whole keys, {} prefix keys",
+            c.kept, c.exact, c.shared, c.consulted_members, c.chain_members, c.whole_keys, c.prefix_keys,
+        );
+        // The leaf key on beside the shadow (ledger #4991): a leaf hit reports its own
+        // resolution's position, so the composites over leaf hits are measured too.
+        let ((shadowed, _, _), counts) = stream_point_with(true, true);
+        let c = counts.expect("the shadow is on");
+        println!(
+            "edit stream, leaf key on, prefix shadow on   {:>8} µs   (on and no shadow  {:>8} µs)",
+            shadowed.as_micros(),
+            on.as_micros(),
         );
         println!(
             "  prefix shadow  kept {}, exact {}, would share {}; consulted {} of {} chain members; {} whole keys, {} prefix keys",
