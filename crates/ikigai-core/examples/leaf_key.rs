@@ -32,6 +32,10 @@
 //!   all. Reported per probed lookup, with the evaluations each side ran and the switch's
 //!   cost per probe (on minus off).
 //!
+//! With `LEAF_KEY_PREFIX_SHADOW=1` the edit stream also runs once more with the leaf key off
+//! and the consulted-prefix shadow on (ledger #4984, `Kernel::with_prefix_shadow`), and
+//! prints what a key on each kept answer's consulted prefix would have shared.
+//!
 //! A release build is what the numbers mean.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -263,6 +267,18 @@ fn cut_point(leaf_key: bool, work: u32) -> Duration {
 
 /// One edit stream's time and the evaluations it ran.
 fn stream_point(leaf_key: bool) -> (Duration, u64, u32) {
+    stream_point_with(leaf_key, false).0
+}
+
+/// The edit stream, and with `shadow` the consulted-prefix shadow's counts from its first run.
+fn stream_point_with(
+    leaf_key: bool,
+    shadow: bool,
+) -> (
+    (Duration, u64, u32),
+    Option<ikigai_core::PrefixShadowCounts>,
+) {
+    let mut counted = None;
     let evaluations = Arc::new(AtomicU64::new(0));
     let leaf: Arc<dyn Endpoint> = {
         let evaluations = Arc::clone(&evaluations);
@@ -309,7 +325,8 @@ fn stream_point(leaf_key: bool) -> (Duration, u64, u32) {
                         Arc::clone(&composite),
                     ),
             )))
-            .with_leaf_key(leaf_key);
+            .with_leaf_key(leaf_key)
+            .with_prefix_shadow(shadow);
             let cap = Capability::root();
             let probe = |target: &Iri, scope: Scope| {
                 block_on(kernel.issue_in(Request::new(Verb::Source, target.clone()), &cap, scope))
@@ -334,10 +351,13 @@ fn stream_point(leaf_key: bool) -> (Duration, u64, u32) {
             }
             let elapsed = started.elapsed();
             runs.push(evaluations.load(Ordering::Relaxed));
+            if counted.is_none() {
+                counted = kernel.prefix_shadow_counts();
+            }
             elapsed
         })
         .collect();
-    (median(samples), runs[0], probes)
+    ((median(samples), runs[0], probes), counted)
 }
 
 fn main() {
@@ -382,4 +402,17 @@ fn main() {
         (off / probes).as_nanos(),
         (on.as_nanos() as f64 - off.as_nanos() as f64) / f64::from(probes),
     );
+    if std::env::var("LEAF_KEY_PREFIX_SHADOW").is_ok_and(|value| value == "1") {
+        let ((shadowed, _, _), counts) = stream_point_with(false, true);
+        let c = counts.expect("the shadow is on");
+        println!(
+            "edit stream, leaf key off, prefix shadow on  {:>8} µs   (off and no shadow {:>8} µs)",
+            shadowed.as_micros(),
+            off.as_micros(),
+        );
+        println!(
+            "  prefix shadow  kept {}, exact {}, would share {}; consulted {} of {} chain members; {} whole keys, {} prefix keys",
+            c.kept, c.exact, c.shared, c.consulted_members, c.chain_members, c.whole_keys, c.prefix_keys,
+        );
+    }
 }
