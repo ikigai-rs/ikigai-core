@@ -27,7 +27,7 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   message that names the inputs it is about (for example, which of a group is required, and what
   was given).
 - **The kernel's text faces**: the `text/plain` answers of `urn:kernel:aliases`, `cached`,
-  `uncached`, `cut`, `threads`, `explain` and the dynamic space's status (`src/kernel_ops.rs`,
+  `clock`, `grant`, `uncached`, `cut`, `threads`, `explain` and the dynamic space's status (`src/kernel_ops.rs`,
   `src/explain.rs`, `src/uncached.rs`, `src/dynamic.rs`): plain lines, some laid out as a
   label column and a value column.
 - **A host's practices, as text**: the `text/plain` face of `ikigai_vocab::practices::to_text`

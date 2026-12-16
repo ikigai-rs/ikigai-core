@@ -435,6 +435,115 @@ pub(crate) fn totals_turtle(reading: &TotalsReading) -> String {
     out
 }
 
+/// The subject of the clock face (ledger #4856).
+const CLOCK: &str = "urn:kernel:clock";
+/// The subject of the grant face (ledger #4856).
+const GRANT: &str = "urn:kernel:grant";
+
+/// What `urn:kernel:clock` answers (ledger #4856): the chain's innermost temporal
+/// corridor, its name, the instant its clock read at injection and whether that clock is
+/// fixed; `None` for a live chain.
+pub(crate) type ClockFacts<'a> = Option<(&'a crate::Iri, crate::Time, bool)>;
+
+fn clock_kind(facts: ClockFacts<'_>) -> &'static str {
+    match facts {
+        None => "live",
+        Some((_, _, true)) => "fixed",
+        Some((_, _, false)) => "ticking",
+    }
+}
+
+/// The text face of `urn:kernel:clock`.
+pub(crate) fn clock_text(facts: ClockFacts<'_>) -> String {
+    let mut body = String::from("clock\n");
+    let _ = writeln!(body, "  {:<10} {}", "kind", clock_kind(facts));
+    match facts {
+        None => body.push_str("  no corridor in this chain pinned time\n"),
+        Some((name, instant, _)) => {
+            let _ = writeln!(body, "  {:<10} {}", "corridor", name.as_str());
+            let _ = writeln!(body, "  {:<10} {} ms", "instant", instant.as_millis());
+        }
+    }
+    body
+}
+
+/// The Turtle face of `urn:kernel:clock`: one `ik:ClockReading`.
+pub(crate) fn clock_turtle(facts: ClockFacts<'_>) -> String {
+    let mut out = String::from(PREFIXES);
+    let _ = write!(
+        out,
+        "\n<{CLOCK}> a ik:ClockReading ;\n    ik:clockKind \"{}\"",
+        clock_kind(facts)
+    );
+    if let Some((name, instant, _)) = facts {
+        let _ = write!(
+            out,
+            " ;\n    ik:corridor <{}> ;\n    ik:pinnedMillis \"{}\"^^xsd:nonNegativeInteger",
+            escape_iri_fragment(name.as_str()),
+            instant.as_millis()
+        );
+    }
+    out.push_str(" .\n");
+    out
+}
+
+/// The scopes of a grant's capability as the faces list them: `None` for root authority.
+fn grant_scopes(grant: &crate::grant::Grant) -> Option<Vec<String>> {
+    grant
+        .capability()
+        .scopes()
+        .map(|held| held.iter().cloned().collect())
+}
+
+/// The text face of `urn:kernel:grant`.
+pub(crate) fn grant_text(grant: Option<&crate::grant::Grant>) -> String {
+    let Some(grant) = grant else {
+        return "grant\n  no grant: the host delegated no authority to the endpoint that \
+                issued this request\n"
+            .to_string();
+    };
+    let mut body = String::from("grant\n");
+    let _ = writeln!(body, "  {:<10} {}", "prefix", grant.prefix());
+    match grant_scopes(grant) {
+        None => {
+            let _ = writeln!(body, "  {:<10} root (every scope)", "scope");
+        }
+        Some(scopes) if scopes.is_empty() => {
+            let _ = writeln!(body, "  {:<10} none", "scope");
+        }
+        Some(scopes) => {
+            for scope in scopes {
+                let _ = writeln!(body, "  {:<10} {scope}", "scope");
+            }
+        }
+    }
+    body
+}
+
+/// The Turtle face of `urn:kernel:grant`: one `ik:GrantReading`, which is also the
+/// `ik:Delegation` it reads when there is one.
+pub(crate) fn grant_turtle(grant: Option<&crate::grant::Grant>) -> String {
+    let mut out = String::from(PREFIXES);
+    let Some(grant) = grant else {
+        let _ = write!(
+            out,
+            "\n<{GRANT}> a ik:GrantReading ;\n    ik:granted false .\n"
+        );
+        return out;
+    };
+    let _ = write!(
+        out,
+        "\n<{GRANT}> a ik:GrantReading, ik:Delegation ;\n    ik:granted true ;\n    \
+         ik:delegationPrefix \"{}\"",
+        escape_literal(grant.prefix())
+    );
+    for scope in grant_scopes(grant).unwrap_or_default() {
+        let _ = write!(out, " ;\n    ik:scope <{}>", escape_iri_fragment(&scope));
+    }
+    out.push_str(" .\n");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

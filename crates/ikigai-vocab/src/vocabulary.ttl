@@ -855,6 +855,38 @@ ik:evictionCount a rdf:Property ;
 # A ranked target of the constraint window is skolemized from its name as
 # urn:ikigai:constraint:target:{name}.
 
+ik:ClockReading a rdfs:Class ;
+    rdfs:label "ClockReading" ;
+    rdfs:comment "What urn:kernel:clock answers (ledger #4856): the innermost temporal corridor of the chain the request was resolved in, the facts an endpoint reads with Invocation::pinned_now and clock_pinned. Its ik:clockKind is \"fixed\" or \"ticking\", with the corridor's name (ik:corridor) and the instant its clock read when it was injected (ik:pinnedMillis); or \"live\", with neither, when no corridor in the chain pinned time." .
+
+ik:clockKind a rdf:Property ;
+    rdfs:domain ik:ClockReading ;
+    rdfs:range xsd:string ;
+    rdfs:label "clockKind" ;
+    rdfs:comment "On an ik:ClockReading: \"fixed\" when the corridor's clock reads the same instant for its lifetime, so an answer computed from it can be cached under that corridor; \"ticking\" when it can move, so nothing read from it is cached; \"live\" when no corridor pinned time." .
+
+ik:corridor a rdf:Property ;
+    rdfs:domain ik:ClockReading ;
+    rdfs:range rdfs:Resource ;
+    rdfs:label "corridor" ;
+    rdfs:comment "On an ik:ClockReading: the name the innermost temporal corridor was injected under (Scope::with_named_at), which with its instant identifies it in the chain's fingerprint." .
+
+ik:pinnedMillis a rdf:Property ;
+    rdfs:domain ik:ClockReading ;
+    rdfs:range xsd:nonNegativeInteger ;
+    rdfs:label "pinnedMillis" ;
+    rdfs:comment "On an ik:ClockReading: the instant the innermost temporal corridor's clock read when it was injected, in milliseconds since the Unix epoch. The instant an answer cached under that chain is computed from, even under a clock that ticks on." .
+
+ik:GrantReading a rdfs:Class ;
+    rdfs:label "GrantReading" ;
+    rdfs:comment "What urn:kernel:grant answers (ledger #4856): the host grant of the endpoint that issued the request, the facts Invocation::grant returns, and never another endpoint's. With ik:granted true it is also the ik:Delegation it reads, stating its ik:delegationPrefix and one ik:scope per capability scope; with ik:granted false the issuer had none: a top-level request, an endpoint no grant covers, or one a confinement answered." .
+
+ik:granted a rdf:Property ;
+    rdfs:domain ik:GrantReading ;
+    rdfs:range xsd:boolean ;
+    rdfs:label "granted" ;
+    rdfs:comment "On an ik:GrantReading: whether the endpoint that issued the request holds a host grant. Always written, so no grant is stated rather than left as an absence." .
+
 ik:Scheduler a rdfs:Class ;
     rdfs:label "Scheduler" ;
     rdfs:comment "The host scheduler as a kernel sees it through urn:kernel:scheduler: its backend (ik:schedulerBackend), worker threads (ik:workerThreads) and live task counters (ik:activeTasks, ik:spawnedTasks, ik:completedTasks), each present only when the host's reporter gives it. Any other row the reporter gives is an ik:reading. A kernel with no scheduler injected states the runtime-free default: backend \"single\", one thread." .

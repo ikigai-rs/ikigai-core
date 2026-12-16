@@ -14,6 +14,7 @@
     "CacheEntry": "ik:CacheEntry",
     "CachedFailure": "ik:CachedFailure",
     "Chain": "ik:Chain",
+    "ClockReading": "ik:ClockReading",
     "Collaboration": "ik:Collaboration",
     "Confine": "ik:Confine",
     "ConstraintSample": "ik:ConstraintSample",
@@ -40,6 +41,7 @@
     "Fork": "ik:Fork",
     "GoldenThread": "ik:GoldenThread",
     "Grant": "ik:Grant",
+    "GrantReading": "ik:GrantReading",
     "Grounding": "ik:Grounding",
     "GroundingPart": "ik:GroundingPart",
     "Handback": "ik:Handback",
@@ -205,6 +207,7 @@
       "@id": "ik:class",
       "@type": "@id"
     },
+    "clockKind": "ik:clockKind",
     "completedTasks": {
       "@id": "ik:completedTasks",
       "@type": "xsd:nonNegativeInteger"
@@ -237,6 +240,10 @@
     "contrastMinLarge": {
       "@id": "ik:contrastMinLarge",
       "@type": "xsd:decimal"
+    },
+    "corridor": {
+      "@id": "ik:corridor",
+      "@type": "@id"
     },
     "cors": {
       "@id": "ik:cors",
@@ -370,6 +377,10 @@
     },
     "forwardVerb": "ik:forwardVerb",
     "from": "ik:from",
+    "granted": {
+      "@id": "ik:granted",
+      "@type": "xsd:boolean"
+    },
     "grantee": {
       "@id": "ik:grantee",
       "@type": "@id"
@@ -543,6 +554,10 @@
     "passcode": "ik:passcode",
     "path": "ik:path",
     "pattern": "ik:pattern",
+    "pinnedMillis": {
+      "@id": "ik:pinnedMillis",
+      "@type": "xsd:nonNegativeInteger"
+    },
     "pipe": {
       "@id": "ik:pipe",
       "@type": "@id"

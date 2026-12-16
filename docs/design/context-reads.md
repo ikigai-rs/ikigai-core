@@ -2,9 +2,9 @@
 
 Status: **built** (ledger #4855; see "Context reads" in the leaf note's "As built"). Applies only with the leaf key on (`Kernel::with_leaf_key`,
 [leaf-cache-across-arrangements.md](leaf-cache-across-arrangements.md)); with it off nothing here changes.
-Decided (Brian, 2026-12-10): build the recorded reads below now (ledger #4855, after #4854). Serve the two
-facts as resources only when something needs them (ledger #4856, parked;
-[Later: the facts as resources](#later-the-facts-as-resources)).
+Decided (Brian, 2026-12-10): build the recorded reads below now (ledger #4855, after #4854). The two
+facts are also served as resources: **built** (ledger #4856, PR #447; decided Brian, 2026-12-10;
+[The facts as resources](#the-facts-as-resources)).
 
 ## The problem
 
@@ -106,17 +106,34 @@ separate decision.
 **Upgrade from older versions.** Nothing persisted changes: the cache is in memory. Additive, behind the
 existing switch: a patch release, plus the vocab release if the readout adds terms.
 
-## Later: the facts as resources
+## The facts as resources
 
-Filed separately, built only when something needs it: a remote peer that should read them, the catalog
-listing them, or keying composites by what they reached rather than by the whole chain.
+Status: **built** (ledger #4856, PR #447). First proposed as a later step, built only when
+something needed it: a remote peer that should read them, the catalog listing them, or keying
+composites by what they reached rather than by the whole chain.
 
-- `urn:kernel:clock`: a `Source` whose answer is the innermost corridor's pinned instant, cacheable under
-  that corridor, or the live time, uncacheable.
-- `urn:kernel:grant`: a `Source` answering the grant of the endpoint that ISSUED the request, never
-  anyone else's. The kernel answers it from the issuing invocation's own grant, so it needs the issuer
-  passed to the sub-request; no argument can name another endpoint.
+- `urn:kernel:clock`: a `Source` (plus `Meta`) whose answer is the innermost corridor's name,
+  pinned instant and kind (`fixed` or `ticking`), or `live` with no instant. Text and Turtle
+  (`ik:ClockReading`) faces. It joins `kernel_ops::depends_on_chain`, so it is keyed by the
+  chain. Cached only under a fixed corridor; a ticking or live answer is never cached, the rule
+  `Invocation::now` keeps.
+- `urn:kernel:grant`: a `Source` (plus `Meta`) answering the grant of the endpoint that ISSUED the
+  request, never anyone else's: its prefix and scopes, or "no grant" for a top-level request, an
+  endpoint no grant covers, or one a confinement answered. Text and Turtle (`ik:GrantReading`)
+  faces. No argument names an endpoint. The issuing invocation's own grant rides on the
+  sub-request in a crate-private field of `IssueContext`, set by `Invocation` as it issues and
+  dropped whenever a context is admitted into a new invocation, so neither a request nor an
+  endpoint can set it.
+- **Cache key of `urn:kernel:grant`.** The answer is cached, under a key whose capability
+  fingerprint is the request's capability combined with the grant's identity (its prefix and its
+  capability's fingerprint, or a tag for none). Two issuers with different grants, the same
+  capability and the same chain never share an entry. Serving it under the grant AS the capability
+  (as `issue_granted` does) was not chosen: two grants with equal scopes and different prefixes
+  would share a capability fingerprint and answer different prefixes, and the issuer's own
+  capability would no longer be in the key.
+- Neither declares a capability: each states the asker's own context, as the accessors do.
 
-A read then becomes a sub-request: the run is a composite, the read sits in its dependencies like any
-other, and keys follow from that with no special case. The accessors stay as sugar. The cost is one
-sub-request per read, which the recorded reads above avoid; that is why they come first.
+A read through either is a sub-request: the run is a composite, the read sits in its dependencies
+like any other, and with the leaf key on it takes the chain's key, which already covers the
+recorded reads above. The accessors stay as the cheap form: the cost of the resource is one
+sub-request per read, which the recorded reads avoid.
