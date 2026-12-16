@@ -792,7 +792,7 @@ impl IssueContext {
         self.requests.as_ref().map(Pool::remaining)
     }
 
-    /// Spend the part of a cached subtree that would run before the first refusal.
+    /// Charge issued requests, including cache hits, before lookup or evaluation.
     /// Retry a contested take against the new remainder, including any narrower pool.
     pub(crate) fn charge_requests(&self, amount: u64) -> crate::Result<()> {
         if amount == 0 {

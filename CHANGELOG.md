@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.15
+## Unreleased
 
 ### Changed
 
@@ -16,6 +16,8 @@
   `issue_with_parent`, and wrappers using the default `issue_in_context`.
   Remote kernels have their own limits. **Upgrade** requires no persisted state changes.
   The API is additive and patch-level. The default changes behavior for larger trees.
+
+## 0.5.15
 
 ### Added
 

@@ -4531,7 +4531,7 @@ impl Kernel {
                 &depended,
                 taken,
                 incoming,
-                crate::cache::ComputationFacts {
+                crate::cache::DepthFacts {
                     consumed: depended.reach.saturating_sub(invocation.depth()),
                     at: invocation.depth(),
                     clean: depended.clean,
@@ -4565,7 +4565,7 @@ impl Kernel {
         depended: &Dependencies,
         taken: crate::cache::CutSnapshot,
         incoming: Option<&Provenance>,
-        facts: crate::cache::ComputationFacts,
+        facts: crate::cache::DepthFacts,
         row: u32,
     ) -> Option<(Time, BTreeSet<Thread>)> {
         let stated = stated?;
@@ -5954,7 +5954,7 @@ impl Kernel {
                 incoming.as_ref(),
                 // A kernel operation issues no sub-request: it consumes no depth, and
                 // nothing in it can be refused for depth.
-                crate::cache::ComputationFacts::ISSUED_NOTHING,
+                crate::cache::DepthFacts::ISSUED_NOTHING,
                 // Nor is it a constraint: introspection, not throughput.
                 crate::constraint::NO_ROW,
             ) {
@@ -7554,7 +7554,7 @@ impl Kernel {
                     taken,
                     self.elapsed_since(started),
                     incoming.as_ref(),
-                    crate::cache::ComputationFacts {
+                    crate::cache::DepthFacts {
                         consumed,
                         at: depth,
                         clean,

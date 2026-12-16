@@ -204,7 +204,7 @@ impl CacheEntry {
 
 /// What an answer records about its depth (ledger #3792, #4581).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ComputationFacts {
+pub(crate) struct DepthFacts {
     /// δ: the deepest level any part of the computation reached, minus `at`.
     pub(crate) consumed: u32,
     /// The depth it was computed at.
@@ -214,10 +214,10 @@ pub(crate) struct ComputationFacts {
     pub(crate) clean: bool,
 }
 
-impl ComputationFacts {
+impl DepthFacts {
     /// What the public [`ReprCache::store`] records: it issued nothing, so δ = 0, and
     /// nothing in it was refused.
-    pub(crate) const ISSUED_NOTHING: ComputationFacts = ComputationFacts {
+    pub(crate) const ISSUED_NOTHING: DepthFacts = DepthFacts {
         consumed: 0,
         at: 0,
         clean: true,
@@ -249,7 +249,7 @@ impl Admit {
         clean_reuse: false,
     };
 
-    fn admits(self, facts: ComputationFacts) -> bool {
+    fn admits(self, facts: DepthFacts) -> bool {
         if self.clean_reuse {
             facts.clean || facts.at == self.at
         } else {
@@ -342,7 +342,7 @@ struct Slot {
     decay_half_life: Option<u64>,
     stored_tick: u64,
     last_used_tick: u64,
-    facts: ComputationFacts,
+    facts: DepthFacts,
     /// The constraint-totals row of the endpoint that computed it, which a hit on it
     /// credits (`crate::constraint`); [`NO_ROW`](crate::constraint::NO_ROW) when it was
     /// stored through the public [`store`](ReprCache::store).
@@ -379,7 +379,7 @@ struct FailedSlot {
     set: ThreadSet,
     /// The cut sequence it is known valid at, as for an entry ([`Slot`]).
     valid_at: u64,
-    facts: ComputationFacts,
+    facts: DepthFacts,
     /// The constraint-totals row of the endpoint that failed, as for an entry.
     row: u32,
 }
@@ -392,7 +392,7 @@ pub(crate) struct CachedFailure {
     pub(crate) error: Error,
     pub(crate) until: Time,
     pub(crate) threads: BTreeSet<Thread>,
-    pub(crate) facts: ComputationFacts,
+    pub(crate) facts: DepthFacts,
     pub(crate) row: u32,
 }
 
@@ -498,7 +498,7 @@ impl Answer {
 enum Lookup {
     /// A live entry in the requested face, its computation facts and the
     /// constraint-totals row that computed it.
-    Hit((Answer, ComputationFacts, u32)),
+    Hit((Answer, DepthFacts, u32)),
     /// An entry expired by time only, carrying an origin validator: kept, and offered.
     /// Shared: the kernel's resolution path and its `Revalidate` wrapper each hold one
     /// pointer to it.
@@ -555,7 +555,7 @@ pub(crate) enum Pass {
 /// What a leaf lookup found (ledger #4844).
 pub(crate) enum LeafLookup {
     /// A live leaf entry.
-    Hit((Answer, ComputationFacts, u32)),
+    Hit((Answer, DepthFacts, u32)),
     /// A live MARKER under the base key (ledger #4855): the set this identity's answers
     /// vary on. Counted nowhere; the caller probes the secondary key it names.
     Marker(ContextReads),
@@ -581,7 +581,7 @@ pub(crate) struct Offer {
     /// "still valid" serves that computation's body, so its refreshed entry keeps at least
     /// this δ, whatever the revalidating invocation itself issued.
     pub(crate) consumed: u32,
-    /// Whether the stored answer's computation was clean ([`ComputationFacts`]): a refreshed
+    /// Whether the stored answer's computation was clean ([`DepthFacts`]): a refreshed
     /// entry is clean only if it was too.
     pub(crate) clean: bool,
 }
@@ -1886,7 +1886,7 @@ impl ReprCache {
         incoming: Option<&Provenance>,
         miss: &mut Miss<'a>,
         admit: Admit,
-    ) -> Option<(Answer, ComputationFacts, u32)> {
+    ) -> Option<(Answer, DepthFacts, u32)> {
         self.get_or_offer_as(key, Pass::Only, now, buffer, incoming, miss, admit)
     }
 
@@ -1902,7 +1902,7 @@ impl ReprCache {
         incoming: Option<&Provenance>,
         miss: &mut Miss<'a>,
         admit: Admit,
-    ) -> Option<(Answer, ComputationFacts, u32)> {
+    ) -> Option<(Answer, DepthFacts, u32)> {
         self.get_or_offer_as(
             key,
             Pass::AfterLeaf(leaf),
@@ -1924,7 +1924,7 @@ impl ReprCache {
         incoming: Option<&Provenance>,
         miss: &mut Miss<'a>,
         admit: Admit,
-    ) -> Option<(Answer, ComputationFacts, u32)> {
+    ) -> Option<(Answer, DepthFacts, u32)> {
         match self.lookup(
             (key, None, pass),
             now,
@@ -2259,7 +2259,7 @@ impl ReprCache {
             taken,
             cost_millis,
             None,
-            ComputationFacts::ISSUED_NOTHING,
+            DepthFacts::ISSUED_NOTHING,
             crate::constraint::NO_ROW,
         )
         .is_ok()
@@ -2286,7 +2286,7 @@ impl ReprCache {
         taken: CutSnapshot,
         cost_millis: Option<u64>,
         incoming: Option<&Provenance>,
-        facts: ComputationFacts,
+        facts: DepthFacts,
         row: u32,
     ) -> Result<(), Declined> {
         self.store_marked(
@@ -2332,7 +2332,7 @@ impl ReprCache {
             taken,
             cost_millis,
             incoming,
-            ComputationFacts::ISSUED_NOTHING,
+            DepthFacts::ISSUED_NOTHING,
             row,
         )
     }
@@ -2379,7 +2379,7 @@ impl ReprCache {
             taken,
             None,
             None,
-            ComputationFacts::ISSUED_NOTHING,
+            DepthFacts::ISSUED_NOTHING,
             crate::constraint::NO_ROW,
         )
     }
@@ -2393,7 +2393,7 @@ impl ReprCache {
         taken: CutSnapshot,
         cost_millis: Option<u64>,
         incoming: Option<&Provenance>,
-        facts: ComputationFacts,
+        facts: DepthFacts,
         row: u32,
     ) -> Result<(), Declined> {
         // A one-shot body cannot be read again, so there is nothing to keep. The kernel
@@ -2551,7 +2551,7 @@ impl ReprCache {
         threads: &BTreeSet<Thread>,
         taken: CutSnapshot,
         incoming: Option<&Provenance>,
-        facts: ComputationFacts,
+        facts: DepthFacts,
         row: u32,
     ) -> Result<(), Declined> {
         let set = ThreadSet::from_names(threads);
@@ -3670,7 +3670,7 @@ mod tests {
                 cache.snapshot(),
                 None,
                 Some(&up),
-                ComputationFacts::ISSUED_NOTHING,
+                DepthFacts::ISSUED_NOTHING,
                 crate::constraint::NO_ROW,
             )
             .unwrap();
@@ -3866,7 +3866,7 @@ mod tests {
             clean_reuse: false,
         };
         let cache = ReprCache::default();
-        let store = |k: u8, facts: ComputationFacts| {
+        let store = |k: u8, facts: DepthFacts| {
             cache
                 .store_outcome(
                     key(k),
@@ -3887,7 +3887,7 @@ mod tests {
         };
         store(
             1,
-            ComputationFacts {
+            DepthFacts {
                 consumed: 5,
                 at: 0,
                 clean: true,
@@ -3895,7 +3895,7 @@ mod tests {
         );
         store(
             2,
-            ComputationFacts {
+            DepthFacts {
                 consumed: 5,
                 at: 2,
                 clean: false,
@@ -3924,7 +3924,7 @@ mod tests {
 
         let now = Some(Time::from_millis(1));
         let until = Time::from_millis(100);
-        let fail = |k: u8, facts: ComputationFacts| {
+        let fail = |k: u8, facts: DepthFacts| {
             cache
                 .store_failure(
                     key(k),
@@ -3941,7 +3941,7 @@ mod tests {
         };
         fail(
             10,
-            ComputationFacts {
+            DepthFacts {
                 consumed: 5,
                 at: 0,
                 clean: true,
@@ -3949,7 +3949,7 @@ mod tests {
         );
         fail(
             11,
-            ComputationFacts {
+            DepthFacts {
                 consumed: 5,
                 at: 2,
                 clean: false,
