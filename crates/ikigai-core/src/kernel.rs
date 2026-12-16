@@ -1220,6 +1220,9 @@ pub(crate) struct Floor {
     /// part of the description is: what [`conceals`](Self::conceals) reads.
     sensitive: Vec<Verb>,
     any_sensitive: bool,
+    /// The verbs declared [`principal_independent`](crate::ActionSpec::principal_independent)
+    /// (ledger #5016): keyed and invoked without the principal scope.
+    shared: Vec<Verb>,
     /// Each declared verb's by-value inputs read as a body (ledger #2402): those declared
     /// [`reads_body`](crate::ArgSpec::reads_body), and an incremental transreptor's
     /// `content` on `Source` (ledger #2239). An attached body reaches one of these as it
@@ -1469,6 +1472,11 @@ impl Floor {
             .map(|spec| spec.verb)
             .collect();
         let any_sensitive = !sensitive.is_empty() || description.hides_existence();
+        let shared: Vec<Verb> = specs
+            .iter()
+            .filter(|spec| spec.principal_independent && spec.verb == Verb::Source)
+            .map(|spec| spec.verb)
+            .collect();
         let incremental = description
             .transreption()
             .is_some_and(crate::describe::Transreption::is_incremental);
@@ -1597,6 +1605,7 @@ impl Floor {
             binding_defaults,
             sensitive,
             any_sensitive,
+            shared,
             body_readers,
             name_inputs,
             value_inputs,
@@ -1739,6 +1748,11 @@ impl Floor {
     /// the description is sensitive. `Meta`, which the floor never gates, conceals when
     /// the description is sensitive anywhere and `capability` passes the floor of no
     /// declared verb: the description would tell it what every verb hides.
+    /// Whether `verb` is declared principal-independent (ledger #5016).
+    pub(crate) fn principal_independent(&self, verb: Verb) -> bool {
+        self.shared.contains(&verb)
+    }
+
     pub(crate) fn conceals(&self, verb: Verb, capability: &Capability) -> bool {
         if !self.any_sensitive {
             return false;
@@ -1907,6 +1921,8 @@ struct Admission {
     /// The endpoint's constraint-totals row (ledger #4096), kept beside its floor;
     /// [`NO_ROW`](crate::constraint::NO_ROW) when the memo was not asked to assign one.
     row: u32,
+    /// Whether this verb is declared principal-independent (ledger #5016).
+    shared: bool,
 }
 
 /// How long a contract read from a description may be kept, from its
@@ -2076,6 +2092,7 @@ impl FloorMemo {
                     .malformed(request.verb)
                     .map(|(input, sentence)| (input.to_string(), sentence.to_string())),
                 row,
+                shared: floor.principal_independent(request.verb),
                 declared: floor.declared_defaults(request.verb).cloned(),
                 readers: floor.body_readers(request.verb),
                 references: floor.references(request.verb),
@@ -2501,6 +2518,8 @@ struct Prepared<'f> {
     /// The bindings with their declared defaults filled in, when any was; `None` reads
     /// the resolved ones as they are.
     filled: Option<Bindings>,
+    /// Whether the verb is declared principal-independent (ledger #5016).
+    shared: bool,
 }
 
 /// What [`Kernel::store_computed`] finishes: a computed answer and the facts of the
@@ -3222,6 +3241,32 @@ impl Kernel {
         // unresolved on the issue path: describing a hole would reveal it.
         crate::select::probe(&self.described(), iri.clone())
             .map(|resolved| resolved.endpoint.describe())
+    }
+
+    /// Every action this kernel's bindings declare
+    /// [`principal_independent`](crate::ActionSpec::principal_independent) (ledger #5016,
+    /// R4), as `(pattern, endpoint id, verb)` in binding order: the list a host's
+    /// conformance check reads, to see that each endpoint it asserts independent of who
+    /// asks is the one that does, and that nothing else does. Reads descriptions as
+    /// the catalog does; it grants nothing and enters no endpoint.
+    pub fn principal_independent_actions(&self) -> Vec<(String, String, Verb)> {
+        let space = self.described();
+        let mut found = Vec::new();
+        for entry in space.entries().unwrap_or_default() {
+            let Some(described) = crate::select::describe_entry(&space, &entry) else {
+                continue;
+            };
+            for spec in described.description.action_specs() {
+                if spec.principal_independent && spec.verb == Verb::Source {
+                    found.push((
+                        entry.pattern.clone(),
+                        described.description.id.clone(),
+                        spec.verb,
+                    ));
+                }
+            }
+        }
+        found
     }
 
     /// Every bound door whose endpoint's `Description::id` is `id`, with its pattern and
@@ -6182,6 +6227,7 @@ impl Kernel {
             row,
             defaulted,
             filled,
+            shared,
         } = {
             let mut prepared = None;
             if let Some(answer) = self.prepare(request, capability, ctx, &mut prepared)? {
@@ -6193,6 +6239,22 @@ impl Kernel {
         let answered = resolved.answered_by.as_ref();
         let levels = resolved.levels();
         let bindings = filled.as_ref().unwrap_or(&resolved.bindings);
+
+        // ★ A PRINCIPAL-INDEPENDENT ACTION IS KEYED AND INVOKED WITHOUT THE PRINCIPAL
+        // (ledger #5016, `docs/design/shared-answers-by-scope.md`). The floor above has
+        // already judged the caller's FULL capability. From here the capability is the same
+        // scope set with every principal scope removed: it keys the entry (tagged, so it
+        // never collides with a capability's own partition) and it is what the endpoint and
+        // everything below it run under, so none of them can read who asked. Every other
+        // scope stays, in the key and in the capability; equality of the whole key is the
+        // only guard on a hit.
+        let stripped;
+        let (capability, partition) = if shared {
+            stripped = capability.without_principal();
+            (&stripped, shared_key(&stripped))
+        } else {
+            (capability, capability_key(capability))
+        };
 
         // ★ AN ATTACHED BODY REACHES ONLY A DECLARED BODY READER (ledger #2402). A body a
         // host attached to an argument this endpoint does not declare `reads_body` is
@@ -6224,7 +6286,7 @@ impl Kernel {
         // boundary only when the corridors consulted are the same on both sides.
         // The whole chain's fingerprint guarantees that (over-partitioned, sound);
         // the empty chain's is 0, so this key is unchanged for plain `issue`.
-        let key = CacheKey::new(id, capability_key(capability)).in_scope(scope.fingerprint());
+        let key = CacheKey::new(id, partition).in_scope(scope.fingerprint());
         // ★ THE LEAF KEY, opt-in (ledger #4844): a `Source` answer computed without a
         // sub-request is keyed by its endpoint instance instead of the chain, with the
         // route's threads attached to each delivery rather than stored (`crate::leaf`).
@@ -6418,7 +6480,7 @@ impl Kernel {
                         &resolved.endpoint,
                         &request,
                         capability,
-                        (key, id, row, cacheable_verb),
+                        (key, id, row, cacheable_verb, shared),
                         (taken, started, span, parent),
                         incoming.as_ref(),
                         failed,
@@ -6920,6 +6982,7 @@ impl Kernel {
             readers,
             references,
             row,
+            shared,
         } = self.floors.admit(
             &resolved.endpoint,
             &request,
@@ -7084,6 +7147,7 @@ impl Kernel {
             row,
             defaulted,
             filled,
+            shared,
         });
         Ok(None)
     }
@@ -7458,7 +7522,13 @@ impl Kernel {
         endpoint: &Arc<dyn Endpoint>,
         request: &Request,
         capability: &Capability,
-        (key, id, row, cacheable_verb): (CacheKey, crate::request::RequestId, u32, bool),
+        (key, id, row, cacheable_verb, shared): (
+            CacheKey,
+            crate::request::RequestId,
+            u32,
+            bool,
+            bool,
+        ),
         (taken, started, span, parent): (
             crate::cache::CutSnapshot,
             Option<Time>,
@@ -7480,7 +7550,9 @@ impl Kernel {
     ) -> Error {
         let (depended, stored_threads) = self.failed_dependencies(
             invocation,
-            cacheable_verb.then_some((key, row)),
+            // ★ A REFUSAL IS NEVER STORED UNDER THE PRINCIPAL-FREE KEY (ledger #5016, R3): an
+            // answer cached there is served to every caller of the scope set.
+            (cacheable_verb && !shared).then_some((key, row)),
             &error,
             taken,
             incoming,
@@ -8124,7 +8196,12 @@ impl Kernel {
         let hearing = if capability.is_root() {
             Hearing::Everything
         } else {
-            Hearing::OwnReads(capability_key(capability))
+            // Its own partition, and the principal-free one a declared read of its scope set
+            // is served from (ledger #5016): the same scopes without the principal.
+            Hearing::OwnReads(
+                capability_key(capability),
+                shared_key(&capability.without_principal()),
+            )
         };
         Ok(self.listeners.register(spec, hearing))
     }
@@ -9554,6 +9631,18 @@ fn grant_keyed(capability: u64, grant: Option<&crate::grant::Grant>) -> u64 {
             hasher.update(&grant.fingerprint().to_le_bytes());
         }
     }
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8-byte prefix"))
+}
+
+/// The cache partition of a principal-independent answer (ledger #5016): the fingerprint of
+/// `stripped`, a capability already without its principal scopes, under a tag of its own, so
+/// it can never equal the partition of a capability that holds the same scopes and asks an
+/// undeclared endpoint.
+pub(crate) fn shared_key(stripped: &Capability) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    crate::hashing::feed_str(&mut hasher, "urn:kernel:principal-independent");
+    hasher.update(&capability_key(stripped).to_le_bytes());
     let digest = hasher.finalize();
     u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8-byte prefix"))
 }

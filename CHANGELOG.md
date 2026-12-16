@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A principal-independent declaration, enforced** (ledger #5016, design
+  `docs/design/shared-answers-by-scope.md` in `ikigai-gonk`). `ActionSpec::principal_independent()`
+  declares, per action (`Source` today), that the answer does not depend on who asks. Off by
+  default; an undeclared endpoint keeps today's key. For a declaring action the kernel keys the
+  answer by the caller's WHOLE remaining scope set without the `urn:cap:principal:…` scopes, under
+  a tag of its own, and invokes the endpoint under that capability: below it `principal()` is
+  `None` and `acts_as` fails for every name. The declared `requires` are still judged against the
+  caller's full capability before any lookup. A failure of a declared action is never stored under
+  that key. `Kernel::listen` under a non-root capability also hears the cuts of the principal-free
+  entries of its own scope set. `Kernel::principal_independent_actions()` lists the declaring
+  actions, for a conformance check. A root caller is not narrowed and shares with no one. The
+  cache-status probe does not yet report a declared answer. It is the first level of a per-action
+  sharing family; the capability-independent level in
+  `docs/design/capability-independent-cache.md` is not built. The contract IRI of an action that
+  sets it changes; one that does not keeps its IRI. Nothing persisted changes: the cache is in
+  memory.
+
 ## 0.5.17
 
 ### Added

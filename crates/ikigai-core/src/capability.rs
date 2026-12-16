@@ -511,6 +511,26 @@ impl Capability {
         }
     }
 
+    /// The same authority with every scope under [`PRINCIPAL_SCOPE_PREFIX`] (and the
+    /// wildcard `urn:cap:principal:*`) removed: [`principal`](Self::principal) is `None`
+    /// and [`acts_as`](Self::acts_as) is false for every name. This is what a
+    /// principal-independent action is keyed and invoked under (ledger #5016). Root is
+    /// returned as it is: it holds every principal and cannot be narrowed to none, so a
+    /// root caller is never keyed with anyone else.
+    pub(crate) fn without_principal(&self) -> Capability {
+        match &self.kind {
+            Kind::Root => self.clone(),
+            Kind::Scoped(held) => Capability {
+                kind: Kind::Scoped(
+                    held.iter()
+                        .filter(|s| !s.starts_with(PRINCIPAL_SCOPE_PREFIX))
+                        .cloned()
+                        .collect(),
+                ),
+            },
+        }
+    }
+
     /// Whether this capability grants `scope`, matched **exactly**.
     ///
     /// This is the primitive, not the whole predicate. Enforcement, selection, and

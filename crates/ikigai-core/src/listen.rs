@@ -225,7 +225,7 @@ pub(crate) enum Hearing {
     Everything,
     /// Only threads some entry computed under this capability fingerprint depends
     /// on, and only those entries' targets.
-    OwnReads(u64),
+    OwnReads(u64, u64),
 }
 
 struct Shared {
@@ -381,8 +381,12 @@ impl Listeners {
                         .map(|d| d.target)
                         .collect(),
                 ),
-                Hearing::OwnReads(fingerprint) => {
-                    let mine = || dependents.iter().filter(|d| d.capability == fingerprint);
+                Hearing::OwnReads(own, shared) => {
+                    let mine = || {
+                        dependents
+                            .iter()
+                            .filter(|d| d.capability == own || d.capability == shared)
+                    };
                     (
                         mine().next().is_some(),
                         mine().filter(|d| d.live).map(|d| d.target).collect(),

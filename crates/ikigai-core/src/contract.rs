@@ -122,6 +122,7 @@ fn uses_v2(spec: &ActionSpec) -> bool {
         || spec.existence_sensitive
         || spec.resend.is_some()
         || spec.resend_window_secs.is_some()
+        || spec.principal_independent
         || !spec.groups.is_empty()
         || !spec.arguments.is_closed()
         || spec.output_from.is_some()
@@ -741,6 +742,11 @@ impl ActionSpec {
         // Only asserted Source contracts add this tail; undeclared contracts keep their IRI.
         if self.verb == Verb::Source && self.append_only {
             feed_u8(&mut h, 7);
+        }
+        // A principal-independent declaration (ledger #5016) is fed ONLY when set, as the
+        // byte `9`: an action that declares nothing keeps its digest.
+        if self.principal_independent {
+            feed_u8(&mut h, 9);
         }
         // The scopes an input adds when given (ledger #4814) are fed ONLY when there are any,
         // after everything else, as the byte `8` and the set of `name` NUL `scope` pairs: an

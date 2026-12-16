@@ -1239,6 +1239,13 @@ pub struct ActionSpec {
         skip_serializing_if = "Option::is_none"
     )]
     pub resend_window_secs: Option<u64>,
+    /// Whether this verb's answer does NOT depend on WHO asks (shared answers, ledger
+    /// #5016; `docs/design/shared-answers-by-scope.md`): see
+    /// [`principal_independent`](Self::principal_independent). Default off. Omitted from
+    /// serialized output when false, and an action that declares nothing keeps its
+    /// contract IRI.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub principal_independent: bool,
 }
 
 impl ActionSpec {
@@ -1258,7 +1265,35 @@ impl ActionSpec {
             existence_sensitive: false,
             resend: None,
             resend_window_secs: None,
+            principal_independent: false,
         }
+    }
+
+    /// Declare that this verb's answer does not depend on WHO asks (builder), the
+    /// first level of a per-action family of sharing declarations (`Source` only, today):
+    /// **principal-independent**. The other level, capability-independent
+    /// (`docs/design/capability-independent-cache.md`), is not built.
+    ///
+    /// A security assertion by the endpoint's author, ENFORCED by the kernel: a declaring
+    /// action is keyed by its capability's scope set WITHOUT the principal scope
+    /// (`urn:cap:principal:…`) and invoked under that capability, so below it
+    /// [`principal`](crate::Capability::principal) is `None` and
+    /// [`acts_as`](crate::Capability::acts_as) is false for everyone. Two callers with the
+    /// same remaining scopes share one entry; every other scope stays in the key, which is
+    /// the whole remaining set, never a chosen subset. A refusal is never stored under
+    /// that key. The declared `requires` are still checked against the caller's FULL
+    /// capability, before any lookup.
+    ///
+    /// ```
+    /// use ikigai_core::{ActionSpec, Verb};
+    ///
+    /// let read = ActionSpec::new(Verb::Source).principal_independent();
+    /// assert!(read.principal_independent);
+    /// assert!(!ActionSpec::new(Verb::Source).principal_independent);
+    /// ```
+    pub fn principal_independent(mut self) -> Self {
+        self.principal_independent = true;
+        self
     }
 
     /// Declare the Source history commitment described by [`Self::append_only`].
@@ -2195,6 +2230,7 @@ impl Description {
                         existence_sensitive: self.existence_sensitive,
                         resend: None,
                         resend_window_secs: None,
+                        principal_independent: false,
                     })
             })
             .collect()

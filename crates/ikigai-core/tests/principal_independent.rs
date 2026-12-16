@@ -1,0 +1,327 @@
+//! **Shared answers by scope set** (ledger #5016, `docs/design/shared-answers-by-scope.md`):
+//! an action declared `principal_independent` is keyed by its caller's WHOLE remaining scope
+//! set, without the principal, and invoked under that capability, so nothing below it can
+//! read who asked. The claim every test serves: no caller receives bytes computed under a
+//! grant wider than their own, and equality of the whole key is the only guard on a hit.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::executor::block_on;
+use ikigai_core::{
+    ActionSpec, AsyncFnEndpoint, Capability, Clock, Description, EndpointSpace, Error, Exact,
+    FnEndpoint, Iri, Kernel, ListenSpec, ReprType, Representation, Request, Time, Verb, CAP_LISTEN,
+};
+
+const ALICE: &str = "urn:example:person:alice";
+const BOB: &str = "urn:example:person:bob";
+const READ_A: &str = "urn:cap:ledger:read:a";
+const READ_B: &str = "urn:cap:ledger:read:b";
+
+fn iri(s: &str) -> Iri {
+    Iri::parse(s).unwrap()
+}
+
+fn source(target: &str) -> Request {
+    Request::new(Verb::Source, iri(target))
+}
+
+fn sink(target: &str) -> Request {
+    Request::new(Verb::Sink, iri(target))
+}
+
+fn text(body: &str) -> Representation {
+    Representation::new(ReprType::new("text/plain"), body.as_bytes().to_vec()).cacheable()
+}
+
+fn person(who: &str, scopes: &[&str]) -> Capability {
+    Capability::scoped(scopes.iter().copied())
+        .with_principal(who)
+        .unwrap()
+}
+
+struct Fixed;
+impl Clock for Fixed {
+    fn now(&self) -> Time {
+        Time::from_millis(1_000)
+    }
+}
+
+struct Counters {
+    reads_a: Arc<AtomicU32>,
+    reads_b: Arc<AtomicU32>,
+    plain: Arc<AtomicU32>,
+    refused: Arc<AtomicU32>,
+    refused_plain: Arc<AtomicU32>,
+}
+
+/// A declared read per ledger, a declared composite over a child that names the principal,
+/// an undeclared read that names it, and a declared and an undeclared read that fail.
+fn kernel() -> (Kernel, Counters) {
+    let counters = Counters {
+        reads_a: Arc::default(),
+        reads_b: Arc::default(),
+        plain: Arc::default(),
+        refused: Arc::default(),
+        refused_plain: Arc::default(),
+    };
+    let declared = |id: &str, scope: &str| {
+        Description::new(id)
+            .verb(Verb::Source)
+            .verb(Verb::Sink)
+            .action(
+                ActionSpec::new(Verb::Source)
+                    .requires(scope)
+                    .principal_independent(),
+            )
+    };
+    let ledger = |runs: Arc<AtomicU32>, body: &'static str, id: &str, scope: &str| {
+        FnEndpoint::new(id.to_string(), move |inv| match inv.request.verb {
+            Verb::Sink => Ok(text("ok")),
+            _ => {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(text(body))
+            }
+        })
+        .with_description(declared(id, scope))
+    };
+    let whoami =
+        |inv: &ikigai_core::Invocation<'_>| text(inv.capability.principal().unwrap_or("nobody"));
+    let plain = Arc::clone(&counters.plain);
+    let composite = AsyncFnEndpoint::new("composite", |inv| {
+        Box::pin(async move {
+            let child = inv.source(&iri("urn:t:whoami")).await?;
+            Ok(text(&String::from_utf8_lossy(&child.bytes)))
+        })
+    })
+    .with_description(
+        Description::new("composite")
+            .verb(Verb::Source)
+            .action(ActionSpec::new(Verb::Source).principal_independent()),
+    );
+    let refusing = |runs: Arc<AtomicU32>, shared: bool, id: &'static str| {
+        let spec = ActionSpec::new(Verb::Source);
+        let spec = if shared {
+            spec.principal_independent()
+        } else {
+            spec
+        };
+        AsyncFnEndpoint::new(id, move |inv| {
+            let runs = Arc::clone(&runs);
+            Box::pin(async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                inv.failure_expires_in(Duration::from_secs(60));
+                Err(Error::Endpoint("upstream is down".into()))
+            })
+        })
+        .with_description(Description::new(id).verb(Verb::Source).action(spec))
+    };
+    let space = EndpointSpace::new()
+        .bind(
+            Exact::new("urn:t:ledger:a"),
+            ledger(
+                Arc::clone(&counters.reads_a),
+                "ledger a",
+                "ledger-a",
+                READ_A,
+            ),
+        )
+        .bind(
+            Exact::new("urn:t:ledger:b"),
+            ledger(
+                Arc::clone(&counters.reads_b),
+                "ledger b",
+                "ledger-b",
+                READ_B,
+            ),
+        )
+        .bind(
+            Exact::new("urn:t:whoami"),
+            FnEndpoint::new("whoami", move |inv| Ok(whoami(inv))),
+        )
+        .bind(Exact::new("urn:t:composite"), composite)
+        .bind(
+            Exact::new("urn:t:plain"),
+            FnEndpoint::new("plain", move |inv| {
+                plain.fetch_add(1, Ordering::SeqCst);
+                Ok(text(inv.capability.principal().unwrap_or("nobody")))
+            }),
+        )
+        .bind(
+            Exact::new("urn:t:refuse"),
+            refusing(Arc::clone(&counters.refused), true, "refuse"),
+        )
+        .bind(
+            Exact::new("urn:t:refuse-plain"),
+            refusing(Arc::clone(&counters.refused_plain), false, "refuse-plain"),
+        );
+    (
+        Kernel::new(Arc::new(space)).with_clock(Arc::new(Fixed)),
+        counters,
+    )
+}
+
+fn read(kernel: &Kernel, target: &str, who: &Capability) -> Result<Vec<u8>, Error> {
+    block_on(kernel.issue(source(target), who)).map(|r| r.bytes.to_vec())
+}
+
+#[test]
+fn two_principals_with_equal_scopes_share_one_evaluation() {
+    let (kernel, counters) = kernel();
+    let alice = person(ALICE, &[READ_A]);
+    let bob = person(BOB, &[READ_A]);
+    let first = read(&kernel, "urn:t:ledger:a", &alice).unwrap();
+    let second = read(&kernel, "urn:t:ledger:a", &bob).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(counters.reads_a.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_caller_the_floor_refuses_is_refused_before_any_shared_entry_is_served() {
+    let (kernel, _) = kernel();
+    read(&kernel, "urn:t:ledger:a", &person(ALICE, &[READ_A])).unwrap();
+    let without = person(BOB, &[READ_B]);
+    assert!(matches!(
+        read(&kernel, "urn:t:ledger:a", &without),
+        Err(Error::Denied(_))
+    ));
+}
+
+#[test]
+fn different_scope_sets_never_share_in_either_order() {
+    // Two declared reads over the same endpoint family would be too weak a test: use one
+    // endpoint whose floor both pass, so only the extra scope differs.
+    for narrow_first in [true, false] {
+        let (kernel, counters) = kernel();
+        let narrow = person(ALICE, &[READ_A]);
+        let wide = person(BOB, &[READ_A, READ_B]);
+        let order = if narrow_first {
+            [&narrow, &wide]
+        } else {
+            [&wide, &narrow]
+        };
+        for caller in order {
+            read(&kernel, "urn:t:ledger:a", caller).unwrap();
+        }
+        assert_eq!(
+            counters.reads_a.load(Ordering::SeqCst),
+            2,
+            "a wider grant's answer is never served to a narrower one, nor the reverse"
+        );
+        // A third principal holding exactly the first's scopes is a hit on the first's entry.
+        let third = person("urn:example:person:carol", &[READ_A]);
+        read(&kernel, "urn:t:ledger:a", &third).unwrap();
+        assert_eq!(counters.reads_a.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[test]
+fn a_declared_composite_over_a_child_that_names_the_principal_never_leaks_it() {
+    let (kernel, _) = kernel();
+    let alice = person(ALICE, &[READ_A]);
+    let bob = person(BOB, &[READ_A]);
+    let first = read(&kernel, "urn:t:composite", &alice).unwrap();
+    let second = read(&kernel, "urn:t:composite", &bob).unwrap();
+    assert_eq!(first, b"nobody");
+    assert_eq!(second, b"nobody");
+    // The same child read directly keeps the principal.
+    assert_eq!(
+        read(&kernel, "urn:t:whoami", &alice).unwrap(),
+        ALICE.as_bytes()
+    );
+    assert_eq!(read(&kernel, "urn:t:whoami", &bob).unwrap(), BOB.as_bytes());
+}
+
+#[test]
+fn an_undeclared_endpoint_keeps_the_principal_in_its_key() {
+    let (kernel, counters) = kernel();
+    let alice = person(ALICE, &[READ_A]);
+    let bob = person(BOB, &[READ_A]);
+    assert_eq!(
+        read(&kernel, "urn:t:plain", &alice).unwrap(),
+        ALICE.as_bytes()
+    );
+    assert_eq!(read(&kernel, "urn:t:plain", &bob).unwrap(), BOB.as_bytes());
+    assert_eq!(counters.plain.load(Ordering::SeqCst), 2);
+    read(&kernel, "urn:t:plain", &alice).unwrap();
+    assert_eq!(
+        counters.plain.load(Ordering::SeqCst),
+        2,
+        "the same principal still hits"
+    );
+}
+
+#[test]
+fn listeners_under_two_principals_hear_the_shared_entry_and_only_their_own_scope_set() {
+    let (kernel, _) = kernel();
+    let scopes = [READ_A, CAP_LISTEN];
+    let alice = person(ALICE, &scopes);
+    let bob = person(BOB, &scopes);
+    let other = person("urn:example:person:carol", &[READ_B, CAP_LISTEN]);
+    let spec = || ListenSpec::new().prefix("urn:t:");
+    let heard_alice = kernel.listen(spec(), &alice).unwrap();
+    let heard_bob = kernel.listen(spec(), &bob).unwrap();
+    let heard_other = kernel.listen(spec(), &other).unwrap();
+
+    // Alice's read computed the shared entry; Bob's was served from it.
+    read(&kernel, "urn:t:ledger:a", &alice).unwrap();
+    read(&kernel, "urn:t:ledger:a", &bob).unwrap();
+    let root = Capability::root();
+    block_on(kernel.issue(sink("urn:t:ledger:a"), &root)).unwrap();
+    for listener in [&heard_alice, &heard_bob] {
+        let batch = listener.drain();
+        assert_eq!(batch.events.len(), 1, "{batch:?}");
+        assert_eq!(batch.events[0].thread.as_str(), "urn:t:ledger:a");
+        assert_eq!(batch.events[0].invalidated, ["urn:t:ledger:a"]);
+    }
+    assert!(
+        heard_other.drain().is_empty(),
+        "carol's scope set holds no entry of it"
+    );
+
+    // An entry only carol's scope set holds is not heard by the other two.
+    read(&kernel, "urn:t:ledger:b", &other).unwrap();
+    block_on(kernel.issue(sink("urn:t:ledger:b"), &root)).unwrap();
+    assert!(heard_alice.drain().is_empty());
+    assert!(heard_bob.drain().is_empty());
+    assert_eq!(heard_other.drain().events.len(), 1);
+}
+
+#[test]
+fn a_refusal_from_a_declared_endpoint_is_not_served_to_another_principal() {
+    let (kernel, counters) = kernel();
+    let alice = person(ALICE, &[READ_A]);
+    let bob = person(BOB, &[READ_A]);
+    // The control: an undeclared failure with a stated expiry IS cached for its principal.
+    assert!(read(&kernel, "urn:t:refuse-plain", &alice).is_err());
+    assert!(read(&kernel, "urn:t:refuse-plain", &alice).is_err());
+    assert_eq!(counters.refused_plain.load(Ordering::SeqCst), 1);
+    // Declared: never stored under the principal-free key, so every ask runs it.
+    assert!(read(&kernel, "urn:t:refuse", &alice).is_err());
+    assert!(read(&kernel, "urn:t:refuse", &bob).is_err());
+    assert_eq!(counters.refused.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn the_kernel_lists_the_endpoints_that_declare() {
+    let (kernel, _) = kernel();
+    let mut declared: Vec<String> = kernel
+        .principal_independent_actions()
+        .into_iter()
+        .map(|(pattern, _, verb)| {
+            assert_eq!(verb, Verb::Source);
+            pattern
+        })
+        .collect();
+    declared.sort();
+    assert_eq!(
+        declared,
+        [
+            "urn:t:composite",
+            "urn:t:ledger:a",
+            "urn:t:ledger:b",
+            "urn:t:refuse"
+        ]
+    );
+}
