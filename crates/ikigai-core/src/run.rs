@@ -191,9 +191,12 @@ impl RetryBudget {
 
 /// A shared, only-narrowing count: what [`RetryBudget`] and [`MemoryBudget`] are. A child
 /// has its own limit AND draws from every pool above it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Pool(Arc<PoolCell>);
 
+pub(crate) const REQUEST_LIMIT_EXCEEDED: &str = "request limit exceeded";
+
+#[derive(Debug)]
 struct PoolCell {
     left: AtomicU64,
     parent: Option<Pool>,
@@ -642,9 +645,13 @@ impl fmt::Debug for RetryBudget {
 /// under it with [`Kernel::issue_with_context`](crate::Kernel::issue_with_context). Both
 /// halves only ever NARROW: [`with_not_after`](Self::with_not_after) keeps the earlier
 /// deadline, [`with_retry_limit`](Self::with_retry_limit) and
-/// [`with_memory_limit`](Self::with_memory_limit) the smaller count, and the kernel
+/// [`with_memory_limit`](Self::with_memory_limit) and
+/// [`with_request_limit`](Self::with_request_limit) the smaller count, and the kernel
 /// narrows each count again to what each request's capability is entitled to. So a peer that
 /// carries a context across a wire can shorten its own budget, never lengthen it.
+///
+/// Clones share their pools, including across root issues when a host passes clones. A
+/// context without a request pool gets a fresh kernel limit on each root issue.
 ///
 /// `#[non_exhaustive]` and opaque: later halves (a fuel budget, ledger #1889) are added here
 /// without a new seam.
@@ -664,6 +671,7 @@ pub struct IssueContext {
     retries: Option<RetryBudget>,
     not_after: Option<Time>,
     memory: Option<MemoryBudget>,
+    requests: Option<Pool>,
     /// A body handed to ONE request by content id (ledger #2239): what a plan attaches
     /// for an incremental step, resolved only by an invocation whose request carries
     /// `ArgRef::Content` of that id. In-process: it never crosses a wire.
@@ -727,9 +735,8 @@ impl fmt::Debug for Attached {
 }
 
 impl IssueContext {
-    /// An empty context: no pool and no deadline. What every request ran under before
-    /// 0.1.108, and what [`Kernel::issue`](crate::Kernel::issue) still uses; the kernel
-    /// mints the byte pool from the capability (ledger #2238).
+    /// An empty context: no pool and no deadline. The kernel mints the byte and request
+    /// pools on admission when the host has not set them.
     pub fn new() -> Self {
         IssueContext::default()
     }
@@ -768,6 +775,46 @@ impl IssueContext {
             None => MemoryBudget::new(bytes),
         });
         self
+    }
+
+    /// Limit the number of sub-requests in this run. Clones share the pool; repeated
+    /// calls can only narrow it. The root request itself does not spend a unit.
+    pub fn with_request_limit(mut self, requests: u64) -> Self {
+        self.requests = Some(match self.requests {
+            Some(pool) => pool.narrowed(requests),
+            None => Pool::new(requests),
+        });
+        self
+    }
+
+    /// Requests remaining in the shared pool, or `None` before the kernel admits it.
+    pub fn requests_remaining(&self) -> Option<u64> {
+        self.requests.as_ref().map(Pool::remaining)
+    }
+
+    /// Charge issued requests, including cache hits, before lookup or evaluation.
+    /// Retry a contested take against the new remainder, including any narrower pool.
+    pub(crate) fn charge_requests(&self, amount: u64) -> crate::Result<()> {
+        if amount == 0 {
+            return Ok(());
+        }
+        let pool = self
+            .requests
+            .as_ref()
+            .expect("kernel admitted the request pool");
+        let mut charge = amount;
+        while !pool.try_take(charge) {
+            charge = pool.remaining().min(amount);
+            if charge == 0 {
+                break;
+            }
+        }
+        if charge < amount {
+            return Err(crate::Error::OverBudget {
+                detail: REQUEST_LIMIT_EXCEEDED.into(),
+            });
+        }
+        Ok(())
     }
 
     /// The run's byte pool, `None` until a door or the kernel mints one. Every request
@@ -810,6 +857,7 @@ impl IssueContext {
             retries,
             not_after: self.not_after,
             memory: Some(memory),
+            requests: self.requests,
             attached: self.attached,
             unresendable: self.unresendable,
         }

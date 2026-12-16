@@ -279,12 +279,12 @@ of `Invocation`, the only handle an endpoint gets from the kernel during a run:
 | `grant` | recorded (`Grant`) | the answer varies on the grant's capability fingerprint and prefix, or none (after a confinement, or a space-reported name after a rewrite), in the secondary key |
 | `issue`, `issue_attenuated`, `issue_granted`, `source_granted`, `issue_body`, `source_body`, `source`, `source_attenuated`, `fan_out`, `scope_sync`, `transrept` | marks reaching out | each issues a recorded sub-request; `issue_granted` marks before its refusal when there is no grant |
 | `select_transreptor`, `select_transreptor_with`, `select_action` | marks reaching out | they read the chain's spaces |
-| `depth`, `retry_budget`, `memory_budget`, `not_after`, `time_left`, `time_left_checked`, `issue_context`, `attachments_reopenable`, `collect` | not chain context | the run's nesting, budgets, deadline and attachments, in neither key: the trust the cache already places in a cacheable answer |
+| `depth`, `retry_budget`, `memory_budget`, `requests_remaining`, `not_after`, `time_left`, `time_left_checked`, `issue_context`, `attachments_reopenable`, `collect` | not chain context | the run's nesting, budgets, deadline and attachments, in neither key: the trust the cache already places in a cacheable answer |
 | `operational_now` | not chain context | the kernel's clock, documented not to affect cacheability (a time-bucketed answer states `cacheable_until`) |
 | `stale` | never set on a leaf run | an offer turns the request back into an ordinary one |
 | `depends_on`, `failure_expires_at`, `failure_expires_in`, `nothing_written` | not reads | recorded on the entry; failures and writes are never leaf answers |
 | `trace_span`, `trace_note`, `record_subtree` | not chain context | observability only |
-| `with_bindings`, `confine`, `with_retries`, `with_memory_limit`, `with_not_after` | derive a handle | they matter only through the sub-requests the derived handle issues, which mark |
+| `with_bindings`, `confine`, `with_retries`, `with_memory_limit`, `with_request_limit`, `with_not_after` | derive a handle | they matter only through the sub-requests the derived handle issues, which mark |
 | `detached`, `with_issuer`, `with_clock`, `with_operational_clock`, `with_stale` | not on a kernel run | constructors and test seams: an endpoint holds a borrowed invocation and cannot rebuild it |
 
 Beyond the invocation, an endpoint can read its own state (its instance is the identity)
