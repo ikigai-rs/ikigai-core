@@ -585,6 +585,15 @@ struct Recorded {
     /// What the run read of its context without a sub-request (ledger #4855): the pinned
     /// clock and the grant, as [`ContextReads`](crate::ContextReads) bits.
     context_reads: std::sync::atomic::AtomicU8,
+    /// The consulted-prefix shadow (ledger #4984), recorded only when the kernel turned
+    /// it on ([`Invocation::recording_prefix`]): the chain members each sub-answer was
+    /// a function of, and whether one of them needed its whole chain.
+    prefix_recording: AtomicBool,
+    consulted: Mutex<crate::prefix::Consulting>,
+    /// It read its resolution chain through selection (`select_transreptor*`,
+    /// `select_action`): selection walks every member, so its answer needs the whole
+    /// chain (ledger #4984).
+    selected: AtomicBool,
 }
 
 /// What a resolution depended on before it FAILED: the meet of its sub-requests'
@@ -635,6 +644,14 @@ pub struct Dependencies {
     /// by the kernel beside `reach`; `true` when the issuer cannot say, and the issuing
     /// invocation still marks itself unclean on a `DepthExceeded` it is handed.
     pub(crate) clean: bool,
+    /// The members of the chain the resolution was issued in that its answer was a
+    /// function of, in consulted order (ledger #4984, the consulted-prefix shadow): its
+    /// chain's first `R` members, by [`MemberId`](crate::space::MemberId). Written by the
+    /// kernel only with [`Kernel::with_prefix_shadow`](crate::Kernel::with_prefix_shadow)
+    /// on, and only for an answer that does not need the whole chain; `None` means
+    /// EXACT (the whole chain, or the issuer cannot say), so a reader may only ever
+    /// count it as more.
+    pub(crate) consulted: Option<Arc<[crate::space::MemberId]>>,
 }
 
 impl Dependencies {
@@ -647,6 +664,7 @@ impl Dependencies {
             failure_until: None,
             reach: 0,
             clean: true,
+            consulted: None,
         }
     }
 }
@@ -749,6 +767,12 @@ impl Recorded {
         self.reached_out.store(true, Ordering::Relaxed);
         self.reach
             .fetch_max(carried.reach.max(at), Ordering::Relaxed);
+        if self.prefix_recording.load(Ordering::Relaxed) {
+            self.consulted
+                .lock()
+                .expect("consulted lock")
+                .absorb(carried.consulted.as_deref());
+        }
         if !carried.clean || matches!(result, Err(Error::DepthExceeded { .. })) {
             self.unclean.store(true, Ordering::Relaxed);
         }
@@ -2552,6 +2576,24 @@ impl<'a> Invocation<'a> {
         self.recorded.reached_out.load(Ordering::Relaxed)
     }
 
+    /// Record what each sub-answer consulted of its chain from here on (ledger #4984):
+    /// kernel use, when its consulted-prefix shadow is on.
+    pub(crate) fn recording_prefix(&self, on: bool) {
+        self.recorded.prefix_recording.store(on, Ordering::Relaxed);
+    }
+
+    /// What this invocation's sub-answers consulted, each as members of the chain it
+    /// was issued in, and whether this run needs its whole chain (a sub-answer that
+    /// did, or a selection). Taken, once, by the kernel (ledger #4984).
+    pub(crate) fn take_consulted(&self) -> crate::prefix::Consulting {
+        let mut consulted =
+            std::mem::take(&mut *self.recorded.consulted.lock().expect("consulted lock"));
+        if self.recorded.selected.load(Ordering::Relaxed) {
+            consulted.exact = true;
+        }
+        consulted
+    }
+
     /// Record the cone's parts from here on (ledger #4681): kernel use, when its cone
     /// validity is on.
     pub(crate) fn recording_cones(&self, on: bool) {
@@ -2605,6 +2647,7 @@ impl<'a> Invocation<'a> {
     /// corridor shadows is the one named — exactly what the step would resolve to.
     pub fn select_transreptor(&self, from: &str, to: &str) -> Option<Vec<TransreptionStep>> {
         self.recorded.reached_out.store(true, Ordering::Relaxed);
+        self.recorded.selected.store(true, Ordering::Relaxed);
         self.issuer?.select_transreptor_in(from, to, &self.scope)
     }
 
@@ -2619,6 +2662,7 @@ impl<'a> Invocation<'a> {
         policy: &TransreptionPolicy,
     ) -> Option<Vec<TransreptionStep>> {
         self.recorded.reached_out.store(true, Ordering::Relaxed);
+        self.recorded.selected.store(true, Ordering::Relaxed);
         self.issuer?
             .select_transreptor_in_with(from, to, &self.scope, policy)
     }
@@ -2633,6 +2677,7 @@ impl<'a> Invocation<'a> {
     /// action the confined sub-request could not then resolve.
     pub fn select_action(&self, present: &[&str]) -> Vec<ActionMatch> {
         self.recorded.reached_out.store(true, Ordering::Relaxed);
+        self.recorded.selected.store(true, Ordering::Relaxed);
         match self.issuer {
             Some(issuer) => issuer.select_action_in(present, &self.scope),
             None => Vec::new(),
@@ -3071,6 +3116,8 @@ impl<'a> Invocation<'a> {
             failure_until: None,
             reach: self.reach(),
             clean: self.is_clean(),
+            // A failure carries no prefix: a fallback built on it counts as EXACT.
+            consulted: None,
         }
     }
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **The consulted-prefix shadow** (ledger #4984, stage 1 of ledger #548, design
+  `docs/design/consulted-prefix-key.md`). `Kernel::with_prefix_shadow(true)` records, for every
+  kept answer, the prefix of its resolution chain the answer was a function of (`R` members in
+  consulted order: its own resolution's answering member and each sub-answer's prefix, re-based
+  onto its chain; a cache hit reports the `R` kept with its entry; a miss, a selection or a
+  `Meta` is EXACT; with host grants declared the prefix also holds whether the chain is
+  confined, which decides an endpoint's grant beyond `R`), and counts what a key on that
+  prefix would have shared: `Kernel::prefix_shadow_counts` (`PrefixShadowCounts`) and a `prefix shadow` line on the
+  `urn:kernel:cache` text face. A measurement only: no lookup, store, answer or trace changes,
+  and the table is bounded (`SHADOW_KEYS`). Off by default, and off nothing changes. Additive:
+  a patch. Nothing persisted changes.
+
 ## 0.5.14
 
 ### Changed
