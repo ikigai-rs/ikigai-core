@@ -4144,6 +4144,13 @@ impl Kernel {
     /// to unregister on completion or cancellation. Hits do no overlap tracking.
     /// See the count and the total misses at `urn:kernel:cache`. This does not
     /// coalesce computations or make requests wait for one another.
+    /// ★ PROTOTYPE (ledger #4733), off by default: an identical top-level miss waits for the
+    /// one in flight and then looks the cache up again.
+    pub fn with_single_flight(mut self, enabled: bool) -> Self {
+        self.cache.set_single_flight(enabled);
+        self
+    }
+
     pub fn with_overlap_counting(mut self, enabled: bool) -> Self {
         self.cache.set_overlap_counting(enabled);
         self
@@ -6166,7 +6173,7 @@ impl Kernel {
             mut run,
             mut failed,
             buffer,
-            served_hit,
+            mut served_hit,
             attempt,
             taken,
             alias,
@@ -6261,25 +6268,47 @@ impl Kernel {
         // is never offered. Keep the active miss guard in this frame through computation,
         // without holding the lookup lock across an await.
         let mut miss = Miss::default();
-        // ★ A CACHED FAILURE IS SERVED LIKE AN ENTRY (ledger #2657): an error the
-        // endpoint answered with a stated expiry, until that expiry or a cut of a thread
-        // it hung from (`served_from_cache`).
-        if cacheable_verb {
-            if let Some(served) = self.cached_answer(
-                (&key, leaf_key.as_ref().zip(leaf.as_deref())),
-                &request,
-                capability,
-                (&trace, &scope, &run),
-                (span, parent, started, row, depth, buffer),
-                (alias, answered, levels, &defaulted, &collected),
-                (consulted_at, entered.as_deref()),
-                incoming.as_ref(),
-                &mut miss,
-                failed.as_deref_mut(),
-                served_hit,
-            ) {
-                return served;
+        // ★ SINGLE-FLIGHT PROTOTYPE (ledger #4733). A hit never joins a flight: the lookup
+        // comes first. Only a top-level request (depth 0) joins one, so a request an
+        // endpoint issues never waits and no chain of waits can close into a cycle. A waiter
+        // looks up once more when the leader ends and then evaluates for itself, whatever
+        // it finds (it never waits twice). The leader's guard lives to the end of this frame.
+        let mut _lead = None;
+        let mut waited = false;
+        loop {
+            // ★ A CACHED FAILURE IS SERVED LIKE AN ENTRY (ledger #2657): an error the
+            // endpoint answered with a stated expiry, until that expiry or a cut of a thread
+            // it hung from (`served_from_cache`).
+            if cacheable_verb {
+                if let Some(served) = self.cached_answer(
+                    (&key, leaf_key.as_ref().zip(leaf.as_deref())),
+                    &request,
+                    capability,
+                    (&trace, &scope, &run),
+                    (span, parent, started, row, depth, buffer),
+                    (alias, answered, levels, &defaulted, &collected),
+                    (consulted_at, entered.as_deref()),
+                    incoming.as_ref(),
+                    &mut miss,
+                    failed.as_deref_mut(),
+                    served_hit.as_deref_mut(),
+                ) {
+                    return served;
+                }
             }
+            if cacheable_verb && depth == 0 && !waited {
+                match self.cache.flight(&key) {
+                    Some(crate::cache::Flight::Lead(lead)) => _lead = Some(lead),
+                    Some(crate::cache::Flight::Wait(wait)) => {
+                        wait.await;
+                        waited = true;
+                        miss = Miss::default();
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+            break;
         }
         // An offer of a stale entry under the chain's key is revalidated the ordinary way
         // (ledger #2534): this request is no longer a leaf's (ledger #4844).

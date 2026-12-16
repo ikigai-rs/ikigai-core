@@ -1559,6 +1559,92 @@ pub struct ReprCache {
     /// §6): the fast path of the open-change check. Advanced and retired only under the state
     /// lock, beside `CacheState::open`, so a reader that sees zero has nothing to look up.
     opens: std::sync::atomic::AtomicUsize,
+    /// Single-flight prototype (ledger #4733): off unless `Kernel::with_single_flight`.
+    flights: Flights,
+}
+
+/// ★ PROTOTYPE (ledger #4733), not for merge. The flights in progress, by cache key.
+///
+/// A flight is only a *signal*: the leader evaluates and stores as it always did, and a
+/// waiter, once the leader ends (stored, refused, failed, canceled or panicked: the guard's
+/// `Drop`), looks the cache up again. So "an error is shared only if it would have been
+/// cached" and "a cut releases the waiters to evaluate afresh" hold by construction: what
+/// was not stored is not found, and the waiter evaluates for itself.
+#[derive(Default)]
+pub(crate) struct Flights {
+    on: AtomicBool,
+    map: Mutex<HashMap<CacheKey, Arc<FlightCell>>>,
+}
+
+#[derive(Default)]
+struct FlightCell {
+    state: Mutex<(bool, Vec<std::task::Waker>)>,
+}
+
+/// The leader's guard: ending it, however it ends, wakes every waiter.
+pub(crate) struct Lead<'a> {
+    flights: &'a Flights,
+    key: CacheKey,
+    cell: Arc<FlightCell>,
+}
+
+impl Drop for Lead<'_> {
+    fn drop(&mut self) {
+        {
+            let mut map = self
+                .flights
+                .map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map
+                .get(&self.key)
+                .is_some_and(|c| Arc::ptr_eq(c, &self.cell))
+            {
+                map.remove(&self.key);
+            }
+        }
+        let wakers = {
+            let mut st = self
+                .cell
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.0 = true;
+            std::mem::take(&mut st.1)
+        };
+        for w in wakers {
+            w.wake();
+        }
+    }
+}
+
+/// A waiter: ready when the leader has ended.
+pub(crate) struct Wait(Arc<FlightCell>);
+
+impl std::future::Future for Wait {
+    type Output = ();
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let mut st = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.0 {
+            return std::task::Poll::Ready(());
+        }
+        if !st.1.iter().any(|w| w.will_wake(cx.waker())) {
+            st.1.push(cx.waker().clone());
+        }
+        std::task::Poll::Pending
+    }
+}
+
+pub(crate) enum Flight<'a> {
+    Lead(Lead<'a>),
+    Wait(Wait),
 }
 
 struct CacheState {
@@ -1713,7 +1799,36 @@ impl ReprCache {
             cut_seq: AtomicU64::new(0),
             failed_once: AtomicBool::new(false),
             opens: std::sync::atomic::AtomicUsize::new(0),
+            flights: Flights::default(),
         }
+    }
+
+    pub(crate) fn set_single_flight(&mut self, enabled: bool) {
+        self.flights.on.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Join the flight for `key`: lead it when none is in progress, else wait on it.
+    /// `None` when single-flight is off (one relaxed load: the whole cost of the switch
+    /// on a hit or an ordinary miss).
+    pub(crate) fn flight(&self, key: &CacheKey) -> Option<Flight<'_>> {
+        if !self.flights.on.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut map = self
+            .flights
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cell) = map.get(key) {
+            return Some(Flight::Wait(Wait(Arc::clone(cell))));
+        }
+        let cell = Arc::new(FlightCell::default());
+        map.insert(*key, Arc::clone(&cell));
+        Some(Flight::Lead(Lead {
+            flights: &self.flights,
+            key: *key,
+            cell,
+        }))
     }
 
     /// Open a change on `thread` (ledger #4724): until the matching [`close`](Self::close),
