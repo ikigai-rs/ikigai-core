@@ -16,6 +16,8 @@ members = ["crates/*"]
 # a hidden refusal depends on what a miss depends on (ledger #4795). Additive: a patch.
 # 0.5.14: a kernel's grants are fixed once it has served a request (ledger #4959;
 # GrantError::AfterServing). Additive: a patch.
+# 0.5.18: the prefix shadow's kept note, and PREFIX_NOTE's exact form carries the chain length
+# (ledger #5008). Shadow-on trace notes only: a patch.
 # 0.5.17: urn:kernel:clock and urn:kernel:grant (ledger #4856); the prefix shadow's leaf position and
 # its prefix/entered trace notes (ledger #4991). Additive: a patch.
 # 0.5.16: a request pool per root issue, one unit per request, cache hits included; default
@@ -35,7 +37,7 @@ members = ["crates/*"]
 # 0.5.3: `ikigai_vocab::practices`, the PracticeSet renderer (ledger #4562). Additive.
 # 0.5.2: sub-request delegation for statically enumerated grants (ledger #3769). Additive.
 # 0.5.1: `Invocation::optional_arg` and `optional_str` (ledger #4370). Additive.
-version = "0.5.17"
+version = "0.5.18"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Brian Sletten <brian.sletten@gmail.com>"]
