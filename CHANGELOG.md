@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.18 (unreleased)
+
+### Added
+
+- **The consulted-prefix shadow says when an answer was kept** (ledger #5008). With
+  `Kernel::with_prefix_shadow(true)`, a computed answer's span carries `KEPT_NOTE` (`"kept"`:
+  `chain` or `leaf`, the key it was kept under) whenever the kernel kept it, the same event
+  the shadow records. A served answer, an answer not kept and a failure never carry it. With
+  the shadow off no note is added. Nothing persisted changes.
+
+### Changed
+
+- **`PREFIX_NOTE`'s EXACT form carries the chain's length** (ledger #5008): `exact/3` where it
+  was `exact`; a reader that matched the bare word now matches the `exact/` prefix.
+
 ## 0.5.17
 
 ### Added

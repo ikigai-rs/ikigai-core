@@ -891,11 +891,19 @@ mod tests {
     }
 
     /// Both notes on a computed answer, a leaf store, a leaf hit, a chain-key hit and an
-    /// EXACT answer; neither on the miss's span.
+    /// EXACT answer; neither on the miss's span. The kept note on every computed answer the
+    /// kernel kept, naming the key, and on nothing served (ledger #5008).
     #[test]
     fn the_trace_says_what_each_answer_consulted_and_entered() {
         let events = traced_session(true);
-        let seen: Vec<(&str, bool, Option<&str>, Option<&str>)> = events
+        type Seen<'e> = (
+            &'e str,
+            bool,
+            Option<&'e str>,
+            Option<&'e str>,
+            Option<&'e str>,
+        );
+        let seen: Vec<Seen> = events
             .iter()
             .map(|(target, hit, notes)| {
                 (
@@ -903,48 +911,164 @@ mod tests {
                     *hit,
                     note(notes, crate::PREFIX_NOTE),
                     note(notes, crate::ENTERED_NOTE),
+                    note(notes, crate::KEPT_NOTE),
                 )
             })
             .collect();
+        let chain = Some("chain");
         assert_eq!(
             seen,
             [
                 // The first sighting, chain-keyed: answered at X, ahead of W1 and the root.
-                ("urn:leaf", false, Some("1/3"), Some("urn:ctx:x")),
+                ("urn:leaf", false, Some("1/3"), Some("urn:ctx:x"), chain),
                 // The second, a leaf store.
-                ("urn:leaf", false, Some("1/3"), Some("urn:ctx:x")),
+                (
+                    "urn:leaf",
+                    false,
+                    Some("1/3"),
+                    Some("urn:ctx:x"),
+                    Some("leaf")
+                ),
                 // Under `p`: a LEAF hit, answered here at X behind A.
-                ("urn:leaf", true, Some("2/4"), Some("urn:ctx:a urn:ctx:x")),
+                (
+                    "urn:leaf",
+                    true,
+                    Some("2/4"),
+                    Some("urn:ctx:a urn:ctx:x"),
+                    None
+                ),
                 // `p` computed: its own walk entered A; its answer consulted A and X.
-                ("urn:p", false, Some("2/4"), Some("urn:ctx:a")),
+                ("urn:p", false, Some("2/4"), Some("urn:ctx:a"), chain),
                 // `p` again: a chain-key hit, the R kept with its entry.
-                ("urn:p", true, Some("2/4"), Some("urn:ctx:a")),
-                // The miss `f` catches: a failure's span carries neither.
-                ("urn:absent", false, None, None),
-                // `f`: EXACT, the miss needed every member; its own walk entered A.
-                ("urn:f", false, Some("exact"), Some("urn:ctx:a")),
+                ("urn:p", true, Some("2/4"), Some("urn:ctx:a"), None),
+                // The miss `f` catches: a failure's span carries none of them.
+                ("urn:absent", false, None, None, None),
+                // `f`: EXACT, the miss needed all four members; its own walk entered A.
+                ("urn:f", false, Some("exact/4"), Some("urn:ctx:a"), chain),
             ]
         );
         // The leaf hit is the leaf key's.
         assert!(note(&events[2].2, crate::LEAF_NOTE).is_some());
     }
 
-    /// With the shadow off neither note appears, and the events are otherwise the ones
-    /// the shadow's session records: the notes are all it adds.
+    /// With the shadow off none of its notes appears, and the events are otherwise the
+    /// ones the shadow's session records: the notes are all it adds.
     #[test]
     fn the_trace_notes_appear_only_with_the_shadow_on() {
+        let shadows = [crate::PREFIX_NOTE, crate::ENTERED_NOTE, crate::KEPT_NOTE];
         let off = traced_session(false);
-        assert!(off.iter().all(|(_, _, notes)| {
-            note(notes, crate::PREFIX_NOTE).is_none() && note(notes, crate::ENTERED_NOTE).is_none()
-        }));
+        assert!(off
+            .iter()
+            .all(|(_, _, notes)| shadows.iter().all(|key| note(notes, key).is_none())));
         let on: Vec<_> = traced_session(true)
             .into_iter()
             .map(|(target, hit, mut notes)| {
-                notes.retain(|(k, _)| k != crate::PREFIX_NOTE && k != crate::ENTERED_NOTE);
+                notes.retain(|(k, _)| !shadows.contains(&k.as_str()));
                 (target, hit, notes)
             })
             .collect();
         assert_eq!(on, off);
+    }
+
+    /// ★ AN EXACT ENTRY IS SHARED ONLY WITH A CHAIN OF THE SAME LENGTH (ledger #5008), the
+    /// property serving (ledger #4986) must keep. `f` in A sources `y`, which nothing in
+    /// the severed ⟨A, X⟩ binds: its resolution ran off the END of the chain, so its kept
+    /// answer is a function of every member and of where the chain stops. In ⟨A, X, Y⟩, Y
+    /// answers `y`: the same request is computed afresh, never served the first chain's
+    /// entry, though the two chains agree on their first two members.
+    ///
+    /// A bare miss is never kept (the kernel caches no `Unresolved` or `NotFound`, and the
+    /// shadow records only a kept answer), so the shape covered is the composite that
+    /// catches its sub-request's miss and answers a value.
+    #[test]
+    fn an_exact_entry_is_never_shared_with_a_longer_chain() {
+        let fallback = AsyncFnEndpoint::new("fallback", |inv| {
+            Box::pin(async move {
+                match inv.source(&iri("urn:y")).await {
+                    Err(Error::Unresolved(_)) => Ok(text("fallback")),
+                    Ok(got) => Ok(text(std::str::from_utf8(&got.bytes).unwrap())),
+                    Err(other) => Err(other),
+                }
+            })
+        });
+        let a = space(vec![("urn:f", Arc::new(fallback))]);
+        let x = space(vec![]);
+        let y = space(vec![("urn:y", Arc::new(says("y")))]);
+        // ⟨A, X⟩ and ⟨A, X, Y⟩, both severed: no root to answer behind them.
+        let short = crate::Scope::empty()
+            .with_named(iri("urn:ctx:x"), Arc::clone(&x))
+            .with_named(iri("urn:ctx:a"), Arc::clone(&a))
+            .sever();
+        let long = crate::Scope::empty()
+            .with_named(iri("urn:ctx:y"), y)
+            .with_named(iri("urn:ctx:x"), x)
+            .with_named(iri("urn:ctx:a"), a)
+            .sever();
+        assert_eq!((short.member_count(), long.member_count()), (2, 3));
+        // A key on the first two members alone would hold both: only the EXACT answer's
+        // length keeps them apart.
+        assert_eq!(
+            short.prefix_fingerprint(2, false),
+            long.prefix_fingerprint(2, false)
+        );
+        assert_ne!(short.fingerprint(), long.fingerprint());
+
+        let kernel = Kernel::new(space(vec![])).with_prefix_shadow(true);
+        let collect = Arc::new(Collect(std::sync::Mutex::new(Vec::new())));
+        kernel.set_tracer(collect.clone());
+        let cap = Capability::root();
+
+        // The request's own miss: refused, and nothing kept.
+        assert!(matches!(
+            block_on(kernel.issue_in(get("urn:y"), &cap, short.clone())),
+            Err(Error::Unresolved(_))
+        ));
+        assert_eq!(kernel.prefix_shadow_counts().unwrap().kept, 0);
+
+        // The composite over the miss: kept, EXACT over the whole short chain.
+        let first = block_on(kernel.issue_in(get("urn:f"), &cap, short.clone())).unwrap();
+        assert_eq!(first.bytes, b"fallback");
+        assert_eq!(
+            kernel.prefix_reached(&get("urn:f"), &cap, &short),
+            Some(Reached::EXACT)
+        );
+        let counts = kernel.prefix_shadow_counts().unwrap();
+        assert_eq!((counts.kept, counts.exact), (1, 1));
+
+        // The longer chain: computed, not shared, and answered from Y.
+        let second = block_on(kernel.issue_in(get("urn:f"), &cap, long.clone())).unwrap();
+        assert_eq!(second.bytes, b"y");
+        assert_eq!(
+            kernel.prefix_reached(&get("urn:f"), &cap, &long),
+            Some(Reached { r: 3, exact: false })
+        );
+        let counts = kernel.prefix_shadow_counts().unwrap();
+        assert_eq!(counts.shared, 0);
+        // `f` in each chain under its own whole key, and `y` in the long one.
+        assert_eq!(counts.whole_keys, 3);
+
+        let events = collect.0.lock().unwrap();
+        let spans: Vec<(&str, bool, Option<&str>, Option<&str>)> = events
+            .iter()
+            .filter(|event| event.target == "urn:f")
+            .map(|event| {
+                (
+                    event.target.as_str(),
+                    event.cache_hit,
+                    note(&event.notes, crate::PREFIX_NOTE),
+                    note(&event.notes, crate::KEPT_NOTE),
+                )
+            })
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                // EXACT over a chain of two: it needed A, X and the end behind them.
+                ("urn:f", false, Some("exact/2"), Some("chain")),
+                // Computed in the chain of three: R is Y's position.
+                ("urn:f", false, Some("3/3"), Some("chain")),
+            ]
+        );
     }
 
     /// A severed chain has no root to enter, and a sealed name walks past a level that
