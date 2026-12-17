@@ -63,7 +63,10 @@ fn a_cut_to_an_uncovered_subrequest_still_cuts_the_composite() {
     // The declared thread is there, and so is the sub-request's: the union is the rule.
     let names: Vec<&str> = first.threads().iter().map(|t| t.as_str()).collect();
     assert!(names.contains(&READINESS), "declared thread: {names:?}");
-    assert!(names.contains(&GRAPH), "inherited sub-request thread: {names:?}");
+    assert!(
+        names.contains(&GRAPH),
+        "inherited sub-request thread: {names:?}"
+    );
 
     read(&kernel);
     assert_eq!(computed.load(Ordering::SeqCst), 1, "served from the cache");
