@@ -237,34 +237,41 @@ No lookup, no store and no answer changes. Pinned by
 forced on (the pull request reports that run). The trace gains two notes, below, and nothing
 else.
 
-### What one request recorded: two trace notes
+### What one request recorded: three trace notes
 
 The trace is the kernel's public per-request face, so the shadow reports there, and only
 with the switch on (ledger #4991). On every answer's span, computed or served, under the
 chain's key or the leaf key:
 
-- `PREFIX_NOTE` (`"prefix"`): `R` and the chain's length, `R/length` (`2/4`), or `exact`.
-  A computed answer prints the `R` it computed; a chain-key hit the `R` kept with its entry
-  (`exact` when the shadow did not record it); a leaf hit its own resolution's.
+- `PREFIX_NOTE` (`"prefix"`): `R` and the chain's length, `R/length` (`2/4`), or
+  `exact/length` (`exact/4`; ledger #5008, before which it was the bare word `exact`). The
+  length is the same in both forms. A computed answer prints the `R` it computed; a
+  chain-key hit the `R` kept with its entry (`exact/length` when the shadow did not record
+  it); a leaf hit its own resolution's.
 - `ENTERED_NOTE` (`"entered"`): the members the request's OWN walk entered, in walk order,
   by the labels the `scope` note uses (a named corridor's IRI, `_:{n}`, `@` and a level's
   name, `root`), up to and including the member that answered, without a member a sealed
   name was walked past; `none` for a stream builtin. This request's walk only: `prefix` is
   the whole closure, sub-requests included.
+- `KEPT_NOTE` (`"kept"`, ledger #5008): on a computed answer's span only, when the kernel
+  kept the answer, which is the event the shadow records: `chain` when it was kept under the
+  chain's key, `leaf` under the leaf key. A served answer never carries it (the span that
+  computed it did), nor does an answer the kernel did not keep (that span carries
+  `uncached`), nor a failure.
 
 An example, from `the_trace_says_what_each_answer_consulted_and_entered` (⟨A, X, Z, root⟩,
 A binding `p` over `urn:leaf` and `f`, which catches a miss; X binding the leaf; the leaf
-key on, the leaf already seen twice), one row per span as `target [hit]: prefix, entered`:
+key on, the leaf already seen twice), one row per span as `target [hit]: prefix, entered, kept`:
 
 ```text
-urn:leaf [hit]  prefix 2/4    entered urn:ctx:a urn:ctx:x   (a leaf hit, under p)
-urn:p           prefix 2/4    entered urn:ctx:a             (computed)
-urn:p    [hit]  prefix 2/4    entered urn:ctx:a             (a chain-key hit)
-urn:absent      (a failure: neither note)
-urn:f           prefix exact  entered urn:ctx:a             (EXACT: the miss needed every member)
+urn:leaf [hit]  prefix 2/4      entered urn:ctx:a urn:ctx:x               (a leaf hit, under p)
+urn:p           prefix 2/4      entered urn:ctx:a            kept chain   (computed)
+urn:p    [hit]  prefix 2/4      entered urn:ctx:a                         (a chain-key hit)
+urn:absent      (a failure: no note)
+urn:f           prefix exact/4  entered urn:ctx:a            kept chain   (EXACT: the miss needed every member)
 ```
 
-A failure's span and a kernel operation's carry neither note: a failure reports no prefix
+A failure's span and a kernel operation's carry none of them: a failure reports no prefix
 to its parent (EXACT), and a kernel operation is answered ahead of the chain. `R` stays
 crate-private (`Reached`, `Kernel::prefix_reached` under `cfg(test)`): the note is the
 public face, so a harness reads each request's record from its span rather than by
@@ -276,6 +283,19 @@ With the switch off the kernel holds `None`, and the hit path pays one branch on
 is the one it always was unless grants are declared.
 
 ## A serving stage, if the numbers justify one
+
+**Two requirements stage 1 pins, which serving must keep** (ledger #5008). First, on a hit
+`R` is taken from the record stored with the entry and re-based onto the issuer's chain; it
+is never re-derived from the hitting request's own position, and never counted from the
+chain's tail (`a_hit_reports_the_prefix_stored_with_its_entry`,
+`a_hit_is_rebased_from_the_head_of_its_entry_chain`, `a_hit_is_never_counted_from_the_tail`).
+Second, an EXACT entry matches only a chain of the same length: an answer whose resolution
+ran off the end of its chain consulted every member and the end itself, so a longer chain
+that agrees on every member it has may still answer differently
+(`an_exact_entry_is_never_shared_with_a_longer_chain`, where ⟨A, X⟩ and ⟨A, X, Y⟩ share
+their first two members' fingerprint). The shadow keeps the second by keying an EXACT
+answer on its whole chain's fingerprint; a serving stage that keyed it on a prefix instead
+would serve the short chain's fallback to the long one.
 
 The lookup would follow the leaf key's two-stage lookup (ledger #4855), its precedent: a
 **marker** under `(request, capability)` lists the `R` values seen for that request and

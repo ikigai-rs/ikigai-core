@@ -641,11 +641,14 @@ pub const LEAF_VARIES_NOTE: &str = "leaf-varies";
 /// The [`TraceEvent::notes`] key under which the **consulted-prefix shadow** (ledger
 /// #4984, [`Kernel::with_prefix_shadow`]) reports what the answer a span served was a
 /// function of (ledger #4991): `R/length`, the number of the chain's members it consulted
-/// in [`Scope`] order beside the chain's length (the root counted), e.g. `2/4`; or `exact`
-/// when it needed the whole chain (a miss on the way, a selection, a `Meta`, a sub-answer
-/// that could not say). On every answer's span, computed or served from the cache, under
-/// the chain's key or the leaf key. Never on a kernel with the shadow off, so its events
-/// are byte-identical to before; and never on a failure's or a kernel operation's span.
+/// in [`Scope`] order beside the chain's length (the root counted), e.g. `2/4`; or
+/// `exact/length`, e.g. `exact/3`, when it needed the whole chain (a miss on the way, a
+/// selection, a `Meta`, a sub-answer that could not say). The length is the same in both
+/// forms, so a reader has it without parsing [`SCOPE_NOTE`]; and an EXACT answer is a
+/// function of a chain of exactly that length, never a prefix of a longer one (ledger
+/// #5008). On every answer's span, computed or served from the cache, under the chain's
+/// key or the leaf key. Never on a kernel with the shadow off, so its events are
+/// byte-identical to before; and never on a failure's or a kernel operation's span.
 ///
 /// ```
 /// use std::sync::{Arc, Mutex};
@@ -701,7 +704,8 @@ pub const LEAF_VARIES_NOTE: &str = "leaf-varies";
 /// assert_eq!(prefixes, [
 ///     ("urn:x".to_string(), false, "1/3".to_string()), // computed
 ///     ("urn:x".to_string(), true, "1/3".to_string()),  // served: the R kept with its entry
-///     ("urn:f".to_string(), false, "exact".to_string()),
+///     // EXACT, and the length of the chain it needed: A, B and the root.
+///     ("urn:f".to_string(), false, "exact/3".to_string()),
 /// ]);
 /// ```
 pub const PREFIX_NOTE: &str = "prefix";
@@ -752,6 +756,71 @@ pub const PREFIX_NOTE: &str = "prefix";
 /// assert_eq!(entered.1, "urn:ctx:a urn:ctx:b root");
 /// ```
 pub const ENTERED_NOTE: &str = "entered";
+
+/// The [`TraceEvent::notes`] key under which the **consulted-prefix shadow** (ledger
+/// #4984, [`Kernel::with_prefix_shadow`]) says the kernel KEPT the answer this span
+/// computed (ledger #5008), paired with the key it was kept under: `chain` (the chain's
+/// key) or `leaf` (the leaf key, [`Kernel::with_leaf_key`]). It marks the same event the
+/// shadow records, so a reader need not infer it. The contract: a computed answer the
+/// kernel kept always carries it; an answer served from the cache never does (it was kept
+/// by the span that computed it), and neither does an answer the kernel did not keep (its
+/// span carries [`UNCACHED_NOTE`] instead), nor a failure's. A kept answer the shadow's
+/// full table could not track still carries it: the note says what the cache did, the
+/// shadow's `untracked` count what the measurement missed. Never on a kernel with the
+/// shadow off, so its events are byte-identical to before.
+///
+/// ```
+/// use std::sync::{Arc, Mutex};
+/// use futures::executor::block_on;
+/// use ikigai_core::{
+///     Capability, EndpointSpace, Exact, FnEndpoint, Iri, Kernel, ReprType, Representation,
+///     Request, Scope, TraceEvent, Tracer, Verb, KEPT_NOTE,
+/// };
+///
+/// struct Collect(Mutex<Vec<TraceEvent>>);
+/// impl Tracer for Collect {
+///     fn record(&self, event: TraceEvent) {
+///         self.0.lock().unwrap().push(event);
+///     }
+/// }
+/// let iri = |s: &str| Iri::parse(s).unwrap();
+/// let text = |body: &str| Representation::new(ReprType::new("text/plain"), body.as_bytes().to_vec());
+/// let x = EndpointSpace::new()
+///     .bind(Exact::new("urn:x"), FnEndpoint::new("x", move |_| Ok(text("x").cacheable())))
+///     // Declares no caching: computed every time, never kept.
+///     .bind(Exact::new("urn:now"), FnEndpoint::new("now", move |_| Ok(text("now"))));
+/// let x = Arc::new(x);
+/// let kernel = Kernel::new(Arc::new(EndpointSpace::new()))
+///     .with_leaf_key(true)
+///     .with_prefix_shadow(true);
+/// let collect = Arc::new(Collect(Mutex::new(Vec::new())));
+/// kernel.set_tracer(collect.clone());
+/// let cap = Capability::root();
+/// let in_chain = |outer: &str| {
+///     Scope::empty().with_named(iri(outer), Arc::new(EndpointSpace::new()))
+///         .with_named(iri("urn:ctx:x"), Arc::clone(&x) as _)
+/// };
+/// // `urn:x` computed in one chain (kept under its key), served from that entry, then
+/// // seen in a second chain (kept under the leaf key); `urn:now` never kept.
+/// for (name, outer) in [("urn:x", "urn:ctx:w1"), ("urn:x", "urn:ctx:w1"),
+///                       ("urn:x", "urn:ctx:w2"), ("urn:now", "urn:ctx:w1")] {
+///     block_on(kernel.issue_in(Request::new(Verb::Source, iri(name)), &cap, in_chain(outer)))
+///         .unwrap();
+/// }
+/// let kept: Vec<(String, bool, Option<String>)> = collect.0.lock().unwrap().iter()
+///     .map(|e| {
+///         let kept = e.notes.iter().find(|(k, _)| k == KEPT_NOTE).map(|(_, v)| v.clone());
+///         (e.target.clone(), e.cache_hit, kept)
+///     })
+///     .collect();
+/// assert_eq!(kept, [
+///     ("urn:x".to_string(), false, Some("chain".to_string())),
+///     ("urn:x".to_string(), true, None),
+///     ("urn:x".to_string(), false, Some("leaf".to_string())),
+///     ("urn:now".to_string(), false, None),
+/// ]);
+/// ```
+pub const KEPT_NOTE: &str = "kept";
 
 /// The [`TraceEvent::notes`] key under which the kernel marks a **revalidated** step
 /// (ledger #2534), paired with the deadline the endpoint gave in milliseconds since the
@@ -7784,9 +7853,15 @@ impl Kernel {
                 trace_notes.push((LEAF_VARIES_NOTE.to_string(), leaf_varies.to_string()));
             }
         }
-        // What this answer consulted, and what its resolution entered (ledger #4991).
+        // What this answer consulted, and what its resolution entered (ledger #4991); and,
+        // when the kernel kept it, under which key (ledger #5008): the same event the
+        // shadow's `record` above was given.
         if let (true, true) = (trace.is_some(), self.prefix_shadow.is_some()) {
             trace_notes.extend(prefix_notes(Some(consulted), &scope, entered.as_deref()));
+            if tally.stored {
+                let under = if leaf.is_some() { "leaf" } else { "chain" };
+                trace_notes.push((KEPT_NOTE.to_string(), under.to_string()));
+            }
         }
 
         // Computed (not served from cache) — record after the invocation completes.
@@ -9746,16 +9821,17 @@ fn collected_note(collected: &[String]) -> Option<(String, String)> {
 }
 
 /// The consulted-prefix shadow's notes for one answer's span (ledger #4991): its
-/// [`PREFIX_NOTE`] (`R/length`, or `exact` for `None` and an EXACT answer) and, when the
-/// request's own resolution was walked, its [`ENTERED_NOTE`].
+/// [`PREFIX_NOTE`] (`R/length`, or `exact/length` for `None` and an EXACT answer) and, when
+/// the request's own resolution was walked, its [`ENTERED_NOTE`].
 fn prefix_notes(
     reached: Option<crate::prefix::Reached>,
     scope: &Scope,
     entered: Option<&str>,
 ) -> Vec<(String, String)> {
+    let length = scope.member_count();
     let prefix = match reached {
-        Some(reached) if !reached.exact => format!("{}/{}", reached.r, scope.member_count()),
-        _ => "exact".to_string(),
+        Some(reached) if !reached.exact => format!("{}/{length}", reached.r),
+        _ => format!("exact/{length}"),
     };
     let mut notes = vec![(PREFIX_NOTE.to_string(), prefix)];
     notes.extend(entered.map(|entered| (ENTERED_NOTE.to_string(), entered.to_string())));
