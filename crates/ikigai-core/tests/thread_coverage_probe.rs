@@ -1,7 +1,7 @@
 //! **Probe for `docs/design/thread-coverage.md` (ledger #5077): a composite that declares
 //! its own thread still hangs from every sub-request's threads.**
 //!
-//! Test only; no API is proposed here. `next` stands for the ledger's `urn:iki:ledger:next`:
+//! Test only; no API is proposed here. `next` stands for the ledger's `next`:
 //! it reads a broad `graph` (every write cuts it) and declares a narrow `READINESS` thread of
 //! its own. The ablation: with the declared thread narrow, a cut of the BROAD thread still
 //! drops the cached answer, because `Recorded::record` unions the sub-request's threads in.
