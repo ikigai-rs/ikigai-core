@@ -11,8 +11,7 @@
 //!
 //! So a forwarding endpoint says what it forwards to ([`Endpoint::forwards`]), and the
 //! kernel follows it wherever it describes anything, through ONE helper applied at two
-//! places: [`probe`](crate::select) (which every `entries → Meta → describe` walk uses —
-//! the catalog, `urn:kernel:actions`, `urn:kernel:validate`, [`Kernel::describe`]) and the
+//! places: probes (including the fallible catalog and action walks) and the
 //! `Meta` arm of the issue path. The projection is the target's contract:
 //!
 //! - **id**: the bound name (the rule's logical name, or its template);
@@ -296,6 +295,12 @@ impl Endpoint for Projected {
 
     fn describe(&self) -> Description {
         self.description.clone()
+    }
+
+    fn describe_outcome(&self) -> crate::DescribeOutcome {
+        self.inner
+            .describe_outcome()
+            .map(|_| self.description.clone())
     }
 
     fn forwards(&self) -> Option<Forward> {

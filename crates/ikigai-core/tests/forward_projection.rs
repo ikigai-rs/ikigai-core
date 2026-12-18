@@ -27,7 +27,7 @@ use futures::StreamExt;
 use ikigai_core::{
     ActionQuery, Alias, AliasTable, ArgRef, ArgSpec, AsyncFnEndpoint, Body, BodyIssue, ByteStream,
     Bytes, Capability, Description, DynamicSpace, Endpoint, EndpointSpace, Exact, Fallback,
-    FixedArgument, FnEndpoint, InputSource, Invocation, Iri, Kernel, MetaRenderer, Registry,
+    FixedArgument, FnEndpoint, InputSource, Invocation, Iri, Kernel, Limit, MetaRenderer, Registry,
     ReprType, Representation, Request, Result, Space, TopologyRule, Verb,
 };
 
@@ -360,6 +360,18 @@ fn a_view_onto_nothing_is_described_as_the_forwarder_saying_so() {
     assert_eq!(nowhere.id, "alias-view");
     assert_eq!(nowhere.forward_target, Some(iri("urn:example:missing")));
     assert_eq!(nowhere.forward_verb, None);
+    let catalog = block_on(kernel.issue(
+        Request::new(Verb::Source, iri("urn:kernel:catalog")),
+        &Capability::root(),
+    ))
+    .unwrap();
+    let body = String::from_utf8(catalog.bytes).unwrap();
+    assert!(body.contains("<urn:ikigai:endpoint:alias-view>"), "{body}");
+    let actions = kernel.select_actions(&ActionQuery::default());
+    assert!(
+        actions.iter().any(|m| m.endpoint == "urn:example:nowhere"),
+        "{actions:?}"
+    );
     assert!(
         nowhere
             .summary
@@ -493,4 +505,52 @@ fn forwarder_reports_the_target_source_history_contract() {
             .all(|a| a.verb == Verb::Source || !a.append_only));
     }
     assert!(!meta(&k, "urn:example:shout").action_specs()[0].append_only);
+}
+
+#[test]
+fn absent_and_limited_targets_keep_view_and_named_request_on_both_faces() {
+    let aliases = Alias::new(
+        Arc::new(
+            AliasTable::new()
+                .exact_at_root("urn:test:view", "urn:test:missing")
+                .with_rule(
+                    TopologyRule::named_request("urn:test:named", "urn:limited:target")
+                        .verb(Verb::Source),
+                )
+                .unwrap(),
+        ),
+        Arc::new(Limit::new("urn:limited:")),
+    );
+    let kernel = Kernel::with_meta_renderer(Arc::new(aliases), Arc::new(Renderer));
+    for name in ["urn:test:view", "urn:test:named"] {
+        let description = meta(&kernel, name);
+        assert!(
+            description.summary.contains("resolves to nothing"),
+            "{description:?}"
+        );
+        let actions = block_on(kernel.issue(
+            Request::new(Verb::Source, iri("urn:kernel:actions")),
+            &Capability::root(),
+        ))
+        .unwrap();
+        let actions = String::from_utf8(actions.bytes).unwrap();
+        assert!(actions.contains(name), "{actions}");
+    }
+    let catalog = block_on(kernel.issue(
+        Request::new(Verb::Source, iri("urn:kernel:catalog")),
+        &Capability::root(),
+    ))
+    .unwrap();
+    let catalog = String::from_utf8(catalog.bytes).unwrap();
+    assert!(
+        catalog.contains("<urn:ikigai:endpoint:alias-view>"),
+        "{catalog}"
+    );
+    assert_eq!(
+        catalog
+            .matches("<urn:ikigai:endpoint:alias-view> a ")
+            .count(),
+        2,
+        "{catalog}"
+    );
 }

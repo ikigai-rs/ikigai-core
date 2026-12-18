@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Fallible descriptions for enumerated doors** (ledger #4299).
+  `Space::enumerate` carries listing gaps. `Endpoint::describe_outcome` lets an
+  adapter distinguish a timeout, a confirmed miss, and another failure.
+  Forward both methods when wrapping a space or endpoint. `select_actions_walk`
+  reports completeness. The catalog and action list retry transient failures
+  on the next read. Catalog and action rows now follow the same resolution rules,
+  so some previously listed but unreachable rows disappear.
+
 ## 0.5.19
 
 ### Added

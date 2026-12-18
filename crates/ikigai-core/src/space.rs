@@ -1260,6 +1260,18 @@ impl Space for ChainView {
         }
         enumerable.then_some(entries)
     }
+
+    fn enumerate(&self) -> crate::Enumeration {
+        let mut listing = crate::Enumeration::default();
+        for space in &self.spaces {
+            listing.extend(space.enumerate());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        listing
+            .entries
+            .retain(|entry| seen.insert(entry.pattern.clone()));
+        listing
+    }
 }
 
 impl Chain {
@@ -1706,6 +1718,19 @@ pub trait Space: Send + Sync {
         None
     }
 
+    /// List doors and gaps separately. Override this to report a failed listing
+    /// or to forward an inner space's gaps. The default treats an unavailable
+    /// [`entries`](Self::entries) listing as opaque until the bindings change.
+    fn enumerate(&self) -> crate::Enumeration {
+        match self.entries() {
+            Some(entries) => crate::Enumeration::complete(entries),
+            None => crate::Enumeration::default().with_gap(crate::Gap::new(
+                crate::GapReason::Opaque,
+                self.id().map(|id| id.to_string()),
+            )),
+        }
+    }
+
     /// The identity this space claims for itself, if any. The default is `None`:
     /// a space is anonymous unless it says otherwise (`.named(iri)` on every core
     /// combinator).
@@ -1849,6 +1874,10 @@ impl<S: Space + ?Sized> Space for Arc<S> {
 
     fn entries(&self) -> Option<Vec<SpaceEntry>> {
         (**self).entries()
+    }
+
+    fn enumerate(&self) -> crate::Enumeration {
+        (**self).enumerate()
     }
 
     fn id(&self) -> Option<Iri> {
@@ -2075,6 +2104,10 @@ impl Space for Mount {
         self.inner.entries()
     }
 
+    fn enumerate(&self) -> crate::Enumeration {
+        self.inner.enumerate()
+    }
+
     fn id(&self) -> Option<Iri> {
         self.id.clone()
     }
@@ -2139,6 +2172,14 @@ impl Space for Fallback {
             }
         }
         enumerable.then_some(entries)
+    }
+
+    fn enumerate(&self) -> crate::Enumeration {
+        let mut listing = crate::Enumeration::default();
+        for space in &self.spaces {
+            listing.extend(space.enumerate());
+        }
+        listing
     }
 
     fn id(&self) -> Option<Iri> {
@@ -2642,6 +2683,10 @@ impl Space for Level {
         self.core.inner.entries()
     }
 
+    fn enumerate(&self) -> crate::Enumeration {
+        self.core.inner.enumerate()
+    }
+
     fn id(&self) -> Option<Iri> {
         Some(self.core.name.clone())
     }
@@ -2773,6 +2818,36 @@ mod tests {
         let entries = Fallback::new(vec![a, b]).entries().expect("enumerable");
         let patterns: Vec<&str> = entries.iter().map(|e| e.pattern.as_str()).collect();
         assert_eq!(patterns, ["urn:a", "urn:b"]);
+    }
+
+    #[test]
+    fn chain_listing_keeps_consulted_gaps_and_the_first_binding_only() {
+        let opaque = |name: &str| -> Arc<dyn Space> {
+            Arc::new(
+                Rewrite::new(Arc::new(EndpointSpace::new()), |_| None)
+                    .named(Iri::parse(name).unwrap()),
+            )
+        };
+        let root = opaque("urn:test:root");
+        let scope = Scope::empty()
+            .with(Arc::new(
+                EndpointSpace::new().bind(Exact::new("urn:test:x"), builtins::to_upper()),
+            ))
+            .with(opaque("urn:test:corridor"))
+            .with(Arc::new(
+                EndpointSpace::new().bind(Exact::new("urn:test:x"), builtins::reverse_list()),
+            ));
+        let view = scope.view(None, &root);
+        let listing = view.enumerate();
+        assert_eq!(listing.entries, view.entries().unwrap());
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].endpoint, builtins::reverse_list().name());
+        assert_eq!(listing.gaps.len(), 2);
+        assert_eq!(listing.gaps[0].at.as_deref(), Some("urn:test:corridor"));
+        assert_eq!(listing.gaps[1].at.as_deref(), Some("urn:test:root"));
+        let severed = scope.sever().view(None, &root).enumerate();
+        assert_eq!(severed.gaps, listing.gaps[..1]);
+        assert_eq!(severed.entries, listing.entries);
     }
 
     #[test]

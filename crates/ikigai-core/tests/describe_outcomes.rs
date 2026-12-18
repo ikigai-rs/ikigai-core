@@ -1,8 +1,13 @@
-//! Pins TODAY's behavior that `docs/design/describe-outcomes.md` proposes to change (ledger
-//! #4353). Each test states a gap the design closes; none of them is the desired behavior.
-//! When the implementation lands, these assertions flip, deliberately.
-
+//! Per-entry outcomes, listing gaps, and the aggregate cache bounds they impose.
+use async_trait::async_trait;
+use ikigai_core::{
+    describe_entry_outcome, select_actions_walk, Absence, ActionQuery, Alias, AliasTable, Confine,
+    ContractCaching, DescribeOutcome, Endpoint, EntryOutcome, Enumeration, FailureClass, Gap,
+    GapReason, Invocation, Level, Mount, Persistence, Swappable, Threaded, Unresolved,
+    UnresolvedReason,
+};
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use futures::executor::block_on;
 use ikigai_core::{
@@ -56,11 +61,8 @@ fn text(repr: &Representation) -> String {
     String::from_utf8(repr.bytes.clone()).unwrap()
 }
 
-/// Gap: enumeration completeness is not carried through `Fallback`. One member enumerates,
-/// so the fallback answers `Some`, and the opaque member's door is reachable by resolution
-/// yet absent from both faces, with nothing saying the walk was partial.
 #[test]
-fn an_opaque_member_vanishes_beside_an_enumerable_one() {
+fn an_opaque_member_leaves_a_gap_beside_an_enumerable_one() {
     let opaque = Arc::new(door(
         "urn:opaque:door",
         Description::new("urn:opaque:door").verb(Verb::Source),
@@ -76,6 +78,9 @@ fn an_opaque_member_vanishes_beside_an_enumerable_one() {
         Arc::new(Opaque(opaque)),
     ]);
     assert_eq!(space.entries().map(|e| e.len()), Some(1));
+    let listing = space.enumerate();
+    assert_eq!(listing.entries, space.entries().unwrap());
+    assert_eq!(listing.gaps, [Gap::new(GapReason::Opaque, None)]);
     let kernel = Kernel::with_meta_renderer(Arc::new(space), Arc::new(IdRenderer));
 
     // Reachable: the door answers.
@@ -86,32 +91,26 @@ fn an_opaque_member_vanishes_beside_an_enumerable_one() {
     assert!(catalog.contains("urn:listed:door") && actions.contains("urn:listed:door"));
     assert!(!catalog.contains("urn:opaque:door"));
     assert!(!actions.contains("urn:opaque:door"));
-    // No incompleteness marker of any kind on either face.
-    for face in [&catalog, &actions] {
-        assert!(!face.contains("incomplete") && !face.contains("Incomplete"));
-    }
+    let walk = kernel.select_actions_walk(&ActionQuery::default());
+    assert!(!walk.complete);
+    assert_eq!(walk.caching, ContractCaching::UntilRebind);
 }
 
-/// Gap: a wholly opaque root still yields a manifold, because the kernel walks
-/// `Fallback([kernel operations, root])` and the kernel operations enumerate. The root's
-/// doors are missing and the answer looks complete.
 #[test]
-fn an_opaque_root_leaves_a_manifold_of_kernel_operations_only() {
+fn an_opaque_root_leaves_an_incomplete_walk_even_with_kernel_operations() {
     let opaque = Arc::new(door(
         "urn:opaque:door",
         Description::new("urn:opaque:door").verb(Verb::Source),
     ));
     let kernel = Kernel::with_meta_renderer(Arc::new(Opaque(opaque)), Arc::new(IdRenderer));
     let actions = text(&read(&kernel, "urn:kernel:actions"));
+    assert!(!kernel.select_actions_walk(&ActionQuery::default()).complete);
     assert!(actions.contains("urn:kernel:"));
     assert!(!actions.contains("urn:opaque:door"));
 }
 
-/// Gap: `describe_entry` answers `None` for distinct reasons a caller cannot tell apart: a
-/// pattern that is neither an IRI nor a template, a probe that misses, a limiter hit, and an
-/// identity mismatch on a template probe.
 #[test]
-fn describe_entry_collapses_distinct_reasons_into_none() {
+fn distinct_probe_outcomes_keep_the_legacy_none_projection() {
     let space = Fallback::new(vec![
         Arc::new(Limit::new("urn:limited:")),
         Arc::new(
@@ -134,17 +133,308 @@ fn describe_entry_collapses_distinct_reasons_into_none() {
         SpaceEntry::new("urn:nowhere:door", "nowhere"),
         // A name the limiter carved out.
         SpaceEntry::new("urn:limited:door", "urn:limited:door"),
+        // A template whose probe misses.
+        SpaceEntry::new("urn:missing:{x}", "missing"),
         // A template whose probe lands on a different binding.
         SpaceEntry::new("urn:shared:{y}", "second"),
     ];
-    for entry in &cases {
+    for (entry, expected) in cases.iter().zip([
+        EntryOutcome::Absent(Absence::Malformed, Persistence::UntilRebind),
+        EntryOutcome::Absent(Absence::Unbound, Persistence::UntilRebind),
+        EntryOutcome::Absent(Absence::Limited, Persistence::UntilRebind),
+        EntryOutcome::Absent(Absence::Unbound, Persistence::UntilRebind),
+        EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable)),
+    ]) {
+        assert_eq!(describe_entry_outcome(&space, entry), expected);
         assert_eq!(describe_entry(&space, entry), None, "{}", entry.pattern);
     }
 }
 
-/// Gap: a placeholder standing for a failed metadata fetch is cached until rebind unless
-/// the adapter remembers to mark it volatile. The manifold folds only the contracts' own
-/// caching, so the transient failure is kept as a durable answer.
+/// The in-flight method deliberately advertises a cacheable action. No
+/// enumerating consumer may use it in place of the adapter's actual outcome.
+struct Peer(Arc<Mutex<DescribeOutcome>>);
+
+#[async_trait]
+impl Endpoint for Peer {
+    async fn invoke(&self, _: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        unreachable!()
+    }
+
+    fn name(&self) -> &str {
+        "peer"
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("stand-in").verb(Verb::Source)
+    }
+
+    fn describe_outcome(&self) -> DescribeOutcome {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn a_timeout_expires_both_faces_and_recovery_needs_no_rebind() {
+    let state = Arc::new(Mutex::new(DescribeOutcome::Unresolved(Unresolved::new(
+        UnresolvedReason::Timeout,
+    ))));
+    let peer = EndpointSpace::new()
+        .bind(Exact::new("urn:peer:slow"), Peer(state.clone()))
+        .bind(
+            Exact::new("urn:peer:ready"),
+            door("ready", Description::new("ready").verb(Verb::Source)),
+        );
+    let kernel = Kernel::with_meta_renderer(Arc::new(peer), Arc::new(IdRenderer));
+    for target in ["urn:kernel:actions", "urn:kernel:catalog"] {
+        let answer = read(&kernel, target);
+        assert_eq!(answer.expiry, Expiry::Always);
+        let body = text(&answer);
+        assert!(body.contains("ready"));
+        assert!(!body.contains("stand-in") && !body.contains("urn:peer:slow"));
+    }
+    *state.lock().unwrap() = DescribeOutcome::Described(
+        Description::new("urn:peer:slow")
+            .verb(Verb::Source)
+            .contract_volatile(),
+    );
+    for target in ["urn:kernel:actions", "urn:kernel:catalog"] {
+        assert!(text(&read(&kernel, target)).contains("urn:peer:slow"));
+    }
+    *state.lock().unwrap() = DescribeOutcome::Unresolved(Unresolved::new(
+        UnresolvedReason::Failed(FailureClass::Transient),
+    ));
+    for target in ["urn:kernel:actions", "urn:kernel:catalog"] {
+        let answer = read(&kernel, target);
+        assert_eq!(answer.expiry, Expiry::Always);
+        assert!(!text(&answer).contains("urn:peer:slow"));
+    }
+}
+
+#[test]
+fn a_shadowed_success_cannot_replace_a_failed_binding_or_its_alias() {
+    let state = Arc::new(Mutex::new(DescribeOutcome::Unresolved(Unresolved::new(
+        UnresolvedReason::Timeout,
+    ))));
+    let first = EndpointSpace::new().bind(
+        Exact::new("urn:peer:door"),
+        Confine::new(
+            Iri::parse("urn:test:scope").unwrap(),
+            Arc::new(EndpointSpace::new()),
+            Arc::new(Peer(state.clone())),
+        ),
+    );
+    let second = EndpointSpace::new().bind(
+        Exact::new("urn:peer:door"),
+        door("other", Description::new("other").verb(Verb::Source)),
+    );
+    let alias = Alias::new(
+        Arc::new(AliasTable::new().exact_at_root("urn:test:view", "urn:peer:door")),
+        Arc::new(Fallback::new(vec![
+            Arc::new(Threaded::new(Arc::new(first), "urn:test:thread")),
+            Arc::new(second),
+        ])),
+    );
+    let entries = alias.enumerate().entries;
+    assert_eq!(entries.len(), 3);
+    for entry in &entries {
+        assert_eq!(
+            describe_entry_outcome(&alias, entry),
+            EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Timeout))
+        );
+    }
+    let walk = select_actions_walk(&alias, &ActionQuery::default());
+    assert!(!walk.complete && walk.matches.is_empty());
+    let bound = ContractCaching::MaxAge(std::time::Duration::from_secs(7));
+    *state.lock().unwrap() = DescribeOutcome::Absent(Absence::Unbound, Persistence::For(bound));
+    for entry in &entries {
+        assert_eq!(
+            describe_entry_outcome(&alias, entry),
+            EntryOutcome::Absent(Absence::Unbound, Persistence::For(bound))
+        );
+    }
+    let walk = select_actions_walk(&alias, &ActionQuery::default());
+    assert!(walk.complete && walk.matches.is_empty());
+    assert_eq!(walk.caching, bound);
+    for class in FailureClass::ALL {
+        let reason = UnresolvedReason::Failed(class);
+        *state.lock().unwrap() = DescribeOutcome::Unresolved(Unresolved::new(reason));
+        let walk = select_actions_walk(&alias, &ActionQuery::default());
+        assert!(!walk.complete && walk.matches.is_empty());
+        assert_eq!(
+            reason.persistence(),
+            if class == FailureClass::Permanent {
+                Persistence::UntilRebind
+            } else {
+                Persistence::ThisWalk
+            }
+        );
+    }
+}
+
+struct PartialListing;
+impl Space for PartialListing {
+    fn resolve(&self, _: &Request, _: &Scope) -> Resolution {
+        Resolution::Miss
+    }
+    fn entries(&self) -> Option<Vec<SpaceEntry>> {
+        Some(Vec::new())
+    }
+    fn enumerate(&self) -> Enumeration {
+        Enumeration::default().with_gap(Gap::new(
+            GapReason::Failed(UnresolvedReason::Timeout),
+            Some("private peer".into()),
+        ))
+    }
+}
+
+// An entries-only overlay would turn this fixture into a complete, empty list.
+fn assert_forwards_listing(wrap: impl FnOnce(Arc<dyn Space>) -> Arc<dyn Space>) {
+    let wrapped = wrap(Arc::new(PartialListing));
+    assert_eq!(wrapped.enumerate(), PartialListing.enumerate());
+}
+
+#[test]
+fn overlays_preserve_a_failed_listing_and_its_origin() {
+    assert_forwards_listing(|s| Arc::new(s));
+    assert_forwards_listing(|s| Arc::new(Mount::new("urn:test:", s)));
+    assert_forwards_listing(|s| Arc::new(Level::new(Iri::parse("urn:test:level").unwrap(), s)));
+    assert_forwards_listing(|s| Arc::new(Threaded::new(s, "urn:test:t")));
+    assert_forwards_listing(|s| Arc::new(Swappable::new("example").with_initial(s)));
+    assert_forwards_listing(|s| Arc::new(Alias::new(Arc::new(AliasTable::new()), s)));
+}
+
+#[test]
+fn a_failed_listing_is_a_gap_and_never_a_row_or_a_cached_negative() {
+    let space = Fallback::new(vec![
+        Arc::new(PartialListing),
+        Arc::new(Opaque(Arc::new(door("hidden", Description::new("hidden"))))),
+        Arc::new(Limit::new("urn:limited:")),
+    ]);
+    let listing = space.enumerate();
+    assert!(listing.entries.is_empty());
+    assert_eq!(listing.gaps.len(), 2);
+    assert_eq!(listing.gaps[0].persistence(), Persistence::ThisWalk);
+    assert_eq!(listing.gaps[1].reason, GapReason::Opaque);
+    let kernel = Kernel::with_meta_renderer(Arc::new(space), Arc::new(IdRenderer));
+    assert!(!kernel.select_actions_walk(&ActionQuery::default()).complete);
+    for target in ["urn:kernel:actions", "urn:kernel:catalog"] {
+        let answer = read(&kernel, target);
+        assert_eq!(answer.expiry, Expiry::Always);
+        assert!(!text(&answer).contains("private peer"));
+    }
+}
+
+#[test]
+fn a_template_failure_without_an_identity_witness_is_unprobeable() {
+    let state = Arc::new(Mutex::new(DescribeOutcome::Unresolved(Unresolved::new(
+        UnresolvedReason::Timeout,
+    ))));
+    let space = EndpointSpace::new().bind(
+        UriTemplate::parse("urn:test:{id}").unwrap(),
+        Peer(state.clone()),
+    );
+    let entry = SpaceEntry::new("urn:test:{id}", "remote-id");
+    assert_eq!(
+        describe_entry_outcome(&space, &entry),
+        EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable))
+    );
+    let walk = select_actions_walk(&space, &ActionQuery::default());
+    assert!(!walk.complete);
+    assert_eq!(walk.caching, ContractCaching::Volatile);
+    *state.lock().unwrap() = DescribeOutcome::Described(Description::new("remote-id"));
+    let row = describe_entry(&space, &entry).unwrap();
+    assert_eq!(row.template_vars, Some(vec!["id".to_owned()]));
+}
+
+#[test]
+fn root_rules_remain_listed_over_an_opaque_space_without_inventing_prefix_rows() {
+    let space = Alias::new(
+        Arc::new(
+            AliasTable::new()
+                .exact_at_root("urn:test:view", "urn:opaque:door")
+                .prefix_at_root("urn:test:family:", "urn:opaque:"),
+        ),
+        Arc::new(Opaque(Arc::new(door(
+            "hidden",
+            Description::new("hidden").verb(Verb::Source),
+        )))),
+    );
+    assert!(space.entries().is_none());
+    let listing = space.enumerate();
+    assert_eq!(listing.gaps, [Gap::new(GapReason::Opaque, None)]);
+    assert_eq!(
+        listing.entries,
+        [SpaceEntry::new("urn:test:view", "alias-view")]
+    );
+    let walk = select_actions_walk(&space, &ActionQuery::default());
+    assert!(!walk.complete);
+    assert!(walk.matches.iter().any(|m| m.endpoint == "urn:test:view"));
+}
+
+#[test]
+fn an_unresolved_row_neither_collides_with_a_contract_nor_bypasses_its_scope() {
+    let peer = Peer(Arc::new(Mutex::new(DescribeOutcome::Unresolved(
+        Unresolved::new(UnresolvedReason::Timeout),
+    ))));
+    let space = EndpointSpace::new()
+        .bind(Exact::new("urn:peer:private"), peer)
+        .bind(
+            Exact::new("urn:peer:restricted"),
+            door(
+                "stand-in",
+                Description::new("stand-in")
+                    .verb(Verb::Source)
+                    .requires("urn:cap:test:restricted"),
+            ),
+        );
+    let kernel = Kernel::with_meta_renderer(Arc::new(space), Arc::new(IdRenderer));
+    let catalog = text(&read(&kernel, "urn:kernel:catalog"));
+    assert_eq!(
+        catalog.lines().filter(|line| *line == "stand-in").count(),
+        1
+    );
+    assert!(!catalog.contains("urn:ikigai:endpoint:stand-in"));
+    let capability = Capability::scoped(["urn:cap:test:other"]);
+    let walk = kernel.select_actions_walk(&ActionQuery {
+        capability: Some(&capability),
+        ..Default::default()
+    });
+    assert!(!walk.complete);
+    assert!(!walk
+        .matches
+        .iter()
+        .any(|m| m.endpoint.starts_with("urn:peer:")));
+    let turtle = block_on(
+        kernel.issue(
+            Request::new(Verb::Source, Iri::parse("urn:kernel:actions").unwrap())
+                .with_arg("as", ikigai_core::ArgRef::Inline(b"text/turtle".to_vec())),
+            &capability,
+        ),
+    )
+    .unwrap();
+    assert_eq!(turtle.expiry, Expiry::Always);
+    assert!(!text(&turtle).contains("urn:peer:"));
+}
+
+#[test]
+fn conformance_helper_detects_entries_only_overlay() {
+    struct EntriesOnly(Arc<dyn Space>);
+    impl Space for EntriesOnly {
+        fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+            self.0.resolve(request, scope)
+        }
+        fn entries(&self) -> Option<Vec<SpaceEntry>> {
+            self.0.entries()
+        }
+    }
+    let failure = std::panic::catch_unwind(|| {
+        ikigai_core::assert_enumerate_forwarded(|inner| Arc::new(EntriesOnly(inner)));
+    });
+    assert!(failure.is_err());
+    ikigai_core::assert_enumerate_forwarded(|inner| {
+        Arc::new(Threaded::new(inner, "urn:test:thread"))
+    });
+}
 #[test]
 fn a_placeholder_not_marked_volatile_makes_the_manifold_cacheable_until_rebind() {
     let build = |placeholder: Description| {
@@ -168,4 +458,32 @@ fn a_placeholder_not_marked_volatile_makes_the_manifold_cacheable_until_rebind()
         assert_eq!(read(&forgot, target).expiry, Expiry::Never, "{target}");
         assert_eq!(read(&marked, target).expiry, Expiry::Always, "{target}");
     }
+}
+
+#[test]
+fn a_transient_reason_cannot_be_given_a_durable_cache_bound() {
+    let mut failure = Unresolved::new(UnresolvedReason::Timeout);
+    failure.persistence = Persistence::UntilRebind;
+    let peer = Peer(Arc::new(Mutex::new(DescribeOutcome::Unresolved(failure))));
+    let space = EndpointSpace::new().bind(Exact::new("urn:peer:slow"), peer);
+    assert_eq!(
+        select_actions_walk(&space, &ActionQuery::default()).caching,
+        ContractCaching::Volatile
+    );
+
+    struct BadGap;
+    impl Space for BadGap {
+        fn resolve(&self, _: &Request, _: &Scope) -> Resolution {
+            Resolution::Miss
+        }
+        fn enumerate(&self) -> Enumeration {
+            let mut gap = Gap::new(GapReason::Failed(UnresolvedReason::Timeout), None);
+            gap.persistence = Persistence::UntilRebind;
+            Enumeration::default().with_gap(gap)
+        }
+    }
+    assert_eq!(
+        select_actions_walk(&BadGap, &ActionQuery::default()).caching,
+        ContractCaching::Volatile
+    );
 }
