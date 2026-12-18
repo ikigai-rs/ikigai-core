@@ -42,8 +42,12 @@ composite declares stands in for it.
   use it.
 - **Recommendation (§6).** Do not add coverage to core as a general API now. For ledger #5038,
   use a store-side derived thread over a predicate-restricted projection (option B). It needs
-  no core change, and it is sound by construction, not by promise. For core, the sound general
-  answer is early cutoff on a cut (option C, ledger #613), which needs no promise at all. Keep
+  no core change, and it is sound by construction, not by promise. For core, the general answer,
+  for inherited edges, is early cutoff on a cut (option C, ledger #613), which needs no promise
+  at all. It reverses `docs/design/composite-revalidation.md`'s 'a cut always invalidates at
+  once' (ledger #2274) and changes R4.1's edge half, so adopting it is a design decision for the
+  hub. It applies only to cut edges inherited from re-issuable reads; a cut of a declared golden
+  thread or of the entry's own target recomputes (section 3.3). Keep
   coverage (option A) in reserve, specified in §3.1 with its gate, and build it only behind a
   shadow stage that measures first.
 - **Ledger #5040 is complementary (§7).** Coalescing shares one cold computation among
@@ -129,7 +133,8 @@ Each of these cuts `GRAPH` today and the union carries the cut to `next`. Under 
 must also cut K, after its covered cuts, or prove the change is not a readiness change. When the
 covered cut is made by ikigai-store's `announce_graph_write` sub-request, or by the kernel's own
 write-cut, the writer's K cut must come after that call returns, not before and not inside a
-step the store runs ahead of it.
+step the store runs ahead of it. The store calls `announce_graph_write` twice per write, before
+and after the commit; the K cut comes after the POST-commit call returns.
 
 ### 2.2 The cut-order hazard
 
@@ -154,7 +159,9 @@ What closes it is the order, and the order is the writer's:
    holds K at the old generation. The K cut drops it. A recomputation after K moved sees the new
    state, because the covered cuts already evicted the old graph answer. When a covered cut is
    ikigai-store's `announce_graph_write` or the kernel's own write-cut, that is a step the store
-   or kernel runs inside the write. The covering cut has to come after it returns. A store that
+   or kernel runs inside the write. The covering cut has to come after it returns; for the
+   store, which calls `announce_graph_write` before and after the commit, that is after the
+   POST-commit call returns. A store that
    cuts a covering thread of its own (option B) cuts it after `announce_graph_write`, for the same
    reason.
 2. **Optionally, a kernel remedy.** An ordered multi-name cut, `cut_ordered([covered…, covering])`,
@@ -403,7 +410,10 @@ same win without that trust:
 2. **For core, option C (early cutoff on a cut, ledger #613).** This is the general answer for
    composites whose inputs change often and whose answers rarely do. It needs no claim. Its
    design starts from `docs/design/composite-revalidation.md`, extended from an expired entry to
-   a cut one.
+   a cut one. It reverses `docs/design/composite-revalidation.md`'s 'a cut always invalidates at
+   once' (ledger #2274) and changes R4.1's edge half, so adopting it is a design decision for the
+   hub. It applies only to cut edges inherited from re-issuable reads; a cut of a declared golden
+   thread or of the entry's own target recomputes (section 3.3).
 
 **If the hub wants A anyway** (for example, because B does not fit the store, or ranking reads
 outside any predicate set), build it as §3.1 specifies. Use the host-built table (grant-shaped, never a
