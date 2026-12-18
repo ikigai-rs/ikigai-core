@@ -1,8 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.5.19
 
 ### Added
+
+- **Fitted-only action selection** (ledger #4808). Pass `match=fitted` to
+  `urn:kernel:actions` with at least one class in `types` to omit actions
+  that take no inputs, on both the plain-text and Turtle faces. In Rust,
+  set `ActionQuery::fitted_only`; with no present classes it returns no
+  matches. The default keeps the existing selection behavior. Nothing is
+  persisted or needs migration. When an older kernel's engine routes
+  `match=fitted`, it refuses with its ordinary “declares no argument” message.
 
 - **Wait for a change instead of polling: listener resources** (ledger #4112, design note
   `docs/design/events-and-resources.md` sections 8.3 and 9.1). `sink urn:kernel:listener
@@ -176,14 +184,6 @@
 ## 0.5.11
 
 ### Added
-
-- **Fitted-only action selection** (ledger #4808). Pass `match=fitted` to
-  `urn:kernel:actions` with at least one class in `types` to omit actions
-  that take no inputs, on both the plain-text and Turtle faces. In Rust,
-  set `ActionQuery::fitted_only`; with no present classes it returns no
-  matches. The default keeps the existing selection behavior. Nothing is
-  persisted or needs migration. When an older kernel's engine routes
-  `match=fitted`, it refuses with its ordinary “declares no argument” message.
 
 - **An opt-in leaf key: an answer computed without a sub-request is shared across scopes and
   survives a route cut** (ledger #4844, design `docs/design/leaf-cache-across-arrangements.md`).
