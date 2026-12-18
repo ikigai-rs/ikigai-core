@@ -381,6 +381,10 @@ inner members and differing behind the member that answers. If a host's corridor
 
 ## A notebook-shaped workload
 
+In this synthetic run, 420 composite candidates could share after cuts, even with the leaf
+key on. The shadow reports 636/968 with the leaf key off and 497/829 with it on, but
+those totals also include leaf candidates and stale records, as broken down below.
+
 The public `ikigai-notebook` design puts each notebook's corpus in a corridor and each
 person's workspaces, trail and private overlay in a person space. The person space is a
 view under the viewer's authority, not an authority grant; a corridor only clamps. A
@@ -393,8 +397,11 @@ restriction on the person space, including names absent from the corpus: orderin
 not a security boundary. Host-injected corridors can stand in for host-sealed names, so
 sealing alone does not constrain an untrusted injected person space either.
 
-The notebook would use `Scope::empty().with(person).with(corpus)` for these independent
-reasons. Put the notebook's sealed verdicts, source declarations, citation check, node kinds
+For these independent reasons, this spike recommends that the notebook put the corpus
+ahead of the person. The example builds named corridors with
+`Scope::empty().with_named(person_id, person).with_named(corpus_id, corpus)`; an
+anonymous corridor created with `with` on a space that claims no id never shares. This
+spike recommends placing sealed verdicts, source declarations, citation check, node kinds
 and roots in the corpus corridor, ahead of the person, rather than in a level behind it.
 The host must control that corridor and its bindings, enforce the person namespace and
 ensure a missing sealed name cannot fall through to the person. A page cannot widen a
@@ -402,7 +409,7 @@ source's reads. Visibility selects the named graph for a note; the store must ne
 a graph name the caller lacks authority to read. The synthetic example measures the order;
 it does not implement or validate these security controls.
 
-Grant the caller a role's graph-read scopes (reader, editor, or the named anonymous role),
+This spike recommends granting the caller a role's graph-read scopes (reader, editor, or the named anonymous role),
 and carry identity in the host-selected person corridor. This keeps grant lists bounded by
 roles and allows revoking a person's session or role assignment without changing every other
 person's capability; audit records still need the authenticated person and role, not merely
@@ -417,7 +424,8 @@ person's overlay by possessing the role.
 passes. The page reads a passage; the entity reads a neighborhood which reads the passage.
 The other two views also read the current person's trail. A corpus edit cuts the passage's
 thread between passes. All requests use the same reader capability and live clock, and the
-host grants switch is tested both ways. The role is a synthetic scope, not a real store
+host grants switch is set both ways. No chain is confined and no endpoint uses its grant,
+so the grants-on case cannot differ here. The role is a synthetic scope, not a real store
 authorization check. Each composition performs 100 BLAKE3 rounds as synthetic compute;
 this is not a measurement of notebook rendering or graph queries.
 
@@ -428,14 +436,18 @@ leaf true, grants false: prefix shadow  kept 829, exact 0, would share 497; cons
 leaf true, grants true: prefix shadow  kept 829, exact 0, would share 497; consulted 1157 of 2487 chain members; 50 whole keys, 28 prefix keys; untracked 0
 ```
 
-The ratios are 636/968 (65.7%) and, with the leaf key, 497/829 (60.0%), regardless
-of the grants switch in this open-chain workload. They count nested kept answers and leaf
-answers as well as composites. The shadow remembers keys across cuts, so its count can
-include a first recomputation after an edit for which a serving cache would have no valid
-entry. It is not the number of hits a serving implementation would produce.
+The shadow's 636/968 (65.7%) with the leaf key off breaks down into 420 composite
+candidates (page, entity and neighborhood: three kinds × seven later people × 20 passes),
+140 passage leaf candidates, and 76 stale records (four kinds × person 0 × 19 cuts). The
+leaf key already covers the passage. With the leaf key on, 497/829 (60.0%) breaks down
+into the same 420 composites, one passage leaf and 76 stale records. The remaining passage
+is the first after the first cut; later passages hit the leaf cache before the shadow records
+them. The shadow remembers keys across cuts, so a serving cache could not serve the 76
+first recomputations after edits. These are shadow counts, not measured serving hits.
 
-For a conservative estimate, after each edit count only the seven later persons' pure page
-and entity views: 140 of each over the 20 passes. The first person recomputes each after a
+For a conservative estimate, count only the seven later persons' pure page and entity
+views: 140 of each over the 20 passes. These candidates are counted by the example's loop
+(`p > 0 && i < 2`), not read from the shadow. The first person recomputes each after a
 cut. The example times each composition's own work after its subrequests finish; the mean
 page and entity times were respectively 5.56 and 5.48 µs (leaf off, grants off), 4.97 and
 4.94 µs (off, on), 4.92 and 4.93 µs (on, off), and 4.90 and 4.91 µs (on, on). The
@@ -443,20 +455,25 @@ estimated exclusive compute avoided is respectively 1546.0, 1387.7, 1379.1 and 1
 The neighborhood averaged 4.90–5.56 µs per computation, but adding its potential savings
 to the top-level estimate would require modeling which nested lookups a serving cache
 actually avoids. The estimate excludes subrequest and lookup costs; it is not a measured
-end-to-end speedup. The synthetic work is deliberately substantial, and timings vary.
+end-to-end speedup. The work is synthetic and timings vary.
+
+An order-of-magnitude stage-2 comparison is an estimate, not a measurement. As an
+illustration, suppose each kept answer triggers a lookup and only valid shadow candidates
+hit: with leaf off, 968 − 420 − 140 = 408 misses; with it on, 829 − 420 − 1 = 408
+misses. Assume one marker read and up to `k = 3` probes per miss, each probe requiring a
+prefix hash and table lookup, and assume 0.1–1 µs for each marker read or probe. That
+illustrative range is roughly 408 × (0.2–4) µs, or 82–1632 µs, against the roughly
+1374–1546 µs of top-level composite compute above. These per-operation costs and the
+miss counts are assumptions, not measured stage-2 costs; actual serving changes the lookup
+stream, `k`, and the leaf-key interaction. The shadow's approximately 450 ns per stored
+answer is its own overhead, not a measurement of a stage-2 miss.
 
 Pure pages, entities and neighborhoods have a corpus-only consulted closure and can share;
 the trail-bearing page and entity reach the varying person corridor and cannot. The leaf
 key already shares the passage and changes the counts, but the pure composites still have
 sharing opportunities. Different person-specific capability fingerprints or pinned instants
 would prevent sharing even for a pure composition; this run does not measure those variants.
-A stage-2 miss would pay a marker read plus up to `k` prefix probes. Its cost is not yet
-measured; the roughly 450 ns per stored answer above is the shadow's measurement cost, not
-an estimate of that miss. The roughly 5 µs synthetic exclusive compute per candidate is
-large enough to motivate a real measurement, but cannot establish a net win against costs
-on all misses.
-
-Recommendation for #4986: **keep deferring** serving until an actual notebook workload
+Recommendation for ledger #4986: **keep deferring** serving until an actual notebook workload
 measures composite cost, invalidation, role distribution, pinned instants, and stage-2 miss
 cost. This spike establishes a plausible shape, including with the leaf key enabled, but
 neither builds the host nor measures a serving implementation.
