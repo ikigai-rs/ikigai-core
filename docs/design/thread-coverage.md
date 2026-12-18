@@ -32,10 +32,14 @@ composite declares stands in for it.
   covered state that could change the composite's answer is followed by a cut of the covering
   thread. A wrong promise serves stale answers silently. A test can only sample for it, with an
   oracle that recomputes the answer and compares (§5).
-- **There is a hazard in cut order, beyond the promise.** If a writer cuts the covering thread
-  before the covered thread, a recomputation in between can read the covered sub-request's old
-  cached answer and store it under the new covering generation. The fix is to keep covered
-  threads in R4.2's in-flight check but out of the stored edges (§2.2).
+- **There is a hazard in cut order, and the kernel cannot close it for the writer.** Cut the
+  covering thread before a covered one, and a recomputation in between reads the covered
+  sub-request's old cached answer and stores it under the new covering generation. R4.2's check
+  (`cut_since`) sees only cuts between a request's snapshot and its store. A cut of the covered
+  thread that lands after the store is not seen, even if it were kept as a race-only edge
+  (§2.2). So the order is part of O-Cov, on the writer: every covered cut first, the covering cut
+  last. A kernel-side remedy (an atomic ordered cut) is optional and still needs the writers to
+  use it.
 - **Recommendation (§6).** Do not add coverage to core as a general API now. For ledger #5038,
   use a store-side derived thread over a predicate-restricted projection (option B). It needs
   no core change, and it is sound by construction, not by promise. For core, the sound general
@@ -57,7 +61,7 @@ composite declares stands in for it.
 | Record a failure with a stated expiry | `endpoint.rs:826-833` | Unions the failure's carried threads (R4.5). |
 | Record a miss | `endpoint.rs:858` (`record_miss`) | Adds the missing name and the carried threads (R4.5). |
 | A golden thread the endpoint declares | `endpoint.rs:2573` (`Invocation::depends_on`) and `Representation::depends_on` (`repr.rs:662`) | Adds a name. Nothing removes one. |
-| Issue | `endpoint.rs:2082` (`Invocation::issue`), record at `endpoint.rs:2268` | Every `source`, `issue_attenuated` and `issue_granted` call comes through here. |
+| Issue | `endpoint.rs:2082` (`Invocation::issue`), record at `endpoint.rs:2268` (inside `issue_under_traced`) | Every `source` call comes through here. `issue_attenuated` and `issue_granted` do not: they enter `issue_under` (`endpoint.rs:2228`) and `issue_under_traced` (`endpoint.rs:2239`), and `Invocation::issue` itself is a call to `issue_under`. The record is in `issue_under_traced`, so all three share it. |
 | Issue a body | `endpoint.rs:2283` (`issue_body`), record at `endpoint.rs:2310` | The same rule for a streamed answer. |
 | Fan out | `endpoint.rs:2718` (`fan_out`), sequential fallback at `endpoint.rs:2723`, spawned branches recorded at `endpoint.rs:2781` | The same rule for each branch. |
 | A sync scope | `endpoint.rs:2811` (`scope_sync`), each call served by `self.issue` at `endpoint.rs:2831` | The same rule, through `SyncIssuer::issue` (`endpoint.rs:3187`). |
@@ -89,7 +93,7 @@ depend on more (declare a golden thread), never on less.
   `scope_sync`, `next`'s answer carries `GRAPH` beside `READINESS`. A comment, which cuts
   `GRAPH` and cannot change `next`'s answer, drops the cached `next`. `next` runs again and
   computes the same bytes.
-- `every_comment_costs_a_cold_next`: ten comments, eleven runs. This is the cliff #5038
+- `every_comment_costs_a_cold_next`: ten comments, eleven runs. This is the cliff ledger #5038
   measured, in small.
 - `a_covered_read_survives_comments_and_a_missed_readiness_cut_serves_stale`: what coverage
   would do, simulated with no new API by a `next` that reads the graph outside the kernel. Its
@@ -113,8 +117,7 @@ some cut of K follows the change, and comes no earlier than the cut of the membe
 the change makes.
 
 The first half is the promise: the writer classifies the change correctly. The second half is
-the order (§2.2). The kernel can check neither half. It cannot know which changes can change
-C's answer without running C.
+the order (§2.2), and it is also the writer's. The kernel can check neither half.
 
 O-Cov has to hold for every writer of the state, not only the ones the composite's owner wrote:
 
@@ -123,30 +126,45 @@ O-Cov has to hold for every writer of the state, not only the ones the composite
 - a watcher that cuts `GRAPH` for an edit made outside the kernel.
 
 Each of these cuts `GRAPH` today and the union carries the cut to `next`. Under coverage, each
-must also cut K or prove the change is not a readiness change.
+must also cut K, after its covered cuts, or prove the change is not a readiness change. When the
+covered cut is made by ikigai-store's `announce_graph_write` sub-request, or by the kernel's own
+write-cut, the writer's K cut must come after that call returns, not before and not inside a
+step the store runs ahead of it.
 
 ### 2.2 The cut-order hazard
 
 Take a readiness writer that changes the state, cuts K, and then cuts `GRAPH`. Between the two
 cuts, a read of `next` misses (K moved), recomputes, and sources the graph. The graph's cached
-answer is still current, because `GRAPH` has not been cut yet, so `next` reads the old state.
-Its result depends on {K at the new generation} and nothing else, so R4.2's check sees no cut
-after the snapshot and stores it. The stale answer is now served until the next readiness
-write.
+answer is still current, because `GRAPH` has not been cut yet, so `next` reads the old state. Its
+result holds {K at the new generation} and nothing else, and R4.2's check, which looks at cuts
+between the request's snapshot and its store (`cache.rs:3400`), sees none: the request
+snapshotted after the K cut, and the `GRAPH` cut has not happened. It stores. Then the `GRAPH`
+cut lands. The entry holds only K, so nothing drops it, and it is stale until the next K cut.
 
-Two ways to close it:
+**Race-only edges do not close this.** One might keep D(R) in the set `cut_since` checks, without
+storing it as edges. In the scenario above, the `GRAPH` cut comes after the store, so the check
+never sees it. Race-only edges narrow the window, by declining a store when the covered cut lands
+before the store but after the snapshot. They cannot shut it, because the late cut can always
+land after the store. They are not part of the proposal.
 
-1. **Order the writer:** cut covered threads first, the covering thread last. The kernel has no
-   multi-name cut (`kernel.rs:7989`), so this rests on every writer.
-2. **Race-only edges (preferred):** a covered read still adds D(R) to the set R4.2's `cut_since`
-   checks for this store (`cache.rs:3400`), but D(R) is not stored as edges. Then, in the
-   scenario above, the `GRAPH` cut lands after `next`'s snapshot and the store is declined. The
-   in-flight answer is returned and not stored, exactly as for any raced store. A comment that
-   lands while `next` is computing declines one store. That is the price, and it is the same
-   price #5040 analyzes.
+What closes it is the order, and the order is the writer's:
 
-With race-only edges, the second half of O-Cov is discharged by the kernel. Only the promise is
-left to the owner.
+1. **O-Cov's ordering half, on the writer:** change the state, cut every covered thread, then cut
+   K. Then any recomputation that reads the old graph was triggered before K moved, and its entry
+   holds K at the old generation. The K cut drops it. A recomputation after K moved sees the new
+   state, because the covered cuts already evicted the old graph answer. When a covered cut is
+   ikigai-store's `announce_graph_write` or the kernel's own write-cut, that is a step the store
+   or kernel runs inside the write. The covering cut has to come after it returns. A store that
+   cuts a covering thread of its own (option B) cuts it after `announce_graph_write`, for the same
+   reason.
+2. **Optionally, a kernel remedy.** An ordered multi-name cut, `cut_ordered([covered…, covering])`,
+   that moves all the generations in one step under the cache's lock, so no snapshot falls
+   between them. Or a deferral: the kernel holds a covering cut until the write's covered cuts
+   are done. Either helps only the writers that use it. A writer that cuts through `Kernel::cut`
+   (`kernel.rs:7989`) one name at a time is still on the order. Neither is specified here.
+
+The kernel does not discharge the order. It is an obligation on every writer, tested by §5's
+order test, and conditional soundness (§4) names it.
 
 ### 2.3 What else coverage must handle
 
@@ -173,8 +191,7 @@ is gated, and how a test would catch a wrong claim.
 
 ```rust
 // In an endpoint: issue R, covered by the golden thread `covering`, which this
-// invocation must also declare. Recorded as `issue` records, minus R's dependency set,
-// which joins only the race check (§2.2).
+// invocation must also declare. Recorded as `issue` records, minus R's dependency set.
 inv.issue_covered(request, &covering).await
 ```
 
@@ -204,12 +221,20 @@ refusal is today's behavior, never a stale answer.**
   priority parsed from the body, and a body edit is classified "not readiness".
 - **Who is trusted:** the composite's owner, for every writer of the covered state, including
   writers it does not control.
-- **Gate:** a kernel-held registry the host builds, matched on canonical names. Not a
-  capability: a capability travels with the request and partitions the cache by caller, and
-  coverage is a property of the endpoint's code, the same for every caller. Endpoint ownership
-  alone is not enough either: a module bound at `next` could claim to cover anything it reads,
-  including state another module owns. The registry makes the host the one that says this
-  module may stand in for that state.
+- **Gate:** a host-built, kernel-held table matched on canonical names. This is
+  capability-shaped, and the kernel already has one shape of it: host-delegated binding grants
+  (`Kernel::with_grants`, `kernel.rs:2980`; `Invocation::issue_granted`, `endpoint.rs:2182`).
+  They are built by the host with its root capability, keyed on the binding's canonical target,
+  and not carried by the request, so they do not partition the composite's cache by caller. A
+  coverage entry can be built the same way, and may live beside the grants. What it must not be
+  is a capability the caller presents: that is part of the cache key (`capability_key`), so
+  coverage would split the composite's entries per caller, and coverage is a property of the
+  endpoint's code, the same for every caller. A bare grant does not carry what coverage needs
+  (the covering thread and the covered template), which is why §3.1 sketches a registry of
+  `Coverage` entries, delegated by the host as grants are. Endpoint ownership alone is not
+  enough: a module bound at `next` could claim to cover anything it reads, including state
+  another module owns. The host-held table is what lets the host say that this module may stand
+  in for that state.
 - **How a test catches a wrong claim:** the oracle of §5, run over writes from every writer the
   host knows. It catches what it samples and nothing more.
 
@@ -254,13 +279,26 @@ the kernel keeps it, re-issues its recorded reads (the projection, which recompu
 `GRAPH` was cut), and compares each answer's `content_id()`. If every read is unchanged, the
 ranking is served under the new generations without running.
 
-- **What can go stale:** nothing. The kernel compares what was read. It does not trust a claim.
+- **What this changes.** It reverses `docs/design/composite-revalidation.md`'s "A cut always
+  invalidates at once" (lines 158-163, ledger #2274). It also changes R4.1's edge half: an entry
+  with a cut edge may be re-pinned, which R4.1 forbids today. The revalidation design argues only
+  the deadline half, for an entry whose `At` deadline has passed.
+- **Restriction.** Early cutoff applies only to cut edges inherited from re-issuable recorded
+  reads (sub-requests the kernel can issue again and compare). A cut of a golden thread the entry
+  declares, or of its own target thread (R4.4), must recompute: re-issuing reads cannot see that
+  state, so equal read bytes prove nothing about it. A `next` that declares `READINESS` and also
+  reads the graph by `issue` is covered by the rule: a `GRAPH` cut is a re-issuable edge, a
+  `READINESS` cut recomputes.
+- **What can go stale:** nothing, for a composite whose answer is a function of its recorded
+  re-issuable reads and its declared threads. The kernel compares what was read. It does not
+  trust a claim. For a cut of a declared or target thread, it does not re-pin.
 - **Who is trusted:** nobody new.
 - **Gate:** none needed. It would be a kernel switch, off by default, as the revalidation design
   proposes.
 - **How a test catches a wrong claim:** there is no claim to be wrong. The tests are the
   revalidation design's: a changed read recomputes, an unchanged one does not, and a cut during
-  the round declines the store.
+  the round declines the store. Added: a cut of a declared thread recomputes even when every read
+  is unchanged.
 - **Cost:** the projection runs on every write, comments included. That is cheap only if the
   projection is cheap. Without early cutoff, the split alone buys nothing: the ranking still
   reads the projection, which reads the graph, and the union carries `GRAPH` up.
@@ -270,8 +308,8 @@ ranking is served under the new generations without running.
 The ledger keeps `next` cold on most writes, and makes the cold path cheaper. One way is a
 ledger-owned readiness index, kept by the ledger's writers and read by a leaf that declares the
 readiness thread. That is option A's trust (every writer of readiness must maintain the index)
-moved into ledger state, plus a second source of truth that can drift from the graph. Ledger
-#5040's coalescing (§7) shares one cold computation among concurrent callers.
+moved into ledger state, plus a second source of truth that can drift from the graph. Ledger #5040's
+coalescing (§7) shares one cold computation among concurrent callers.
 
 - **What can go stale:** nothing in core. With the index, whatever drifts between the index and
   the graph.
@@ -284,16 +322,17 @@ moved into ledger state, plus a second source of truth that can drift from the g
 
 | Option | Core change | What can go stale | Trusted | Gate | A wrong claim is caught by |
 |---|---|---|---|---|---|
-| A: covered read | New API, registry, race-only edges | C and everything above it, on any unclassified write | The composite's owner, for every writer | Kernel-held registry, built by the host | Sampling oracle (§5) |
+| A: covered read | New API, host-built table | C and everything above it, on any unclassified write, or a covering cut made before a covered one | The composite's owner, for every writer, for the order too | Host-built table matched on canonical names (grant-shaped) | Sampling oracle and order test (§5) |
 | B: store-derived thread | None | Nothing, unless the store's delta test is wrong | The store, as today | Ownership of a leaf | Property test on deltas, in the store |
-| C: split plus early cutoff | Early cutoff on a cut (#613) | Nothing | Nobody new | A kernel switch | No claim to catch |
+| C: split plus early cutoff | Early cutoff on a cut (ledger #613); reverses "a cut always invalidates at once" | Nothing for re-issuable reads; declared and target-thread cuts always recompute | Nobody new | A kernel switch | No claim to catch |
 | D: leave core | None | Nothing (an index can drift) | Nobody new (an index: the ledger) | None | Rebuild-and-compare, for an index |
 
 ## 4. How coverage fits the formal account
 
 The statements that change are in `docs/formalism/README.md` §4. B and D change none of them.
-C adds a revalidation step that the composite-revalidation design already argues against R4.1.
-A changes these:
+C changes R4.1's edge half and reverses "a cut always invalidates at once" for cut edges inherited
+from re-issuable reads (§3.3). The revalidation design argues only R4.1's deadline half. A changes
+these:
 
 **R4.1 (validity), the sentence on threads.** Today: "Threads are the representation's declared
 threads, plus … those inherited from every sub-request it resolved, failed ones included
@@ -305,15 +344,15 @@ by the host (§3.1)** …".
 over the uncovered sub-requests, plus the covering threads. "Cutting any member invalidates the
 team" then holds for the members of the set, not for every name the team read.
 
-**R4.2 (the cut order).** Unchanged in statement, but its premise widens. The check runs over the
-stored set **plus every covered sub-request's set** (race-only edges, §2.2). The theorem's
-conclusion still holds for the stored edges. The race-only edges are what make O-Cov's ordering
-half the kernel's job.
+**R4.2 (the cut order).** Unchanged. Its check covers cuts between a request's snapshot and its
+store, over the stored set, and that is all it can say. It does not discharge the order of a
+writer's cuts (§2.2): a covered cut after the store is outside it, whether or not the covered
+thread is kept as a race-only edge. O-Cov's ordering half is on the writer.
 
 **Dependency soundness becomes conditional.** Today it is unconditional: "a cached answer is
 never served after a cut to anything it read." Under A it reads: "a cached answer is never served
 after a cut to anything it read, **except a covered read, for which it is never served after a
-cut of the covering thread; it is sound if the covering endpoint discharges O-Cov**." This is the
+cut of the covering thread; it is sound if the covering endpoint and every writer of the covered state discharge O-Cov, order included**." This is the
 same shape as R3.2's conditional key completeness. §9's register would gain one entry:
 "conditional on O-Cov, per registered coverage".
 
@@ -333,9 +372,16 @@ comparison catches it.
    uncached kernel or by calling the ranking function directly. Any difference is a wrong
    claim. The last test in the probe is this oracle in small. It samples: a writer the
    generator never draws is never checked.
-2. **The cut-order test (A).** Hold `next` inside its invocation, cut K, let it read the graph,
-   cut `GRAPH`, release it, and assert that the store was declined. It is the pattern of
-   `kernel::tests::a_cut_during_an_in_flight_invocation_is_not_consumed_by_the_entry_it_invalidates`.
+2. **The cut-order tests (A).** Hold `next` inside its invocation, with a writer that cuts in the
+   wrong order, and assert what the oracle then sees. Three cases:
+   - K cut, then `next` recomputes and stores from the old cached graph, then `GRAPH` cut: the
+     oracle must find `next` stale. This is the counterexample of §2.2, kept as a test that
+     fails for a writer that orders wrong.
+   - `GRAPH` cut, then K cut: the oracle finds `next` fresh after the K cut, whatever recomputed
+     between them.
+   - The writer goes through ikigai-store, whose `announce_graph_write` cuts the covered thread,
+     and cuts K before it: stale. K after it: fresh. The writer's order is what the test
+     pins.
 3. **The refusal tests (A).** An unregistered composite, a covered target that does not match,
    or a covering thread not declared: each is recorded in full, with a `coverage refused` note.
 4. **The shadow stage (A, before it serves).** As `Kernel::with_prefix_shadow` did for prefix
@@ -360,8 +406,9 @@ same win without that trust:
    a cut one.
 
 **If the hub wants A anyway** (for example, because B does not fit the store, or ranking reads
-outside any predicate set), build it as §3.1 specifies. Use the host registry, never a
-capability. Use race-only edges, so cut order is the kernel's problem. Do not cover failures,
+outside any predicate set), build it as §3.1 specifies. Use the host-built table (grant-shaped, never a
+capability the caller presents). Put the cut order in O-Cov, on every writer, and consider an
+ordered multi-name cut for writers that can use it (§2.2). Do not cover failures,
 and exclude cones. Ship it first as a shadow stage that changes nothing served, and serve from
 it only when the shadow numbers show the saving and the owner's oracle test passes.
 
@@ -375,23 +422,26 @@ store's broad load thread, if the projection does not already hang from it). It 
 projection's lease deadlines as its expiry, so a lease that runs out recomputes `next` without a
 write. A comment or a body edit cuts the graph thread, which `next` no longer holds, so `next`
 stays cached. A claim, a release, a status change or a new dependency cuts the derived thread and
-recomputes it. The ledger's #5038 test is the oracle of §5, with comments, body edits, claims and
+recomputes it. The test for ledger #5038 is the oracle of §5, with comments, body edits, claims and
 lease expiries in the mix. Under A instead, the sketch is the one the item gives: a thread per
 ledger, `urn:iki:ledger:{ledger}:readiness`, cut by every readiness writer, and `next` covering
 its graph read with it under a host-registered `Coverage`.
 
 ## 7. Relation to ledger #5040 (ikigai-core PR 459)
 
-Complementary, with one point of contact. #5040 makes a cold computation cheaper to share. It
-coalesces concurrent misses on one key, and it serves an answer that was cut in flight only to
-callers already waiting, within a validity interval. This note makes cold computations rarer, by
-taking cuts that cannot change the answer out of `next`'s set (A, B) or by surviving them (C).
-Neither removes the need for the other. Coalescing still matters after a readiness write, when
-every worker misses at once. Coverage, B or C still matters when no two callers overlap. They do
-not conflict. The point of contact is §2.2: race-only edges keep a covered thread in R4.2's
-in-flight check, so a comment during `next`'s computation still declines that one store. #5040's
-validity interval, `[snapshot, first cut on the dependency set)`, would count only the stored
-edges. Its "first cut" should then read "first cut on the dependency set or a race-only edge", or
-a coalesced waiter could be handed an answer that read the graph before a readiness write's
-covered cut. PR 459's note itself says a ledger-only narrowing is not possible today and points
+Complementary. Ledger #5040 makes a cold computation cheaper to share. It coalesces concurrent
+misses on one key, and it serves an answer that was cut in flight only to callers already
+waiting, within a validity interval. This note makes cold computations rarer, by taking cuts that
+cannot change the answer out of `next`'s set (A, B) or by surviving them (C). Neither removes the
+need for the other. Coalescing still matters after a readiness write, when every worker misses at
+once. Coverage, B or C still matters when no two callers overlap. They do not conflict.
+
+The one point of contact is the validity interval, `[snapshot, first cut on the dependency set)`.
+Under A as now specified (no race-only edges), coverage leaves the dependency set as the stored
+set, and the interval needs no change. Under C, a cut that early cutoff re-pins ends the interval
+for a coalesced waiter exactly as a cut that drops the entry does, unless the re-pin finishes
+first, so the interval must end at the cut and the re-pinned entry starts a new one. If race-only
+edges were adopted after all, the interval would also have to end at a cut of one.
+
+PR 459's note itself says a ledger-only narrowing is not possible today and points
 here (its rework item 1), and this note agrees.

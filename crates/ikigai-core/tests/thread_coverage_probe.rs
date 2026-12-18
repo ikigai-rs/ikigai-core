@@ -199,7 +199,7 @@ fn a_comment_still_drops_next_on_every_issue_path() {
     }
 }
 
-/// Ten comments, ten recomputations: the cliff #5038 measured, in miniature.
+/// Ten comments, ten recomputations: the cliff ledger #5038 measured, in miniature.
 #[test]
 fn every_comment_costs_a_cold_next() {
     let state = graph();
