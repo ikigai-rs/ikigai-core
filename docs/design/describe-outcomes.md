@@ -12,7 +12,7 @@ references that item and does not design it. The code it describes is core main 
 ## Implementation boundary and version
 
 Ledger #4299 implements steps 1–3 below for the next additive 0.5.x release
-(target 0.5.19, after 0.5.18). Existing implementations compile without edits.
+(target 0.5.20, after 0.5.19). Existing implementations compile without edits.
 Forwarding spaces must pass through `enumerate`, and endpoint wrappers must pass
 through `describe_outcome` to preserve a wrapped adapter's failures. The legacy
 `entries` and infallible `describe` methods remain available. The evidence below
