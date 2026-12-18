@@ -2004,7 +2004,7 @@ mod tests {
         );
         assert_eq!(
             describe_entry_outcome(&validating, &validating.entries().unwrap()[0]),
-            EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable))
+            EntryOutcome::Absent(Absence::Unbound, Persistence::UntilRebind)
         );
         // …and still resolves a name that validates: invisible, not unbound.
         assert!(probe(&validating, Iri::parse("urn:n:42").unwrap()).is_some());
