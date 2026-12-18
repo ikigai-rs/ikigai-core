@@ -5,6 +5,7 @@ use crate::{ContractCaching, Description, EntryDescription, FailureClass, SpaceE
 /// The endpoint's answer before the walk adds template variables.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+#[allow(clippy::large_enum_variant)] // The common described case stays allocation-free.
 pub enum DescribeOutcome {
     /// A confirmed contract.
     Described(Description),
@@ -17,6 +18,7 @@ pub enum DescribeOutcome {
 /// What an enumeration walk learned about one entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+#[allow(clippy::large_enum_variant)] // The common described case stays allocation-free.
 pub enum EntryOutcome {
     /// A confirmed contract.
     Described(EntryDescription),
