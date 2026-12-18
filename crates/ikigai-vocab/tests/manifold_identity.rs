@@ -465,6 +465,41 @@ fn the_catalog_names_an_endpoint_by_its_id_and_the_manifold_by_its_door() {
     );
 }
 
+#[test]
+fn meta_and_catalog_publish_the_match_input_for_the_manifold_contract() {
+    let target = "urn:kernel:actions";
+    let kernel = mounted(peer_contract());
+    let manifold = source(&kernel, target, &[("as", "text/turtle")]);
+    let contract = contract_of(&matches(&manifold)["urn:ikigai:match:source:urn:kernel:actions"]);
+    let input = format!("{contract}:input:match");
+    let meta = block_on(
+        kernel.issue(
+            Request::new(Verb::Meta, Iri::parse(target).unwrap())
+                .with_arg("as", ArgRef::Inline(b"text/turtle".to_vec())),
+            &Capability::root(),
+        ),
+    )
+    .unwrap();
+    let catalog = source(&kernel, "urn:kernel:catalog", &[]);
+    for ttl in [std::str::from_utf8(&meta.bytes).unwrap(), &catalog] {
+        let graph = triples(ttl);
+        let values = |predicate| {
+            graph
+                .iter()
+                .filter(|t| t.predicate.as_str() == format!("{IK}{predicate}"))
+                .filter(|t| subject(t) == input)
+                .map(object)
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(values("required"), BTreeSet::from(["false".to_string()]));
+        assert_eq!(values("default"), BTreeSet::from(["all".to_string()]));
+        assert_eq!(
+            values("oneOf"),
+            BTreeSet::from(["all".to_string(), "fitted".to_string()])
+        );
+    }
+}
+
 const RDFS_COMMENT: &str = "http://www.w3.org/2000/01/rdf-schema#comment";
 
 /// The `rdfs:comment`s on `toUpper`'s endpoint node.
