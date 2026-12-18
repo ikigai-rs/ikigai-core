@@ -2,7 +2,9 @@
 
 **Status:** design spike, 2026-12-16, ledger #5040 (decided by Brian on 2026-12-16 in ledger
 #5009). Nothing here changes behavior, and the published crate is unchanged. A build would be a
-separate item, after Brian has read this.
+separate item, after Brian has read this. Revised 2026-12-17 after review: a composite always
+inherits its sub-requests' dependency sets (§1.5), so a ledger-only narrowing cannot remove the
+cliff on core 0.5.17.
 
 **Anchor:** core 0.5.17 at `dbcf909`. All line numbers below are as of that commit.
 
@@ -33,10 +35,13 @@ answer is ever stored, and N concurrent callers each pay 5 s.
   shared answer only if it arrived before the first cut on that answer's dependency set
   (§2.2). This one rule keeps read-your-writes for the writer and keeps the §6 guarantee.
 - **Neither change removes the cliff.** Under steady writes on a name that `next` depends on,
-  any answer is stale for a reader who arrives after the write. Fixing that is a freshness
-  decision (serving bounded staleness on purpose), or a ledger-side change (narrower golden
-  threads, so writes that cannot change `next` do not cut it). Both are deferred in §6 with a
-  trigger.
+  any answer is stale for a reader who arrives after the write. On core 0.5.17, every write to
+  the ledger graph is such a write, a comment included: a composite's dependency set always
+  contains every sub-request's set (§1.5), so `next` hangs from the graph's own thread whatever
+  it declares. A ledger-only narrowing (for example, a golden thread for "the claimable set")
+  therefore cannot remove the cut. It needs a core change, which ledger #5077 designs
+  separately; this note does not. What remains in core is a freshness decision (serving bounded
+  staleness on purpose), deferred in §6 with a trigger that does not depend on #5077.
 
 ---
 
@@ -57,6 +62,7 @@ answer is ever stored, and N concurrent callers each pay 5 s.
 | The cut log | `cache.rs:81` (`CUT_LOG = 4096`), `cache.rs:1577`–`1584`, `cache.rs:3155` (`record_cut`) | The most recent 4,096 cuts by sequence. A snapshot older than the horizon counts as cut. |
 | Validation at the top (opt-in) | `kernel.rs:8029`–`8097` (`issue_validated`), `cache.rs:1749` (`crossed`) | With `with_cut_retries(n)`, the outermost cacheable request is rerun up to `n` times when crossed, and past that is returned marked (`Representation::crossed_cut`). |
 | The cause text | `crates/ikigai-core/src/uncached.rs:122`, `uncached.rs:259` | `cut-in-flight`, or `cut-in-flight after N attempts`. |
+| **Where a composite's dependency set is formed** | `kernel.rs:7352`–`7354`; `crates/ikigai-core/src/endpoint.rs:787`–`790`; `kernel.rs:7385` | The answer's set is its declared threads unioned with `invocation.dependency_threads()`, and each sub-request's answer is folded into that set as it returns. A cacheable read also hangs from its own canonical target. See §1.5. |
 | In-flight misses (counting only) | `cache.rs:1597`, `cache.rs:1620`–`1670` (`Miss`, `InFlight`), `cache.rs:2043`–`2046`; `kernel.rs:4147` (`with_overlap_counting`) | Opt-in. The count of active miss computations per `CacheKey`, registered under the lookup's lock and removed by a drop guard, even on cancellation or a panic. It only **counts** (`CacheCounts::miss_overlapping`), and nobody waits. |
 
 ### 1.2 Behavior 1, confirmed and corrected
@@ -98,6 +104,27 @@ change to the crate):
 reported `2 passed`. The existing pins `cargo test -p ikigai-core --test validate_and_retry`
 (5 passed) and `cargo test -p ikigai-core --lib same_key_overlaps` (1 passed) agree.
 
+### 1.5 The composition site decides the cliff
+
+Three lines decide which writes cut a composite such as the ledger's `next`:
+
+- `endpoint.rs:787`–`790`: when a sub-request returns, its answer's whole dependency set is
+  unioned into the invoking composite's recorded set (`dep_threads`).
+- `kernel.rs:7352`–`7354`: the composite's answer carries its own declared threads **unioned
+  with** that recorded set. A composite can add names to its set, but it cannot leave out a
+  sub-request's names.
+- `kernel.rs:7385`: a cacheable `Source` or `Exists` answer also hangs from the thread named
+  after its canonical target, the name a `Sink` or `Delete` through that target cuts
+  automatically (a dependency, in the glossary's words).
+
+So `next`, which reads the ledger graph through sub-requests, always has the graph's thread in
+its dependency set, and every write to the graph cuts it. That includes a comment, which cannot
+change what `next` returns. This is why the cliff happens. The ledger cannot narrow it by
+changing what `next` declares: ledger #5038's worker replaced `next`'s declared threads with
+one probe thread, and a comment still cut the cached answer. Narrowing needs a core change (a
+composite stating that a thread it owns covers a named sub-request's threads). Ledger #5077
+designs that change separately, and this note does not.
+
 ---
 
 ## 2. Serving an answer cut in flight
@@ -127,6 +154,16 @@ still prove consistency in two cases:
 
 A leaf that declares a golden thread and reads its state at one known point could widen case 1
 with an **endpoint-declared read point**. That is deferred (D4).
+
+The upper bound `hi` is the first cut on **any** name in the dependency set, declared or
+recorded, not only on names the endpoint declared. For `next` on core 0.5.17, that set includes
+the ledger graph's thread (§1.5). So under write load made only of comments, the interval ends
+at every comment, even though no comment changes `next`'s answer. Waiters that arrive after
+the comment are released (§2.2), and each recomputes. What B1 still buys in that case is
+sharing among callers that arrive **between** two writes: all callers that arrive within one
+write gap share one computation, instead of one computation each. When writes are farther apart
+than the computation, that is nearly every caller. When they are closer, it is about one
+computation per write gap that had arrivals (§4.2).
 
 Intervals are computed only on the crossed path. When nothing was cut, the answer is valid
 from `S` with no upper bound, which is today's fast path at the same cost. When something was
@@ -374,8 +411,22 @@ seeds.
 ## 6. Recommendation
 
 **Build coalescing, opt-in, with the eligibility rule from the first commit. Add intervals
-second, and only behind `with_cut_retries`. Never store an answer cut in flight. Send the cliff
-itself back to the ledger first.**
+second, and only behind `with_cut_retries`. Never store an answer cut in flight. Do not count
+on the ledger to remove the cliff by itself: on core 0.5.17 it cannot (§1.5).**
+
+What B1 and B2 do for the cliff depends on ledger #5077:
+
+- **Without #5077 (core as it is today).** Every write to the ledger graph cuts `next`,
+  comments included. B1 cuts computations from one per caller to about one per write gap that
+  had arrivals (§2.1, §4.2). B2 stops a slow composite's retry storm under validation at the
+  top. Neither makes a stored answer outlive a write, so under writes more frequent than the
+  computation, `next` p50 stays near the computation time. After B4 measures that, the
+  remaining choice in core is D2 (bounded staleness on purpose).
+- **With #5077 (a composite can state that a thread it owns covers a sub-request's threads).**
+  The ledger could hang `next` from "the claimable set" and stop cutting it on comments. Then
+  only writes that can change `next` end its intervals. B1 and B2 remain useful for the writes
+  that do, and for concurrent cold misses. D2 may then never be needed. This note does not
+  design #5077 and does not depend on it: B1 to B4 are correct and useful either way.
 
 ### Build items
 
@@ -384,7 +435,7 @@ itself back to the ledger first.**
 | B1 | `Kernel::with_coalescing(true)`: replace the `in_flight` count with shared slots on the chain-key path (§3.1 to §3.6). Eligibility per §2.2 using only the cheap case (served when no cut at all on the dependency set since `lo`). Add counters to `CacheCounts` and lines to the `urn:kernel:cache` readout (`coalesced served`, and `released` by reason: cut, budget, failure, one-shot, abandoned). Add a trace note on a served waiter. Tests T1 to T8. | none |
 | B2 | Validity intervals on the crossed path (§2.1). Serve eligible waiters from them, and let validation at the top accept a consistent crossed answer (§2.4), only on kernels with `with_cut_retries`. Tests T9 and T10. | B1 for waiters; the top check stands alone |
 | B3 | An endpoint declaration "not coalesced" (§2.4, §3.6), and the note on `Invocation::not_after` (§3.3). | B1 |
-| B4 | Measure with ledger's `next` profile: `next` with N = 1, 8, 32 concurrent callers and a write every 1 s and 10 s, before and after B1 and B2. Record the results in this note. | B1, B2 |
+| B4 | Measure with ledger's `next` profile: `next` with N = 1, 8, 32 concurrent callers and a write every 1 s and 10 s, before and after B1 and B2. Run the writes twice: as writes that can change `next` (claims) and as comments only, because on core 0.5.17 both cut `next` (§1.5). Record p50 and computations per caller in this note. This is the baseline D2's trigger reads. | B1, B2 |
 
 ### Deferrals
 
@@ -394,13 +445,15 @@ trigger has not fired.
 | # | Deferred | Trigger | Check by |
 |---|---|---|---|
 | D1 | Coalescing on leaf keys, revalidation offers and piped upstreams | `urn:kernel:cache` on a host running B1 shows overlapping misses (`miss_overlapping`) that B1 did not coalesce above 10% of all misses | 2027-02-15 |
-| D2 | Serving bounded staleness on purpose (a resource that declares "an answer up to X old is fine", served while a fresh one computes) | After B1 and B2, and after the ledger narrows `next`'s golden threads, ledger's `next` p50 under steady writes is still above 1 s (B4 or ledger's `docs/next-profile.md`) | 2027-03-01 |
+| D2 | Serving bounded staleness on purpose (a resource that declares "an answer up to X old is fine", served while a fresh one computes) | B4's measurement with B1 and B2 on shows ledger's `next` p50 above 1 s under a write every 1 s (comments only or claims). If ledger #5077 has landed and the ledger uses it by then, measure again with it, and the trigger holds only if p50 is still above 1 s. | 2027-03-01 |
 | D3 | A host-supplied spawner, so that an abandoned leader's computation finishes for its waiters | The `released: abandoned` count is above 1% of coalesced waits on any host | 2027-03-01 |
 | D4 | An endpoint-declared read point, for a leaf that reads one consistent snapshot of its state (§2.1) | After B2, `urn:kernel:uncached` shows `cut-in-flight` mostly on leaves, not composites | 2027-02-15 |
 | D5 | Coalescing on by default | Two releases with B1 shipped, T8 green in nightly with no failure, and one host running it in production | 2027-04-01 |
 
-**For the ledger, ahead of all of this** (outside core, noted only): the cliff happens because
-writes cut a name that `next` depends on. If most of those writes cannot change `next`'s answer
-(for example, a comment on an item that is not claimable), a narrower golden thread such as
-"the claimable set" removes the cut, and with it the cliff, at no cost to core. That is the
-first thing to measure in B4.
+**For the ledger** (outside core, noted only): the cliff happens because every write to the
+ledger graph cuts `next`, including writes that cannot change its answer, such as a comment. A
+narrower golden thread such as "the claimable set" would help only if `next`'s answer stopped
+hanging from the graph's own thread. On core 0.5.17 the ledger cannot do that alone, because a
+composite always inherits its sub-requests' dependency sets (§1.5). That takes a core change,
+which ledger #5077 designs. Until it lands, B4's comments-only run shows how much of the cliff
+is due to writes that cannot change `next`, which tells #5077 what it is worth.
