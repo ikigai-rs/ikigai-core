@@ -378,3 +378,85 @@ So the decision on a serving stage waits on the same counts from a real host (go
 where levels and corridors are in use: the shape that would pay is many chains sharing their
 inner members and differing behind the member that answers. If a host's corridors are mostly
 "miss, then the root", the counts will say so, and a prefix key is not worth building.
+
+## A notebook-shaped workload
+
+The public `ikigai-notebook` design puts each notebook's corpus in a corridor and each
+person's workspaces, trail and private overlay in a person space. The person space is a
+view under the viewer's authority, not an authority grant; a corridor only clamps. A
+person must not shadow a corpus or sealed name. Person names occupy their own namespace.
+With person first, a person space could intercept both corpus and sealed names, including
+source declarations and the citation check. With corpus first, it can answer corpus names
+before the person is consulted; a person can still answer its own names, and could shadow
+any unsealed root or level name that the corpus misses. The host must enforce the namespace
+restriction on the person space, including names absent from the corpus: ordering alone is
+not a security boundary. Host-injected corridors can stand in for host-sealed names, so
+sealing alone does not constrain an untrusted injected person space either.
+
+The notebook would use `Scope::empty().with(person).with(corpus)` for these independent
+reasons. Put the notebook's sealed verdicts, source declarations, citation check, node kinds
+and roots in the corpus corridor, ahead of the person, rather than in a level behind it.
+The host must control that corridor and its bindings, enforce the person namespace and
+ensure a missing sealed name cannot fall through to the person. A page cannot widen a
+source's reads. Visibility selects the named graph for a note; the store must never be given
+a graph name the caller lacks authority to read. The synthetic example measures the order;
+it does not implement or validate these security controls.
+
+Grant the caller a role's graph-read scopes (reader, editor, or the named anonymous role),
+and carry identity in the host-selected person corridor. This keeps grant lists bounded by
+roles and allows revoking a person's session or role assignment without changing every other
+person's capability; audit records still need the authenticated person and role, not merely
+the shared capability. Revocation requires the host to reject or expire existing sessions;
+changing an assignment does not retract an already issued capability by itself. Different
+visibility grants require different capabilities and cannot share. A per-person principal in
+the capability also splits the fingerprint. The model does not authorize reading another
+person's overlay by possessing the role.
+
+`cargo run --release -p ikigai-core --example notebook_prefix`, Linux x86-64, rustc
+1.100.1, 2026-12-18, one run. Eight person corridors issue four views for each of 20
+passes. The page reads a passage; the entity reads a neighborhood which reads the passage.
+The other two views also read the current person's trail. A corpus edit cuts the passage's
+thread between passes. All requests use the same reader capability and live clock, and the
+host grants switch is tested both ways. The role is a synthetic scope, not a real store
+authorization check. Each composition performs 100 BLAKE3 rounds as synthetic compute;
+this is not a measurement of notebook rendering or graph queries.
+
+```text
+leaf false, grants false: prefix shadow  kept 968, exact 0, would share 636; consulted 1296 of 2904 chain members; 56 whole keys, 28 prefix keys; untracked 0
+leaf false, grants true: prefix shadow  kept 968, exact 0, would share 636; consulted 1296 of 2904 chain members; 56 whole keys, 28 prefix keys; untracked 0
+leaf true, grants false: prefix shadow  kept 829, exact 0, would share 497; consulted 1157 of 2487 chain members; 50 whole keys, 28 prefix keys; untracked 0
+leaf true, grants true: prefix shadow  kept 829, exact 0, would share 497; consulted 1157 of 2487 chain members; 50 whole keys, 28 prefix keys; untracked 0
+```
+
+The ratios are 636/968 (65.7%) and, with the leaf key, 497/829 (60.0%), regardless
+of the grants switch in this open-chain workload. They count nested kept answers and leaf
+answers as well as composites. The shadow remembers keys across cuts, so its count can
+include a first recomputation after an edit for which a serving cache would have no valid
+entry. It is not the number of hits a serving implementation would produce.
+
+For a conservative estimate, after each edit count only the seven later persons' pure page
+and entity views: 140 of each over the 20 passes. The first person recomputes each after a
+cut. The example times each composition's own work after its subrequests finish; the mean
+page and entity times were respectively 5.56 and 5.48 µs (leaf off, grants off), 4.97 and
+4.94 µs (off, on), 4.92 and 4.93 µs (on, off), and 4.90 and 4.91 µs (on, on). The
+estimated exclusive compute avoided is respectively 1546.0, 1387.7, 1379.1 and 1373.5 µs.
+The neighborhood averaged 4.90–5.56 µs per computation, but adding its potential savings
+to the top-level estimate would require modeling which nested lookups a serving cache
+actually avoids. The estimate excludes subrequest and lookup costs; it is not a measured
+end-to-end speedup. The synthetic work is deliberately substantial, and timings vary.
+
+Pure pages, entities and neighborhoods have a corpus-only consulted closure and can share;
+the trail-bearing page and entity reach the varying person corridor and cannot. The leaf
+key already shares the passage and changes the counts, but the pure composites still have
+sharing opportunities. Different person-specific capability fingerprints or pinned instants
+would prevent sharing even for a pure composition; this run does not measure those variants.
+A stage-2 miss would pay a marker read plus up to `k` prefix probes. Its cost is not yet
+measured; the roughly 450 ns per stored answer above is the shadow's measurement cost, not
+an estimate of that miss. The roughly 5 µs synthetic exclusive compute per candidate is
+large enough to motivate a real measurement, but cannot establish a net win against costs
+on all misses.
+
+Recommendation for #4986: **keep deferring** serving until an actual notebook workload
+measures composite cost, invalidation, role distribution, pinned instants, and stage-2 miss
+cost. This spike establishes a plausible shape, including with the leaf key enabled, but
+neither builds the host nor measures a serving implementation.
