@@ -3,7 +3,8 @@ use async_trait::async_trait;
 use ikigai_core::{
     describe_entry_outcome, select_actions_walk, Absence, ActionQuery, Alias, AliasTable, Confine,
     ContractCaching, DescribeOutcome, Endpoint, EntryOutcome, Enumeration, FailureClass, Gap,
-    GapReason, Invocation, Level, Mount, Persistence, Swappable, Threaded, UnresolvedReason,
+    GapReason, Invocation, Level, Mount, Persistence, Swappable, Threaded, Unresolved,
+    UnresolvedReason,
 };
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -132,14 +133,17 @@ fn distinct_probe_outcomes_keep_the_legacy_none_projection() {
         SpaceEntry::new("urn:nowhere:door", "nowhere"),
         // A name the limiter carved out.
         SpaceEntry::new("urn:limited:door", "urn:limited:door"),
+        // A template whose probe misses.
+        SpaceEntry::new("urn:missing:{x}", "missing"),
         // A template whose probe lands on a different binding.
         SpaceEntry::new("urn:shared:{y}", "second"),
     ];
     for (entry, expected) in cases.iter().zip([
-        EntryOutcome::Absent(Absence::Malformed),
-        EntryOutcome::Absent(Absence::Unbound),
-        EntryOutcome::Absent(Absence::Limited),
-        EntryOutcome::Unresolved(UnresolvedReason::Unprobeable),
+        EntryOutcome::Absent(Absence::Malformed, Persistence::UntilRebind),
+        EntryOutcome::Absent(Absence::Unbound, Persistence::UntilRebind),
+        EntryOutcome::Absent(Absence::Limited, Persistence::UntilRebind),
+        EntryOutcome::Absent(Absence::Unbound, Persistence::UntilRebind),
+        EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable)),
     ]) {
         assert_eq!(describe_entry_outcome(&space, entry), expected);
         assert_eq!(describe_entry(&space, entry), None, "{}", entry.pattern);
@@ -171,9 +175,9 @@ impl Endpoint for Peer {
 
 #[test]
 fn a_timeout_expires_both_faces_and_recovery_needs_no_rebind() {
-    let state = Arc::new(Mutex::new(DescribeOutcome::Unresolved(
+    let state = Arc::new(Mutex::new(DescribeOutcome::Unresolved(Unresolved::new(
         UnresolvedReason::Timeout,
-    )));
+    ))));
     let peer = EndpointSpace::new()
         .bind(Exact::new("urn:peer:slow"), Peer(state.clone()))
         .bind(
@@ -196,8 +200,9 @@ fn a_timeout_expires_both_faces_and_recovery_needs_no_rebind() {
     for target in ["urn:kernel:actions", "urn:kernel:catalog"] {
         assert!(text(&read(&kernel, target)).contains("urn:peer:slow"));
     }
-    *state.lock().unwrap() =
-        DescribeOutcome::Unresolved(UnresolvedReason::Failed(FailureClass::Transient));
+    *state.lock().unwrap() = DescribeOutcome::Unresolved(Unresolved::new(
+        UnresolvedReason::Failed(FailureClass::Transient),
+    ));
     for target in ["urn:kernel:actions", "urn:kernel:catalog"] {
         let answer = read(&kernel, target);
         assert_eq!(answer.expiry, Expiry::Always);
@@ -207,9 +212,9 @@ fn a_timeout_expires_both_faces_and_recovery_needs_no_rebind() {
 
 #[test]
 fn a_shadowed_success_cannot_replace_a_failed_binding_or_its_alias() {
-    let state = Arc::new(Mutex::new(DescribeOutcome::Unresolved(
+    let state = Arc::new(Mutex::new(DescribeOutcome::Unresolved(Unresolved::new(
         UnresolvedReason::Timeout,
-    )));
+    ))));
     let first = EndpointSpace::new().bind(
         Exact::new("urn:peer:door"),
         Confine::new(
@@ -234,17 +239,17 @@ fn a_shadowed_success_cannot_replace_a_failed_binding_or_its_alias() {
     for entry in &entries {
         assert_eq!(
             describe_entry_outcome(&alias, entry),
-            EntryOutcome::Unresolved(UnresolvedReason::Timeout)
+            EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Timeout))
         );
     }
     let walk = select_actions_walk(&alias, &ActionQuery::default());
     assert!(!walk.complete && walk.matches.is_empty());
     let bound = ContractCaching::MaxAge(std::time::Duration::from_secs(7));
-    *state.lock().unwrap() = DescribeOutcome::Absent(Absence::PeerMissing(bound));
+    *state.lock().unwrap() = DescribeOutcome::Absent(Absence::Unbound, Persistence::For(bound));
     for entry in &entries {
         assert_eq!(
             describe_entry_outcome(&alias, entry),
-            EntryOutcome::Absent(Absence::PeerMissing(bound))
+            EntryOutcome::Absent(Absence::Unbound, Persistence::For(bound))
         );
     }
     let walk = select_actions_walk(&alias, &ActionQuery::default());
@@ -252,7 +257,7 @@ fn a_shadowed_success_cannot_replace_a_failed_binding_or_its_alias() {
     assert_eq!(walk.caching, bound);
     for class in FailureClass::ALL {
         let reason = UnresolvedReason::Failed(class);
-        *state.lock().unwrap() = DescribeOutcome::Unresolved(reason);
+        *state.lock().unwrap() = DescribeOutcome::Unresolved(Unresolved::new(reason));
         let walk = select_actions_walk(&alias, &ActionQuery::default());
         assert!(!walk.complete && walk.matches.is_empty());
         assert_eq!(
@@ -320,10 +325,10 @@ fn a_failed_listing_is_a_gap_and_never_a_row_or_a_cached_negative() {
 }
 
 #[test]
-fn a_template_timeout_is_retried_even_when_only_the_contract_id_can_identify_it() {
-    let state = Arc::new(Mutex::new(DescribeOutcome::Unresolved(
+fn a_template_failure_without_an_identity_witness_is_unprobeable() {
+    let state = Arc::new(Mutex::new(DescribeOutcome::Unresolved(Unresolved::new(
         UnresolvedReason::Timeout,
-    )));
+    ))));
     let space = EndpointSpace::new().bind(
         UriTemplate::parse("urn:test:{id}").unwrap(),
         Peer(state.clone()),
@@ -331,7 +336,7 @@ fn a_template_timeout_is_retried_even_when_only_the_contract_id_can_identify_it(
     let entry = SpaceEntry::new("urn:test:{id}", "remote-id");
     assert_eq!(
         describe_entry_outcome(&space, &entry),
-        EntryOutcome::Unresolved(UnresolvedReason::Timeout)
+        EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable))
     );
     let walk = select_actions_walk(&space, &ActionQuery::default());
     assert!(!walk.complete);
@@ -369,7 +374,7 @@ fn root_rules_remain_listed_over_an_opaque_space_without_inventing_prefix_rows()
 #[test]
 fn an_unresolved_row_neither_collides_with_a_contract_nor_bypasses_its_scope() {
     let peer = Peer(Arc::new(Mutex::new(DescribeOutcome::Unresolved(
-        UnresolvedReason::Timeout,
+        Unresolved::new(UnresolvedReason::Timeout),
     ))));
     let space = EndpointSpace::new()
         .bind(Exact::new("urn:peer:private"), peer)
@@ -409,4 +414,76 @@ fn an_unresolved_row_neither_collides_with_a_contract_nor_bypasses_its_scope() {
     .unwrap();
     assert_eq!(turtle.expiry, Expiry::Always);
     assert!(!text(&turtle).contains("urn:peer:"));
+}
+
+#[test]
+fn conformance_helper_detects_entries_only_overlay() {
+    struct EntriesOnly(Arc<dyn Space>);
+    impl Space for EntriesOnly {
+        fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+            self.0.resolve(request, scope)
+        }
+        fn entries(&self) -> Option<Vec<SpaceEntry>> {
+            self.0.entries()
+        }
+    }
+    let failure = std::panic::catch_unwind(|| {
+        ikigai_core::assert_enumerate_forwarded(|inner| Arc::new(EntriesOnly(inner)));
+    });
+    assert!(failure.is_err());
+    ikigai_core::assert_enumerate_forwarded(|inner| {
+        Arc::new(Threaded::new(inner, "urn:test:thread"))
+    });
+}
+#[test]
+fn a_placeholder_not_marked_volatile_makes_the_manifold_cacheable_until_rebind() {
+    let build = |placeholder: Description| {
+        let space = EndpointSpace::new()
+            .bind(
+                Exact::new("urn:peer:slow"),
+                door("urn:peer:slow", placeholder),
+            )
+            .bind(
+                Exact::new("urn:peer:ready"),
+                door(
+                    "urn:peer:ready",
+                    Description::new("urn:peer:ready").verb(Verb::Source),
+                ),
+            );
+        Kernel::with_meta_renderer(Arc::new(space), Arc::new(IdRenderer))
+    };
+    let forgot = build(Description::new("urn:peer:slow"));
+    let marked = build(Description::new("urn:peer:slow").contract_volatile());
+    for target in ["urn:kernel:actions", "urn:kernel:catalog"] {
+        assert_eq!(read(&forgot, target).expiry, Expiry::Never, "{target}");
+        assert_eq!(read(&marked, target).expiry, Expiry::Always, "{target}");
+    }
+}
+
+#[test]
+fn a_transient_reason_cannot_be_given_a_durable_cache_bound() {
+    let mut failure = Unresolved::new(UnresolvedReason::Timeout);
+    failure.persistence = Persistence::UntilRebind;
+    let peer = Peer(Arc::new(Mutex::new(DescribeOutcome::Unresolved(failure))));
+    let space = EndpointSpace::new().bind(Exact::new("urn:peer:slow"), peer);
+    assert_eq!(
+        select_actions_walk(&space, &ActionQuery::default()).caching,
+        ContractCaching::Volatile
+    );
+
+    struct BadGap;
+    impl Space for BadGap {
+        fn resolve(&self, _: &Request, _: &Scope) -> Resolution {
+            Resolution::Miss
+        }
+        fn enumerate(&self) -> Enumeration {
+            let mut gap = Gap::new(GapReason::Failed(UnresolvedReason::Timeout), None);
+            gap.persistence = Persistence::UntilRebind;
+            Enumeration::default().with_gap(gap)
+        }
+    }
+    assert_eq!(
+        select_actions_walk(&BadGap, &ActionQuery::default()).caching,
+        ContractCaching::Volatile
+    );
 }

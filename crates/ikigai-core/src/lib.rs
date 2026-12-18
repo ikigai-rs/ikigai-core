@@ -236,8 +236,8 @@ pub use media::{media_type_essence, media_types_agree};
 pub use meta::MetaRenderer;
 pub use monotonic::{MonotonicClock, MonotonicError, MonotonicInstant};
 pub use outcome::{
-    Absence, DescribeOutcome, EntryOutcome, Enumeration, Gap, GapReason, Outcome, Persistence,
-    UnresolvedReason,
+    assert_enumerate_forwarded, Absence, DescribeOutcome, EntryOutcome, Enumeration, Gap,
+    GapReason, Persistence, Unresolved, UnresolvedReason,
 };
 pub use prefix::{PrefixShadowCounts, SHADOW_KEYS};
 pub use redirect::{Redirect, RedirectStatus, REDIRECT_MEDIA_TYPE};
@@ -254,9 +254,9 @@ pub use run::{
 pub use seal::{SealError, SealOwner};
 pub use select::{
     describe_entry, describe_entry_outcome, is_auto_invocable, is_lossless_plan, select_action,
-    select_action_in, select_actions, select_actions_walk, select_transreptor,
-    select_transreptor_in, select_transreptor_in_with, select_transreptor_with, ActionMatch,
-    ActionQuery, ActionWalk, EntryDescription, TransreptionPolicy, TransreptionStep, CANONICAL,
+    select_action_in, select_actions_walk, select_transreptor, select_transreptor_in,
+    select_transreptor_in_with, select_transreptor_with, ActionMatch, ActionQuery, ActionWalk,
+    EntryDescription, TransreptionPolicy, TransreptionStep, CANONICAL,
 };
 pub use space::{
     space_iri, EndpointSpace, Fallback, Level, LevelPath, Limit, Mount, Resolution, Resolved,

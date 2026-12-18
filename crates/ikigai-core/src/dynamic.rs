@@ -1381,6 +1381,34 @@ mod tests {
     use crate::{AsyncFnEndpoint, Capability, Exact, Fallback, FnEndpoint, Verb};
     use futures::executor::block_on;
 
+    #[test]
+    fn framed_and_dynamic_forward_enumeration_gaps() {
+        struct Partial;
+        impl Space for Partial {
+            fn resolve(&self, _: &Request, _: &Scope) -> Resolution {
+                Resolution::Miss
+            }
+            fn entries(&self) -> Option<Vec<SpaceEntry>> {
+                Some(vec![SpaceEntry::new("urn:test:door", "door")])
+            }
+            fn enumerate(&self) -> crate::Enumeration {
+                crate::Enumeration::complete(self.entries().unwrap()).with_gap(crate::Gap::new(
+                    crate::GapReason::Failed(crate::UnresolvedReason::Timeout),
+                    Some("urn:test:peer".into()),
+                ))
+            }
+        }
+        let expected = Partial.enumerate();
+        let framed = Framed::around(Arc::new(Partial), Thread::new("urn:test:thread"));
+        assert_eq!(framed.enumerate(), expected);
+        let dynamic = DynamicSpace::new("test", iri("urn:test:decl"), Registry::new());
+        dynamic.swappable.state.write().unwrap().inner = framed;
+        let listing = dynamic.enumerate();
+        assert_eq!(listing.gaps, expected.gaps);
+        assert_eq!(&listing.entries[1..], expected.entries);
+        assert_eq!(listing.entries[0].pattern, dynamic.status_iri.as_str());
+    }
+
     fn iri(s: &str) -> Iri {
         Iri::parse(s).unwrap()
     }

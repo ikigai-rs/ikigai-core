@@ -9,7 +9,8 @@
   adapter distinguish a timeout, a confirmed miss, and another failure.
   Forward both methods when wrapping a space or endpoint. `select_actions_walk`
   reports completeness. The catalog and action list retry transient failures
-  on the next read. Their formats are unchanged.
+  on the next read. Catalog and action rows now follow the same resolution rules,
+  so some previously listed but unreachable rows disappear.
 
 ## 0.5.19
 

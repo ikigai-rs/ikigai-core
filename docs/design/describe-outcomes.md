@@ -1,6 +1,6 @@
 # Per-entry describe outcomes and enumeration completeness
 
-**Accepted design (ledger #4353). Core implementation in #4299.** It follows
+**Accepted design (ledger #4353). Core implementation in ledger #4299.** It follows
 [`describe-timeouts.md`](describe-timeouts.md) (ledger #409), which recommended a classified
 unresolved catalog entry and a separate incomplete-manifold diagnostic. This note specifies
 the two signals that recommendation needs, and how they move through every space combinator
@@ -18,22 +18,13 @@ through `describe_outcome` to preserve a wrapped adapter's failures. The legacy
 `entries` and infallible `describe` methods remain available. The evidence below
 describes the baseline before those steps.
 
-The endpoint and entry use the same generic outcome with different success types.
-The failure reason determines persistence, so an adapter cannot assign a timeout a
-longer lifetime. `Absence::PeerMissing(c)` is the authority-bounded form of
-`Unbound`. A local exact miss is unbound, while a template probe miss cannot
-prove absence at other substitutions. A forwarder propagates its resolved target's
-outcome. The walk folds bounds before filtering or deduplication, including the
-bound of a confirmed peer miss. Public action selection reports completeness
-without identifying gaps or unresolved doors.
-
 These steps change aggregate expiry. They leave the rendered formats, disclosure
 policy, single-request Meta, and capability floor to their respective follow-ups.
 Adapters still need their in-flight contract until those paths are covered.
 
 ## Evidence: the original walk
 
-Before #4299, `crates/ikigai-core/tests/describe_outcomes.rs` pinned four gaps.
+Before ledger #4299, `crates/ikigai-core/tests/describe_outcomes.rs` pinned four gaps.
 The original test names and observations follow for comparison.
 
 - `an_opaque_member_vanishes_beside_an_enumerable_one`. `Fallback::entries` answers `None`
@@ -380,7 +371,7 @@ What changes in behavior:
 
 ## Implementation sequence
 
-The first three steps ship together in #4299. They introduce no new rendered
+The first three steps ship together in ledger #4299. They introduce no new rendered
 diagnostic. Item 3 changes only cache expiry and gives completeness to
 callers. Items 4 to 6 change what readers see.
 

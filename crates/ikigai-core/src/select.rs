@@ -34,7 +34,10 @@ use crate::media::media_types_agree;
 use crate::request::Request;
 use crate::space::{Resolution, Resolved, Scope, Space, SpaceEntry};
 use crate::verb::Verb;
-use crate::{Absence, ContractCaching, DescribeOutcome, EntryOutcome, Gap, UnresolvedReason};
+use crate::{
+    Absence, ContractCaching, DescribeOutcome, EntryOutcome, Gap, Persistence, Unresolved,
+    UnresolvedReason,
+};
 
 /// The canonical RDF media type the transreptor graph hubs on — the pivot for two-hop
 /// conversions when no direct transreptor exists.
@@ -496,30 +499,32 @@ fn describe_hit(space: &dyn Space, hit: &Resolved, remaining: usize) -> Describe
         return DescribeOutcome::Described(description);
     };
     let Some(left) = remaining.checked_sub(1) else {
-        return DescribeOutcome::Unresolved(UnresolvedReason::Unprobeable);
+        return DescribeOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable));
     };
     let target = match resolve_probe(space, forward.target.clone()) {
         Ok(target) => target,
-        Err(reason) => return DescribeOutcome::Absent(reason),
+        Err(_) => {
+            return DescribeOutcome::Described(crate::forward::project(&forward, description, None))
+        }
     };
     describe_hit(space, &target, left)
         .map(|target| crate::forward::project(&forward, description, Some(&target)))
 }
 
 /// Describe one enumerated door through the binding resolution actually reaches.
-/// A failed template probe cannot establish absence at other substitutions.
+/// A probe miss is absent; a template that cannot be formed is unprobeable.
 /// Only a confirmed contract can supply the identity for a template match.
 pub fn describe_entry_outcome(root: &dyn Space, entry: &SpaceEntry) -> EntryOutcome {
-    let unprobeable = EntryOutcome::Unresolved(UnresolvedReason::Unprobeable);
+    let unprobeable = EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable));
     let (iri, template_vars) = if let Ok(iri) = Iri::parse(&entry.pattern) {
         (iri, None)
     } else {
         let Ok(template) = UriTemplate::parse(&entry.pattern) else {
-            return EntryOutcome::Absent(Absence::Malformed);
+            return EntryOutcome::Absent(Absence::Malformed, Persistence::UntilRebind);
         };
         let vars: Vec<String> = template.variables().map(str::to_string).collect();
         if vars.is_empty() {
-            return EntryOutcome::Absent(Absence::Malformed);
+            return EntryOutcome::Absent(Absence::Malformed, Persistence::UntilRebind);
         }
         let mut bindings = Bindings::new();
         for var in &vars {
@@ -532,22 +537,23 @@ pub fn describe_entry_outcome(root: &dyn Space, entry: &SpaceEntry) -> EntryOutc
     };
     let hit = match resolve_probe(root, iri) {
         Ok(hit) => hit,
-        Err(Absence::Unbound) if template_vars.is_some() => return unprobeable,
-        Err(reason) => return EntryOutcome::Absent(reason),
+        Err(reason) => return EntryOutcome::Absent(reason, Persistence::UntilRebind),
     };
     let outcome = describe_hit(root, &hit, crate::forward::MAX_FORWARDS);
-    // A failed lookup supplies no description ID to compare. Preserve its
-    // classification and lifetime instead of turning a timeout into a stable gap.
     if template_vars.is_some()
         && hit.endpoint.name() != entry.endpoint
-        && matches!(&outcome, DescribeOutcome::Described(d) if d.id != entry.endpoint)
+        && !matches!(&outcome, DescribeOutcome::Described(d) if d.id == entry.endpoint)
     {
         return unprobeable;
     }
-    outcome.map(|description| EntryDescription {
-        description,
-        template_vars,
-    })
+    match outcome {
+        DescribeOutcome::Described(description) => EntryOutcome::Described(EntryDescription {
+            description,
+            template_vars,
+        }),
+        DescribeOutcome::Unresolved(failure) => EntryOutcome::Unresolved(failure),
+        DescribeOutcome::Absent(reason, persistence) => EntryOutcome::Absent(reason, persistence),
+    }
 }
 
 /// The same rows and bounds feed both consumers, before filtering or deduplication.
@@ -562,6 +568,9 @@ pub(crate) fn walk(root: &dyn Space) -> Walk {
     let mut caching = ContractCaching::UntilRebind;
     for gap in &listing.gaps {
         caching = caching.most_restrictive(gap.persistence().caching());
+        if let crate::GapReason::Failed(reason) = gap.reason {
+            caching = caching.most_restrictive(reason.persistence().caching());
+        }
     }
     let rows = listing
         .entries
@@ -570,8 +579,11 @@ pub(crate) fn walk(root: &dyn Space) -> Walk {
             let outcome = describe_entry_outcome(root, &entry);
             let bound = match &outcome {
                 EntryOutcome::Described(d) => d.description.contract_caching,
-                EntryOutcome::Absent(reason) => reason.persistence().caching(),
-                EntryOutcome::Unresolved(reason) => reason.persistence().caching(),
+                EntryOutcome::Absent(_, persistence) => persistence.caching(),
+                EntryOutcome::Unresolved(failure) => failure
+                    .persistence
+                    .caching()
+                    .most_restrictive(failure.reason.persistence().caching()),
             };
             caching = caching.most_restrictive(bound);
             (entry, outcome)
@@ -836,7 +848,7 @@ pub fn select_actions_walk(root: &dyn Space, query: &ActionQuery) -> ActionWalk 
     for (entry, outcome) in walk.rows {
         let described = match outcome {
             EntryOutcome::Described(d) => d,
-            EntryOutcome::Absent(_) => continue,
+            EntryOutcome::Absent(..) => continue,
             EntryOutcome::Unresolved(_) => {
                 complete = false;
                 continue;
@@ -1992,7 +2004,7 @@ mod tests {
         );
         assert_eq!(
             describe_entry_outcome(&validating, &validating.entries().unwrap()[0]),
-            EntryOutcome::Unresolved(UnresolvedReason::Unprobeable)
+            EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable))
         );
         // …and still resolves a name that validates: invisible, not unbound.
         assert!(probe(&validating, Iri::parse("urn:n:42").unwrap()).is_some());

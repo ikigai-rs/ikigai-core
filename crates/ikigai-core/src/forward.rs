@@ -28,8 +28,8 @@
 //!   target's input never drops a scope; an optional input keeps them on the input;
 //! - **outputs, failures, the action's requires, existence sensitivity**: the target's for that verb —
 //!   declared = enforced holds transitively, since the forward is checked at the target;
-//! - when a target resolves to nothing, single-target probes retain the forwarder's
-//!   own contract. Enumeration propagates the absence to avoid offering a missing target.
+//! - a target that resolves to nothing: the forwarder's own contract, saying so in its
+//!   summary, never an error that empties the catalog.
 //!
 //! Computed live from the probe, so it is never staler than the description memo already
 //! allows, and that memo is cut by `urn:kernel:bindings` (a target rebind, a dynamic

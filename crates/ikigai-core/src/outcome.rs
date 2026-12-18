@@ -2,37 +2,65 @@
 
 use crate::{ContractCaching, Description, EntryDescription, FailureClass, SpaceEntry};
 
-/// What a description walk learned about one door.
+/// The endpoint's answer before the walk adds template variables.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Outcome<T> {
+pub enum DescribeOutcome {
     /// A confirmed contract.
-    Described(T),
-    /// The contract could not be obtained. No peer error text is carried.
-    Unresolved(UnresolvedReason),
-    /// A confirmed miss or a pattern excluded by the walk.
-    Absent(Absence),
+    Described(Description),
+    /// The contract could not be obtained.
+    Unresolved(Unresolved),
+    /// A confirmed miss and its authority's bound.
+    Absent(Absence, Persistence),
 }
 
-/// The endpoint's answer before the walk adds template variables.
-pub type DescribeOutcome = Outcome<Description>;
-/// The result for an enumerated pattern.
-pub type EntryOutcome = Outcome<EntryDescription>;
+/// What an enumeration walk learned about one entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EntryOutcome {
+    /// A confirmed contract.
+    Described(EntryDescription),
+    /// The contract could not be obtained.
+    Unresolved(Unresolved),
+    /// A confirmed miss and its authority's bound.
+    Absent(Absence, Persistence),
+}
 
-impl<T> Outcome<T> {
+impl EntryOutcome {
     /// Keep only a confirmed description.
-    pub fn described(self) -> Option<T> {
+    pub fn described(self) -> Option<EntryDescription> {
         match self {
             Self::Described(value) => Some(value),
             _ => None,
         }
     }
+}
 
-    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> Outcome<U> {
+impl DescribeOutcome {
+    pub(crate) fn map(self, f: impl FnOnce(Description) -> Description) -> Self {
         match self {
-            Self::Described(value) => Outcome::Described(f(value)),
-            Self::Unresolved(reason) => Outcome::Unresolved(reason),
-            Self::Absent(reason) => Outcome::Absent(reason),
+            Self::Described(value) => Self::Described(f(value)),
+            other => other,
+        }
+    }
+}
+
+/// An unresolved contract and its derived cache bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Unresolved {
+    /// The classified reason, without peer error text.
+    pub reason: UnresolvedReason,
+    /// How long this outcome may stand.
+    pub persistence: Persistence,
+}
+
+impl Unresolved {
+    /// Classify a failure and derive its persistence from the reason.
+    pub fn new(reason: UnresolvedReason) -> Self {
+        Self {
+            reason,
+            persistence: reason.persistence(),
         }
     }
 }
@@ -65,22 +93,10 @@ impl UnresolvedReason {
 pub enum Absence {
     /// No binding at this exact name.
     Unbound,
-    /// A peer confirmed absence for at most the given lifetime.
-    PeerMissing(ContractCaching),
     /// A limiter removed the name.
     Limited,
     /// Neither an IRI nor a template with variables.
     Malformed,
-}
-
-impl Absence {
-    /// Only a remote miss can have a shorter lifetime than the bindings.
-    pub fn persistence(self) -> Persistence {
-        match self {
-            Self::PeerMissing(bound) => Persistence::For(bound),
-            _ => Persistence::UntilRebind,
-        }
-    }
 }
 
 /// How long evidence from a walk may stand.
@@ -121,6 +137,8 @@ pub enum GapReason {
 pub struct Gap {
     /// The listing's failure, independent of any particular row.
     pub reason: GapReason,
+    /// How long this gap may stand.
+    pub persistence: Persistence,
     /// The space's identity or origin, when known.
     pub at: Option<String>,
 }
@@ -128,15 +146,20 @@ pub struct Gap {
 impl Gap {
     /// Record a missing part of the listing.
     pub fn new(reason: GapReason, at: Option<String>) -> Self {
-        Self { reason, at }
+        let persistence = match reason {
+            GapReason::Opaque => Persistence::UntilRebind,
+            GapReason::Failed(reason) => reason.persistence(),
+        };
+        Self {
+            reason,
+            persistence,
+            at,
+        }
     }
 
     /// How long this gap may stand.
     pub fn persistence(&self) -> Persistence {
-        match self.reason {
-            GapReason::Opaque => Persistence::UntilRebind,
-            GapReason::Failed(reason) => reason.persistence(),
-        }
+        self.persistence
     }
 }
 
@@ -170,4 +193,36 @@ impl Enumeration {
         self.entries.extend(other.entries);
         self.gaps.extend(other.gaps);
     }
+}
+
+/// Check that a transparent space overlay forwards listing gaps as well as entries.
+///
+/// `wrap` constructs the overlay around the supplied fixture. This panics if the
+/// overlay drops its failed-listing gap, as an implementation that forwards only
+/// `entries` does. Use it for overlays whose enumeration should be unchanged.
+pub fn assert_enumerate_forwarded(
+    wrap: impl FnOnce(std::sync::Arc<dyn crate::Space>) -> std::sync::Arc<dyn crate::Space>,
+) {
+    struct Fixture;
+    impl crate::Space for Fixture {
+        fn resolve(&self, _: &crate::Request, _: &crate::Scope) -> crate::Resolution {
+            crate::Resolution::Miss
+        }
+        fn entries(&self) -> Option<Vec<SpaceEntry>> {
+            Some(vec![SpaceEntry::new("urn:conformance:door", "fixture")])
+        }
+        fn enumerate(&self) -> Enumeration {
+            Enumeration::complete(self.entries().unwrap()).with_gap(Gap::new(
+                GapReason::Failed(UnresolvedReason::Timeout),
+                Some("urn:conformance:space".into()),
+            ))
+        }
+    }
+    use crate::Space;
+    let expected = Fixture.enumerate();
+    assert_eq!(
+        wrap(std::sync::Arc::new(Fixture)).enumerate(),
+        expected,
+        "overlay must forward enumeration entries and gaps"
+    );
 }
