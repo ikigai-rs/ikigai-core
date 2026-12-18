@@ -282,6 +282,10 @@ impl Space for Threaded {
         self.inner.entries()
     }
 
+    fn enumerate(&self) -> crate::Enumeration {
+        self.inner.enumerate()
+    }
+
     fn id(&self) -> Option<Iri> {
         self.id.clone()
     }
@@ -426,6 +430,10 @@ impl Space for Framed {
         self.inner.entries()
     }
 
+    fn enumerate(&self) -> crate::Enumeration {
+        self.inner.enumerate()
+    }
+
     fn id(&self) -> Option<Iri> {
         self.inner.id()
     }
@@ -481,6 +489,10 @@ impl Endpoint for ThreadedEndpoint {
 
     fn describe(&self) -> Description {
         self.inner.describe()
+    }
+
+    fn describe_outcome(&self) -> crate::DescribeOutcome {
+        self.inner.describe_outcome()
     }
 
     fn forwards(&self) -> Option<crate::Forward> {
@@ -791,6 +803,10 @@ impl Space for Swappable {
     }
     fn entries(&self) -> Option<Vec<SpaceEntry>> {
         self.inner().entries()
+    }
+
+    fn enumerate(&self) -> crate::Enumeration {
+        self.inner().enumerate()
     }
     fn id(&self) -> Option<Iri> {
         Some(self.id.clone())
@@ -1215,6 +1231,15 @@ impl Space for DynamicSpace {
         )];
         entries.extend(self.inner().entries().unwrap_or_default());
         Some(entries)
+    }
+
+    fn enumerate(&self) -> crate::Enumeration {
+        let mut listing = self.inner().enumerate();
+        listing.entries.insert(
+            0,
+            SpaceEntry::new(self.status_iri.as_str(), self.status_endpoint.name()),
+        );
+        listing
     }
 
     fn id(&self) -> Option<Iri> {

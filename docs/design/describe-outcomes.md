@@ -33,8 +33,8 @@ Adapters still need their in-flight contract until those paths are covered.
 
 ## Evidence: the original walk
 
-`crates/ikigai-core/tests/describe_outcomes.rs` pins four gaps, each of them today's
-behavior. Every assertion is meant to flip when the matching follow-up lands:
+Before #4299, `crates/ikigai-core/tests/describe_outcomes.rs` pinned four gaps.
+The original test names and observations follow for comparison.
 
 - `an_opaque_member_vanishes_beside_an_enumerable_one`. `Fallback::entries` answers `None`
   only when no member enumerates. A member that cannot enumerate, beside one that can, is
@@ -371,16 +371,17 @@ What changes in behavior:
 
 ## Tests
 
-- `crates/ikigai-core/tests/describe_outcomes.rs`, added with this note, pins the four gaps
-  above. Each test's doc comment names the gap it pins. The follow-up that closes a gap
-  flips the matching assertion in the same pull request.
+- `crates/ikigai-core/tests/describe_outcomes.rs` now tests the typed results for
+  all four original cases, forwarding through overlays and aliases, shadowing,
+  peer miss bounds, and recovery after a timeout. The chain view and a grammar
+  that refuses the probe have unit tests in `space.rs` and `select.rs`.
 - `crates/ikigai-core/tests/describe_timeout.rs` (from #409) stays as it is. Its stand-in
   is marked volatile, which is why its faces are not cached today.
 
 ## Implementation sequence
 
-Each item is one reviewable pull request. They are in order, and the order matters. Items 1
-to 3 change no face's text. Item 3 changes only cache expiry and gives completeness to
+The first three steps ship together in #4299. They introduce no new rendered
+diagnostic. Item 3 changes only cache expiry and gives completeness to
 callers. Items 4 to 6 change what readers see.
 
 1. **core: `Space::enumerate` and enumeration completeness.** Add `Enumeration` and `Gap`,

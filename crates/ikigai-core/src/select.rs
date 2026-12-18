@@ -34,6 +34,7 @@ use crate::media::media_types_agree;
 use crate::request::Request;
 use crate::space::{Resolution, Resolved, Scope, Space, SpaceEntry};
 use crate::verb::Verb;
+use crate::{Absence, ContractCaching, DescribeOutcome, EntryOutcome, Gap, UnresolvedReason};
 
 /// The canonical RDF media type the transreptor graph hubs on — the pivot for two-hop
 /// conversions when no direct transreptor exists.
@@ -337,8 +338,8 @@ pub fn select_transreptor_in_with(
 /// ledger #70).
 const PROBE: &str = "probe";
 
-/// **The one resolver every `entries → Meta → describe` walk uses**, and where the
-/// reachability algebra's subtraction lands: `Meta`-resolve `iri` in the empty chain
+/// Infallible probe for single-target lookups and transreptor selection.
+/// Both this path and [`describe_entry_outcome`] use `resolve_probe` in the empty chain
 /// and hand back the resolution — unless it is a hit on ⊥
 /// ([`Endpoint::is_limiter`](crate::Endpoint::is_limiter)), which is `None` exactly
 /// as a miss is. A [`Limit`](crate::Limit) ahead of a member carves a family out of
@@ -351,19 +352,15 @@ const PROBE: &str = "probe";
 /// ★ **And where a forwarder is described by its TARGET** (ledger #2513): a hit whose
 /// endpoint [`forwards`](crate::Endpoint::forwards) comes back with that endpoint standing
 /// behind the projection of its target's contract (`forward.rs`), the target resolved in
-/// this same space, following at most `MAX_FORWARDS` forwards. So every walk through here
-/// — the catalog, the manifold, validate, `Kernel::describe` — describes a view and a
-/// named request alike, with no site patched one by one.
+/// this same space, following at most `MAX_FORWARDS` forwards. The fallible walk
+/// uses the same projection only after obtaining both contracts.
 pub(crate) fn probe(space: &dyn Space, iri: Iri) -> Option<Resolved> {
     probe_within(space, iri, crate::forward::MAX_FORWARDS)
 }
 
 /// [`probe`], following at most `forwards` more forwards.
 fn probe_within(space: &dyn Space, iri: Iri, forwards: usize) -> Option<Resolved> {
-    let mut resolved = match space.resolve(&Request::new(Verb::Meta, iri), &Scope::empty()) {
-        Resolution::Hit(resolved) if !resolved.endpoint.is_limiter() => resolved,
-        _ => return None,
-    };
+    let mut resolved = resolve_probe(space, iri).ok()?;
     if let Some(forward) = resolved.endpoint.forwards() {
         let target = forwards
             .checked_sub(1)
@@ -477,34 +474,114 @@ pub struct EntryDescription {
 /// assert_eq!(actions, ["item Sink", "item Source", "items Source"]);
 /// ```
 pub fn describe_entry(root: &dyn Space, entry: &SpaceEntry) -> Option<EntryDescription> {
-    if let Ok(iri) = Iri::parse(&entry.pattern) {
-        let resolved = probe(root, iri)?;
-        return Some(EntryDescription {
-            description: resolved.endpoint.describe(),
-            template_vars: None,
-        });
+    describe_entry_outcome(root, entry).described()
+}
+
+fn resolve_probe(space: &dyn Space, iri: Iri) -> Result<Resolved, Absence> {
+    match space.resolve(&Request::new(Verb::Meta, iri), &Scope::empty()) {
+        Resolution::Hit(hit) if hit.endpoint.is_limiter() => Err(Absence::Limited),
+        Resolution::Hit(hit) => Ok(hit),
+        Resolution::Miss => Err(Absence::Unbound),
     }
-    let template = UriTemplate::parse(&entry.pattern).ok()?;
-    let vars: Vec<String> = template.variables().map(str::to_string).collect();
-    if vars.is_empty() {
-        return None; // no variables ⇒ just a malformed IRI, not a template
+}
+
+// The infallible probe also serves single-target lookups. During enumeration,
+// project only confirmed contracts and pass failures through every forward.
+fn describe_hit(space: &dyn Space, hit: &Resolved, remaining: usize) -> DescribeOutcome {
+    let own = hit.endpoint.describe_outcome();
+    let DescribeOutcome::Described(description) = own else {
+        return own;
+    };
+    let Some(forward) = hit.endpoint.forwards() else {
+        return DescribeOutcome::Described(description);
+    };
+    let Some(left) = remaining.checked_sub(1) else {
+        return DescribeOutcome::Unresolved(UnresolvedReason::Unprobeable);
+    };
+    let target = match resolve_probe(space, forward.target.clone()) {
+        Ok(target) => target,
+        Err(reason) => return DescribeOutcome::Absent(reason),
+    };
+    describe_hit(space, &target, left)
+        .map(|target| crate::forward::project(&forward, description, Some(&target)))
+}
+
+/// Describe one enumerated door through the binding resolution actually reaches.
+/// A failed template probe cannot establish absence at other substitutions.
+/// Only a confirmed contract can supply the identity for a template match.
+pub fn describe_entry_outcome(root: &dyn Space, entry: &SpaceEntry) -> EntryOutcome {
+    let unprobeable = EntryOutcome::Unresolved(UnresolvedReason::Unprobeable);
+    let (iri, template_vars) = if let Ok(iri) = Iri::parse(&entry.pattern) {
+        (iri, None)
+    } else {
+        let Ok(template) = UriTemplate::parse(&entry.pattern) else {
+            return EntryOutcome::Absent(Absence::Malformed);
+        };
+        let vars: Vec<String> = template.variables().map(str::to_string).collect();
+        if vars.is_empty() {
+            return EntryOutcome::Absent(Absence::Malformed);
+        }
+        let mut bindings = Bindings::new();
+        for var in &vars {
+            bindings.insert(var.clone(), PROBE);
+        }
+        let Some(iri) = template.expand(&bindings).and_then(|s| Iri::parse(s).ok()) else {
+            return unprobeable;
+        };
+        (iri, Some(vars))
+    };
+    let hit = match resolve_probe(root, iri) {
+        Ok(hit) => hit,
+        Err(Absence::Unbound) if template_vars.is_some() => return unprobeable,
+        Err(reason) => return EntryOutcome::Absent(reason),
+    };
+    let outcome = describe_hit(root, &hit, crate::forward::MAX_FORWARDS);
+    // A failed lookup supplies no description ID to compare. Preserve its
+    // classification and lifetime instead of turning a timeout into a stable gap.
+    if template_vars.is_some()
+        && hit.endpoint.name() != entry.endpoint
+        && matches!(&outcome, DescribeOutcome::Described(d) if d.id != entry.endpoint)
+    {
+        return unprobeable;
     }
-    let mut bindings = Bindings::new();
-    for var in &vars {
-        bindings.insert(var.clone(), PROBE);
-    }
-    let expanded = Iri::parse(template.expand(&bindings)?).ok()?;
-    // A probe expansion that lands in a limited family hits ⊥ and is dropped here,
-    // ahead of the identity guard below — the row is not listed, not misattributed.
-    let resolved = probe(root, expanded)?;
-    let description = resolved.endpoint.describe();
-    if resolved.endpoint.name() != entry.endpoint && description.id != entry.endpoint {
-        return None;
-    }
-    Some(EntryDescription {
+    outcome.map(|description| EntryDescription {
         description,
-        template_vars: Some(vars),
+        template_vars,
     })
+}
+
+/// The same rows and bounds feed both consumers, before filtering or deduplication.
+pub(crate) struct Walk {
+    pub rows: Vec<(SpaceEntry, EntryOutcome)>,
+    pub gaps: Vec<Gap>,
+    pub caching: ContractCaching,
+}
+
+pub(crate) fn walk(root: &dyn Space) -> Walk {
+    let listing = root.enumerate();
+    let mut caching = ContractCaching::UntilRebind;
+    for gap in &listing.gaps {
+        caching = caching.most_restrictive(gap.persistence().caching());
+    }
+    let rows = listing
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let outcome = describe_entry_outcome(root, &entry);
+            let bound = match &outcome {
+                EntryOutcome::Described(d) => d.description.contract_caching,
+                EntryOutcome::Absent(reason) => reason.persistence().caching(),
+                EntryOutcome::Unresolved(reason) => reason.persistence().caching(),
+            };
+            caching = caching.most_restrictive(bound);
+            (entry, outcome)
+        })
+        .collect();
+    Walk {
+        rows,
+        gaps: listing.gaps,
+        caching,
+    }
 }
 
 /// Whether a template action is drivable from its declared contract: every template
@@ -732,28 +809,40 @@ pub fn select_action(root: &dyn Space, present: &[&str]) -> Vec<ActionMatch> {
 /// assert_eq!(matches[0].endpoint, "urn:demo:greet");
 /// ```
 pub fn select_actions(root: &dyn Space, query: &ActionQuery) -> Vec<ActionMatch> {
-    select_actions_bounded(root, query).0
+    select_actions_walk(root, query).matches
 }
 
-/// [`select_actions`] with the tightest [`ContractCaching`](crate::ContractCaching) of
-/// every description the walk read — matched or filtered out alike, because a contract
-/// that changes may start matching — so the kernel keeps the manifold no longer than
-/// that (ledger #1579).
-pub(crate) fn select_actions_bounded(
-    root: &dyn Space,
-    query: &ActionQuery,
-) -> (Vec<ActionMatch>, crate::ContractCaching) {
-    let mut caching = crate::ContractCaching::UntilRebind;
+/// A capability-filtered selection and the completeness of its underlying walk.
+/// No missing door, count, peer, or failure detail is exposed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ActionWalk {
+    /// Confirmed actions satisfying the query.
+    pub matches: Vec<ActionMatch>,
+    /// False if a space could not enumerate or any description remains unresolved.
+    pub complete: bool,
+    /// Tightest bound across the entire walk, including filtered contracts.
+    pub caching: ContractCaching,
+}
+
+/// Select actions and report whether the walk had enough evidence to establish absence.
+pub fn select_actions_walk(root: &dyn Space, query: &ActionQuery) -> ActionWalk {
+    let walk = walk(root);
+    let mut complete = walk.gaps.is_empty();
     // Each match beside whether it was offered only because it needs nothing, which
     // ranks it last: it says nothing about the present entities.
     let mut matches: Vec<(bool, ActionMatch)> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for entry in root.entries().unwrap_or_default() {
-        let Some(described) = describe_entry(root, &entry) else {
-            continue;
+    for (entry, outcome) in walk.rows {
+        let described = match outcome {
+            EntryOutcome::Described(d) => d,
+            EntryOutcome::Absent(_) => continue,
+            EntryOutcome::Unresolved(_) => {
+                complete = false;
+                continue;
+            }
         };
         let description = described.description;
-        caching = caching.most_restrictive(description.contract_caching);
         if query.fitted_only && query.present.is_empty() {
             continue;
         }
@@ -859,7 +948,11 @@ pub(crate) fn select_actions_bounded(
             b.verb as u8,
         ))
     });
-    (matches.into_iter().map(|(_, m)| m).collect(), caching)
+    ActionWalk {
+        matches: matches.into_iter().map(|(_, m)| m).collect(),
+        complete,
+        caching: walk.caching,
+    }
 }
 
 /// Whether `capability` satisfies one required scope — [`Capability::allows`] for a plain
@@ -1694,7 +1787,9 @@ mod tests {
             fitted_only: true,
             ..Default::default()
         };
-        let (matches, caching) = select_actions_bounded(&space, &query);
+        let ActionWalk {
+            matches, caching, ..
+        } = select_actions_walk(&space, &query);
         assert_eq!(endpoints(&matches), ["urn:demo:greet"]);
         assert_eq!(caching, crate::ContractCaching::Volatile);
     }
@@ -1894,6 +1989,10 @@ mod tests {
         assert!(
             !offered(&validating),
             "the validating grammar is not: the probe IRI fails its own check"
+        );
+        assert_eq!(
+            describe_entry_outcome(&validating, &validating.entries().unwrap()[0]),
+            EntryOutcome::Unresolved(UnresolvedReason::Unprobeable)
         );
         // …and still resolves a name that validates: invisible, not unbound.
         assert!(probe(&validating, Iri::parse("urn:n:42").unwrap()).is_some());

@@ -11,8 +11,7 @@
 //!
 //! So a forwarding endpoint says what it forwards to ([`Endpoint::forwards`]), and the
 //! kernel follows it wherever it describes anything, through ONE helper applied at two
-//! places: [`probe`](crate::select) (which every `entries → Meta → describe` walk uses —
-//! the catalog, `urn:kernel:actions`, `urn:kernel:validate`, [`Kernel::describe`]) and the
+//! places: probes (including the fallible catalog and action walks) and the
 //! `Meta` arm of the issue path. The projection is the target's contract:
 //!
 //! - **id**: the bound name (the rule's logical name, or its template);
@@ -29,8 +28,8 @@
 //!   target's input never drops a scope; an optional input keeps them on the input;
 //! - **outputs, failures, the action's requires, existence sensitivity**: the target's for that verb —
 //!   declared = enforced holds transitively, since the forward is checked at the target;
-//! - a target that resolves to nothing: the forwarder's own contract, saying so in its
-//!   summary, never an error that empties the catalog.
+//! - when a target resolves to nothing, single-target probes retain the forwarder's
+//!   own contract. Enumeration propagates the absence to avoid offering a missing target.
 //!
 //! Computed live from the probe, so it is never staler than the description memo already
 //! allows, and that memo is cut by `urn:kernel:bindings` (a target rebind, a dynamic
@@ -296,6 +295,12 @@ impl Endpoint for Projected {
 
     fn describe(&self) -> Description {
         self.description.clone()
+    }
+
+    fn describe_outcome(&self) -> crate::DescribeOutcome {
+        self.inner
+            .describe_outcome()
+            .map(|_| self.description.clone())
     }
 
     fn forwards(&self) -> Option<Forward> {

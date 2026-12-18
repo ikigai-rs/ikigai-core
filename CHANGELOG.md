@@ -4,6 +4,13 @@
 
 ### Added
 
+- **Fallible descriptions for enumerated doors** (ledger #4299).
+  `Space::enumerate` carries listing gaps. `Endpoint::describe_outcome` lets an
+  adapter distinguish a timeout, a confirmed miss, and another failure.
+  Forward both methods when wrapping a space or endpoint. `select_actions_walk`
+  reports completeness. The catalog and action list retry transient failures
+  on the next read. Their formats are unchanged.
+
 - **Wait for a change instead of polling: listener resources** (ledger #4112, design note
   `docs/design/events-and-resources.md` sections 8.3 and 9.1). `sink urn:kernel:listener
   exact=… prefix=…` creates a cut listener under the caller's capability and answers its IRI,
