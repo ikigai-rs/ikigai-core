@@ -69,7 +69,7 @@ use serde::{Deserialize, Serialize};
 use crate::body::Body;
 use crate::cone::{Cone, ConeSet};
 use crate::error::Error;
-use crate::leaf::LeafIdentity;
+use crate::leaf::{ContextReads, LeafIdentity};
 use crate::repr::{Expiry, Provenance, Representation, Stale, Thread, Time};
 use crate::request::RequestId;
 use crate::thread_set::{lookup, Handle, Interned, ThreadSet};
@@ -202,7 +202,7 @@ impl CacheEntry {
     }
 }
 
-/// What an answer records about the depth its computation ran at (ledger #3792, #4581).
+/// What an answer records about its depth (ledger #3792, #4581).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DepthFacts {
     /// δ: the deepest level any part of the computation reached, minus `at`.
@@ -249,11 +249,11 @@ impl Admit {
         clean_reuse: false,
     };
 
-    fn admits(self, consumed: u32, at: u32, clean: bool) -> bool {
+    fn admits(self, facts: DepthFacts) -> bool {
         if self.clean_reuse {
-            clean || at == self.at
+            facts.clean || facts.at == self.at
         } else {
-            consumed <= self.room
+            facts.consumed <= self.room
         }
     }
 }
@@ -342,12 +342,7 @@ struct Slot {
     decay_half_life: Option<u64>,
     stored_tick: u64,
     last_used_tick: u64,
-    /// The depth its computation consumed, δ (above).
-    consumed: u32,
-    /// The depth it was computed at, and whether its computation met no depth refusal
-    /// anywhere: what [`Admit`] reads when clean reuse is on (ledger #4581).
-    at: u32,
-    clean: bool,
+    facts: DepthFacts,
     /// The constraint-totals row of the endpoint that computed it, which a hit on it
     /// credits (`crate::constraint`); [`NO_ROW`](crate::constraint::NO_ROW) when it was
     /// stored through the public [`store`](ReprCache::store).
@@ -358,6 +353,16 @@ struct Slot {
     /// leaf lookup serves only an entry marked with the identity it asks for, and every
     /// other lookup only an unmarked one, so the two kinds of key are told apart by tag.
     leaf: Option<LeafIdentity>,
+    /// What a leaf entry varies on (ledger #4855), and whether it is the MARKER under the
+    /// base key naming that set rather than an answer.
+    vary: Vary,
+}
+
+/// What a leaf entry varies on, and whether it is a marker (ledger #4855).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct Vary {
+    pub(crate) reads: ContextReads,
+    pub(crate) marker: bool,
 }
 
 /// One failure the cache holds until a stated time (ledger #2657).
@@ -374,12 +379,7 @@ struct FailedSlot {
     set: ThreadSet,
     /// The cut sequence it is known valid at, as for an entry ([`Slot`]).
     valid_at: u64,
-    /// The depth the failed computation consumed, δ, as for an entry ([`Slot`]): a
-    /// failure is served only where a fresh evaluation would get as far.
-    consumed: u32,
-    /// The depth it was computed at and whether it is clean, as for an entry.
-    at: u32,
-    clean: bool,
+    facts: DepthFacts,
     /// The constraint-totals row of the endpoint that failed, as for an entry.
     row: u32,
 }
@@ -392,8 +392,7 @@ pub(crate) struct CachedFailure {
     pub(crate) error: Error,
     pub(crate) until: Time,
     pub(crate) threads: BTreeSet<Thread>,
-    pub(crate) consumed: u32,
-    pub(crate) clean: bool,
+    pub(crate) facts: DepthFacts,
     pub(crate) row: u32,
 }
 
@@ -497,9 +496,9 @@ impl Answer {
 /// What the kernel's lookup found (ledger #2534): an answer to serve, a stale answer to
 /// offer the endpoint for revalidation, or nothing.
 enum Lookup {
-    /// A live entry, answered in the face asked for, with the depth it consumed, the
-    /// constraint-totals row that computed it, and whether it is clean.
-    Hit((Answer, u32, u32, bool)),
+    /// A live entry in the requested face, its computation facts and the
+    /// constraint-totals row that computed it.
+    Hit((Answer, DepthFacts, u32)),
     /// An entry expired by time only, carrying an origin validator: kept, and offered.
     /// Shared: the kernel's resolution path and its `Revalidate` wrapper each hold one
     /// pointer to it.
@@ -556,7 +555,10 @@ pub(crate) enum Pass {
 /// What a leaf lookup found (ledger #4844).
 pub(crate) enum LeafLookup {
     /// A live leaf entry.
-    Hit((Answer, u32, u32, bool)),
+    Hit((Answer, DepthFacts, u32)),
+    /// A live MARKER under the base key (ledger #4855): the set this identity's answers
+    /// vary on. Counted nowhere; the caller probes the secondary key it names.
+    Marker(ContextReads),
     /// No hit, counted nowhere: `None` when there was no entry, else why the entry could
     /// not serve. Pass it to
     /// [`get_or_offer_after_leaf`](ReprCache::get_or_offer_after_leaf).
@@ -722,6 +724,12 @@ pub struct CacheRow {
     /// keyed by its chain. A leaf entry's `scope` is the leaf key's partition, not a
     /// chain's fingerprint.
     pub leaf: Option<LeafIdentity>,
+    /// What a leaf entry varies on (ledger #4855, `docs/design/context-reads.md`): empty
+    /// for every other entry. For a [`marker`](Self::marker), the set it names.
+    pub varies: ContextReads,
+    /// Whether the entry is a leaf MARKER: stored under the base key, it names the set
+    /// the identity's answers vary on and holds no answer of its own.
+    pub marker: bool,
 }
 
 /// Whether a resident entry would be served, and if not, why not.
@@ -1851,6 +1859,7 @@ impl ReprCache {
             incoming,
             (false, miss),
             Admit::ANYWHERE,
+            &std::cell::Cell::new(None),
         ) {
             Lookup::Hit((answer, ..)) => Some(answer),
             Lookup::Offer(_) | Lookup::Miss | Lookup::LeafMiss(_) => None,
@@ -1877,7 +1886,7 @@ impl ReprCache {
         incoming: Option<&Provenance>,
         miss: &mut Miss<'a>,
         admit: Admit,
-    ) -> Option<(Answer, u32, u32, bool)> {
+    ) -> Option<(Answer, DepthFacts, u32)> {
         self.get_or_offer_as(key, Pass::Only, now, buffer, incoming, miss, admit)
     }
 
@@ -1893,7 +1902,7 @@ impl ReprCache {
         incoming: Option<&Provenance>,
         miss: &mut Miss<'a>,
         admit: Admit,
-    ) -> Option<(Answer, u32, u32, bool)> {
+    ) -> Option<(Answer, DepthFacts, u32)> {
         self.get_or_offer_as(
             key,
             Pass::AfterLeaf(leaf),
@@ -1915,7 +1924,7 @@ impl ReprCache {
         incoming: Option<&Provenance>,
         miss: &mut Miss<'a>,
         admit: Admit,
-    ) -> Option<(Answer, u32, u32, bool)> {
+    ) -> Option<(Answer, DepthFacts, u32)> {
         match self.lookup(
             (key, None, pass),
             now,
@@ -1923,6 +1932,7 @@ impl ReprCache {
             incoming,
             (true, miss),
             admit,
+            &std::cell::Cell::new(None),
         ) {
             Lookup::Hit(answer) => Some(answer),
             Lookup::Offer(stale) => {
@@ -1948,6 +1958,7 @@ impl ReprCache {
         miss: &mut Miss<'a>,
         admit: Admit,
     ) -> LeafLookup {
+        let marked = std::cell::Cell::new(None);
         match self.lookup(
             (key, Some(leaf), Pass::LeafFirst),
             now,
@@ -1955,8 +1966,12 @@ impl ReprCache {
             incoming,
             (false, miss),
             admit,
+            &marked,
         ) {
             Lookup::Hit(answer) => LeafLookup::Hit(answer),
+            Lookup::LeafMiss(_) if marked.get().is_some() => {
+                LeafLookup::Marker(marked.get().expect("marker"))
+            }
             Lookup::LeafMiss(cause) => LeafLookup::Miss(cause),
             // A leaf lookup neither offers nor misses: it reports.
             Lookup::Offer(_) | Lookup::Miss => LeafLookup::Miss(None),
@@ -1972,6 +1987,7 @@ impl ReprCache {
         incoming: Option<&Provenance>,
         (offer, miss): (bool, &mut Miss<'a>),
         admit: Admit,
+        marked: &std::cell::Cell<Option<ContextReads>>,
     ) -> Lookup {
         let served = self.serve_or_offer(
             key,
@@ -1982,24 +1998,24 @@ impl ReprCache {
                 // Nor at a depth the admission rule does not reuse it at.
                 if entry.incoming.as_ref() != incoming
                     || entry.leaf.as_ref() != leaf
-                    || !admit.admits(entry.consumed, entry.at, entry.clean)
+                    || !admit.admits(entry.facts)
                 {
+                    return None;
+                }
+                // A marker holds no answer: it reports the set (ledger #4855).
+                if entry.vary.marker {
+                    marked.set(Some(entry.vary.reads));
                     return None;
                 }
                 let stored = &entry.representation;
                 if buffer {
                     if let Some(copy) = stored.copied() {
-                        return Some((
-                            Answer::Buffer(copy),
-                            entry.consumed,
-                            entry.row,
-                            entry.clean,
-                        ));
+                        return Some((Answer::Buffer(copy), entry.facts, entry.row));
                     }
                 }
                 stored
                     .share()
-                    .map(|body| (Answer::Body(body), entry.consumed, entry.row, entry.clean))
+                    .map(|body| (Answer::Body(body), entry.facts, entry.row))
             },
             |entry| {
                 // An offer is an answer too: only under the upstream it was stored under,
@@ -2007,7 +2023,7 @@ impl ReprCache {
                 if !offer
                     || entry.incoming.as_ref() != incoming
                     || entry.leaf.as_ref() != leaf
-                    || !admit.admits(entry.consumed, entry.at, entry.clean)
+                    || !admit.admits(entry.facts)
                 {
                     return None;
                 }
@@ -2020,8 +2036,8 @@ impl ReprCache {
                     }),
                     stored: Mutex::new(stored),
                     stored_tick: entry.stored_tick,
-                    consumed: entry.consumed,
-                    clean: entry.clean,
+                    consumed: entry.facts.consumed,
+                    clean: entry.facts.clean,
                 }))
             },
             |state| {
@@ -2259,8 +2275,7 @@ impl ReprCache {
     /// over the byte budget was cloned in full and then thrown away, so it cost twice its
     /// size (ledger #1734, measured 832 MB against 509 MB on a store dump).
     ///
-    /// `depth` is what the computation recorded about depth ([`DepthFacts`]: δ, ledger
-    /// #3792, the depth it ran at and whether it was clean, ledger #4581), and `row` the
+    /// `facts` records the computation's depth and cleanliness, and `row` the
     /// constraint-totals row of the endpoint that computed it, which a hit credits.
     #[allow(clippy::too_many_arguments)] // the key, the answer, its facts, its race check
     pub(crate) fn store_outcome(
@@ -2271,17 +2286,17 @@ impl ReprCache {
         taken: CutSnapshot,
         cost_millis: Option<u64>,
         incoming: Option<&Provenance>,
-        depth: DepthFacts,
+        facts: DepthFacts,
         row: u32,
     ) -> Result<(), Declined> {
         self.store_marked(
-            (key, None),
+            (key, None, Vary::default()),
             target,
             representation,
             taken,
             cost_millis,
             incoming,
-            depth,
+            facts,
             row,
         )
     }
@@ -2294,6 +2309,7 @@ impl ReprCache {
         &self,
         key: CacheKey,
         leaf: LeafIdentity,
+        reads: ContextReads,
         target: String,
         representation: &Representation<Body>,
         taken: CutSnapshot,
@@ -2303,7 +2319,14 @@ impl ReprCache {
     ) -> Result<(), Declined> {
         // A leaf issued nothing: it consumed no depth, and nothing in it was refused.
         self.store_marked(
-            (key, Some(leaf)),
+            (
+                key,
+                Some(leaf),
+                Vary {
+                    reads,
+                    marker: false,
+                },
+            ),
             target,
             representation,
             taken,
@@ -2314,16 +2337,63 @@ impl ReprCache {
         )
     }
 
+    /// The set the MARKER under `key` names, if one is resident (ledger #4855): what a leaf
+    /// run's own read set is joined with, so the marker only grows. Read-only.
+    pub(crate) fn leaf_marker(&self, key: &CacheKey) -> Option<ContextReads> {
+        let state = self.state.lock().expect("cache lock");
+        state
+            .entries
+            .get(key)
+            .filter(|entry| entry.vary.marker)
+            .map(|entry| entry.vary.reads)
+    }
+
+    /// Store the MARKER under the base key `key` naming `reads` (ledger #4855): an entry
+    /// that holds no answer, hangs from nothing and is never counted as a store. Its key
+    /// names the instance's generation, so a reload leaves it unreachable and it ages out.
+    pub(crate) fn store_leaf_marker(
+        &self,
+        key: CacheKey,
+        leaf: LeafIdentity,
+        reads: ContextReads,
+        target: String,
+        taken: CutSnapshot,
+    ) -> Result<(), Declined> {
+        let empty = Representation::new(
+            crate::repr::ReprType::new("application/vnd.ikigai.leaf-marker"),
+            Vec::new(),
+        )
+        .cacheable()
+        .into_body();
+        self.store_marked(
+            (
+                key,
+                Some(leaf),
+                Vary {
+                    reads,
+                    marker: true,
+                },
+            ),
+            target,
+            &empty,
+            taken,
+            None,
+            None,
+            DepthFacts::ISSUED_NOTHING,
+            crate::constraint::NO_ROW,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)] // the key, the answer, its facts, its race check
     fn store_marked(
         &self,
-        (key, leaf): (CacheKey, Option<LeafIdentity>),
+        (key, leaf, mut vary): (CacheKey, Option<LeafIdentity>, Vary),
         target: String,
         representation: &Representation<Body>,
         taken: CutSnapshot,
         cost_millis: Option<u64>,
         incoming: Option<&Provenance>,
-        depth: DepthFacts,
+        facts: DepthFacts,
         row: u32,
     ) -> Result<(), Declined> {
         // A one-shot body cannot be read again, so there is nothing to keep. The kernel
@@ -2333,6 +2403,25 @@ impl ReprCache {
             return Err(Declined::Policy);
         }
         let mut state = self.state.lock().expect("cache lock");
+        // An answer that read nothing never replaces a marker under its key: the marker
+        // says answers of this identity vary, and one run's say-so is not theirs
+        // (ledger #4855). The next run that reads something grows the marker instead.
+        if leaf.is_some()
+            && !vary.marker
+            && vary.reads.is_empty()
+            && state.entries.get(&key).is_some_and(|e| e.vary.marker)
+        {
+            return Err(Declined::Policy);
+        }
+        // The marker only grows (ledger #4855): a marker stored over a resident one names
+        // the union of both sets, taken under this lock. Two first runs that read different
+        // sets, each having seen no marker, leave one marker naming both, never whichever
+        // landed last.
+        if vary.marker {
+            if let Some(resident) = state.entries.get(&key).filter(|e| e.vary.marker) {
+                vary.reads = vary.reads.union(resident.vary.reads);
+            }
+        }
 
         // ★ THE RACE CHECK. The representation was built from state observed before
         // any of this; if a thread it depends on was cut in the meantime, what came
@@ -2424,14 +2513,13 @@ impl ReprCache {
             decay_half_life,
             stored_tick: state.tick,
             last_used_tick: state.tick,
-            consumed: depth.consumed,
-            at: depth.at,
-            clean: depth.clean,
+            facts,
             row,
             cone,
             leaf,
+            vary,
         };
-        let counted_leaf = entry.leaf.is_some();
+        let counted_leaf = entry.leaf.is_some() && !vary.marker;
         let bytes = entry.bytes();
         // An answer supersedes a failure cached under the same key (ledger #2657).
         state.failures.remove(&key);
@@ -2463,7 +2551,7 @@ impl ReprCache {
         threads: &BTreeSet<Thread>,
         taken: CutSnapshot,
         incoming: Option<&Provenance>,
-        depth: DepthFacts,
+        facts: DepthFacts,
         row: u32,
     ) -> Result<(), Declined> {
         let set = ThreadSet::from_names(threads);
@@ -2502,9 +2590,7 @@ impl ReprCache {
                 cone,
                 set,
                 valid_at,
-                consumed: depth.consumed,
-                at: depth.at,
-                clean: depth.clean,
+                facts,
                 row,
             },
         );
@@ -2531,16 +2617,12 @@ impl ReprCache {
         let mut state = self.state.lock().expect("cache lock");
         let slot = state.failures.get(key)?;
         match state.failure_state(slot, now) {
-            EntryState::Live
-                if slot.incoming.as_ref() == incoming
-                    && admit.admits(slot.consumed, slot.at, slot.clean) =>
-            {
+            EntryState::Live if slot.incoming.as_ref() == incoming && admit.admits(slot.facts) => {
                 Some(CachedFailure {
                     error: slot.error.clone(),
                     until: slot.until,
                     threads: slot.threads.clone(),
-                    consumed: slot.consumed,
-                    clean: slot.clean,
+                    facts: slot.facts,
                     row: slot.row,
                 })
             }
@@ -2751,6 +2833,8 @@ impl ReprCache {
                 scope: key.scope,
                 state: state.state_of(entry, now),
                 leaf: entry.leaf.clone(),
+                varies: entry.vary.reads,
+                marker: entry.vary.marker,
             })
             .collect()
     }
@@ -2773,6 +2857,8 @@ impl ReprCache {
                     scope: key.scope,
                     state: state.state_of(entry, now),
                     leaf: entry.leaf.clone(),
+                    varies: entry.vary.reads,
+                    marker: entry.vary.marker,
                 },
                 threads: entry
                     .representation
@@ -3469,6 +3555,50 @@ mod tests {
             .is_empty());
     }
 
+    #[test]
+    fn a_marker_stored_over_a_marker_names_both_sets() {
+        // Two first runs of one leaf, one reading the clock and one the grant, each saw no
+        // marker and stores its own: the marker only grows, so the second names both
+        // (ledger #4855), whichever order they land in.
+        for (first, second) in [
+            (ContextReads::TEMPORAL, ContextReads::GRANT),
+            (ContextReads::GRANT, ContextReads::TEMPORAL),
+        ] {
+            let cache = ReprCache::default();
+            let identity = LeafIdentity {
+                endpoint: Arc::from("leaf"),
+                token: 1,
+                generation: 0,
+            };
+            let base = key(1);
+            assert_eq!(cache.leaf_marker(&base), None);
+            for reads in [first, second] {
+                cache
+                    .store_leaf_marker(
+                        base,
+                        identity.clone(),
+                        reads,
+                        "urn:test:1".into(),
+                        cache.snapshot(),
+                    )
+                    .expect("stored");
+            }
+            assert_eq!(
+                cache.leaf_marker(&base),
+                Some(ContextReads::TEMPORAL.union(ContextReads::GRANT)),
+                "{first} then {second}"
+            );
+            // A smaller set stored later never shrinks it.
+            cache
+                .store_leaf_marker(base, identity, first, "urn:test:1".into(), cache.snapshot())
+                .expect("stored");
+            assert_eq!(
+                cache.leaf_marker(&base),
+                Some(ContextReads::TEMPORAL.union(ContextReads::GRANT))
+            );
+        }
+    }
+
     fn key(n: u8) -> CacheKey {
         let request = Request::new(
             Verb::Source,
@@ -3736,7 +3866,7 @@ mod tests {
             clean_reuse: false,
         };
         let cache = ReprCache::default();
-        let store = |k: u8, depth: DepthFacts| {
+        let store = |k: u8, facts: DepthFacts| {
             cache
                 .store_outcome(
                     key(k),
@@ -3745,7 +3875,7 @@ mod tests {
                     cache.snapshot(),
                     None,
                     None,
-                    depth,
+                    facts,
                     crate::constraint::NO_ROW,
                 )
                 .unwrap();
@@ -3753,7 +3883,7 @@ mod tests {
         let hit = |k: u8, admit: Admit| {
             cache
                 .get_or_offer(&key(k), None, true, None, &mut Miss::default(), admit)
-                .map(|(_, consumed, _, clean)| (consumed, clean))
+                .map(|(_, facts, _)| (facts.consumed, facts.clean))
         };
         store(
             1,
@@ -3794,7 +3924,7 @@ mod tests {
 
         let now = Some(Time::from_millis(1));
         let until = Time::from_millis(100);
-        let fail = |k: u8, depth: DepthFacts| {
+        let fail = |k: u8, facts: DepthFacts| {
             cache
                 .store_failure(
                     key(k),
@@ -3804,7 +3934,7 @@ mod tests {
                     &BTreeSet::new(),
                     cache.snapshot(),
                     None,
-                    depth,
+                    facts,
                     crate::constraint::NO_ROW,
                 )
                 .unwrap();
@@ -3828,7 +3958,7 @@ mod tests {
         let failed = |k: u8, admit: Admit| {
             cache
                 .get_failure(&key(k), now, None, admit)
-                .map(|failure| failure.clean)
+                .map(|failure| failure.facts.clean)
         };
         assert_eq!(failed(10, off(0)), None);
         assert_eq!(failed(10, on(4)), Some(true));

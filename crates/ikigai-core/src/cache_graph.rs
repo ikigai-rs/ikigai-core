@@ -135,6 +135,15 @@ fn write_entry(out: &mut String, entry: &EntryEdges) {
             let _ = write!(out, " ;\n    ik:chain <{}>", chain_iri(row.scope));
         }
     }
+    if row.varies.temporal() {
+        out.push_str(" ;\n    ik:variesOnClock true");
+    }
+    if row.varies.grant() {
+        out.push_str(" ;\n    ik:variesOnGrant true");
+    }
+    if row.marker {
+        out.push_str(" ;\n    ik:leafMarker true");
+    }
     let mut threads: Vec<&String> = entry.threads.iter().collect();
     threads.sort();
     for thread in threads {

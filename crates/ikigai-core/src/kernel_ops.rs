@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::describe::{ActionSpec, ArgSpec, Description, InputGroup, ListSeparator};
+use crate::describe::{ActionSpec, ArgSpec, Description, InputGroup, ListSeparator, ValueNote};
 use crate::endpoint::{Endpoint, Invocation};
 use crate::error::{Error, Result};
 use crate::grammar::Bindings;
@@ -60,10 +60,12 @@ pub(crate) const OPS: &[&str] = &[
     "cache",
     "cached",
     "catalog",
+    "clock",
     "constraint",
     "cut",
     "dependents",
     "explain",
+    "grant",
     "listener",
     "listener:id:{id}",
     "scheduler",
@@ -82,7 +84,10 @@ pub(crate) fn depends_on_chain(op: &str) -> bool {
     // The explanation walks the asker's chain too: what declines and what answers
     // is a property of the chain the name would be resolved in. So does `validate`
     // by `endpoint=`: the door it checks is the one the chain resolves (ledger #28).
-    op == "topology" || op == "explain" || op == "validate"
+    // And the clock: its subject is the chain's innermost temporal corridor (ledger
+    // #4856). `grant` is not here: it is a function of the ISSUER, not of the chain, and
+    // is keyed by the issuer's grant instead (`Kernel::answer_kernel_op`).
+    op == "topology" || op == "explain" || op == "validate" || op == "clock"
 }
 
 /// The self-description of one kernel operation, or `None` for a name the kernel
@@ -94,10 +99,12 @@ pub(crate) fn description(op: &str) -> Option<Description> {
         "cache" => cache(),
         "cached" => cached(),
         "catalog" => catalog(),
+        "clock" => clock(),
         "constraint" => constraint(),
         "cut" => cut(),
         "dependents" => dependents(),
         "explain" => explain(),
+        "grant" => grant(),
         "listener" => listener(),
         op if op.starts_with("listener:id:") => listener_id(),
         "scheduler" => scheduler(),
@@ -124,6 +131,15 @@ pub(crate) fn required_scopes(op: &str, verb: Verb) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Shared by the action contract and the kernel's direct request validation.
+pub(crate) fn action_match_arg() -> ArgSpec {
+    ArgSpec::new("match")
+        .summary("include input-free actions by default, or return only fitted matches")
+        .one_of(["all", "fitted"])
+        .value("fitted", ValueNote::new().needs(["types"]))
+        .default_value("all")
+}
+
 /// The description of `urn:kernel:actions` — the capability-scoped action manifold.
 /// Declares `types` so the engine routes `types=` (it only names *declared* inputs)
 /// and `describe urn:kernel:actions` works, surfacing typed action-selection like any
@@ -132,9 +148,12 @@ fn actions() -> Description {
     Description::new("kernel-actions")
         .title("Action selection")
         .summary(
-            "Given the RDF classes of the entities you have, list the endpoints whose required \
-             typed inputs are all satisfied — \"what can I do with these?\". One endpoint IRI \
-             per line; pipe into a `..` map to act on each.",
+            "With `types`, the default lists fitted matches first (actions with at least one \
+             required input and all required inputs satisfied by those classes), then actions \
+             that need no inputs. If nothing fits, return no matches. Use `match=fitted` with \
+             at least one class in `types` to return only fitted matches. Without `types`, the \
+             default lists all actions allowed by the other filters. The text face lists one \
+             endpoint per line.",
         )
         .verb(Verb::Source)
         .verb(Verb::Meta)
@@ -155,6 +174,7 @@ fn actions() -> Description {
                 .summary("only actions that can produce this media type")
                 .optional(),
         )
+        .input(action_match_arg())
         .input(
             ArgSpec::new("as")
                 .summary("response face")
@@ -449,6 +469,53 @@ fn topology() -> Description {
         .verb(Verb::Meta)
         .requires(CAP_INSPECT)
         .input(single_face("text/turtle"))
+        .output(TEXT_TURTLE)
+}
+
+/// The description of `urn:kernel:clock`: the innermost temporal corridor of the chain
+/// it is asked in (ledger #4856), what `Invocation::pinned_now` and `clock_pinned` read
+/// without a sub-request. Ungated, as those accessors are: it states the asker's own
+/// chain.
+fn clock() -> Description {
+    Description::new("kernel-clock")
+        .title("Pinned clock")
+        .summary(
+            "The innermost temporal corridor of the chain this request is resolved in: its \
+             name, the instant its clock read when it was injected (milliseconds since the \
+             Unix epoch) and its kind, fixed or ticking; or live, with no instant, when no \
+             corridor in the chain pinned time. The same facts an endpoint reads with \
+             Invocation::pinned_now and clock_pinned, as a sub-request: visible on the \
+             trace, and keyed by the chain. A fixed corridor's answer is cached under that \
+             chain; a ticking or live one is never cached. The Turtle face states one \
+             ik:ClockReading.",
+        )
+        .verb(Verb::Source)
+        .verb(Verb::Meta)
+        .input(face())
+        .output(TEXT_PLAIN_UTF8)
+        .output(TEXT_TURTLE)
+}
+
+/// The description of `urn:kernel:grant`: the host grant of the endpoint that issued the
+/// request (ledger #4856), what `Invocation::grant` returns. Ungated, as that accessor is,
+/// and it takes no argument naming an endpoint: the kernel answers from the issuer's own
+/// grant, carried on the sub-request, so no request can read another endpoint's.
+fn grant() -> Description {
+    Description::new("kernel-grant")
+        .title("Issuer's grant")
+        .summary(
+            "The authority the host delegated to the endpoint that issued this request \
+             (Kernel::with_grants): the target prefix the grant was declared for and its \
+             capability scopes, the same facts Invocation::grant returns. Always the \
+             issuer's own: no argument names an endpoint. A request from outside any \
+             endpoint, from an endpoint no grant covers, or from one a confinement \
+             answered reads no grant, which is an answer and not an error. Cached per \
+             grant, never across two. The Turtle face states one ik:GrantReading.",
+        )
+        .verb(Verb::Source)
+        .verb(Verb::Meta)
+        .input(face())
+        .output(TEXT_PLAIN_UTF8)
         .output(TEXT_TURTLE)
 }
 

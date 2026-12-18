@@ -5,7 +5,12 @@
 //! ```text
 //! cargo run --release -p ikigai-core --example hot_path
 //! HOT_PATH_OVERLAP_COUNTING=1 cargo run --release -p ikigai-core --example hot_path
+//! HOT_PATH_PREFIX_SHADOW=1 cargo run --release -p ikigai-core --example hot_path
 //! ```
+//!
+//! `HOT_PATH_PREFIX_SHADOW=1` turns the consulted-prefix shadow on in every kernel
+//! (ledger #4984, `Kernel::with_prefix_shadow`), to time what it costs; without it the
+//! switch is off, as by default.
 //!
 //! Three kinds of point, each the median of [`REPS`] timed runs in this process:
 //!
@@ -51,6 +56,11 @@ fn kernel(space: EndpointSpace) -> Kernel {
             usize::MAX,
         ))))
         .with_max_depth(u32::MAX / 2);
+    let kernel = if std::env::var("HOT_PATH_PREFIX_SHADOW").is_ok_and(|value| value == "1") {
+        kernel.with_prefix_shadow(true)
+    } else {
+        kernel
+    };
     if std::env::var("HOT_PATH_OVERLAP_COUNTING").is_ok_and(|value| value == "1") {
         kernel.with_overlap_counting(true)
     } else {

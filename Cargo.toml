@@ -9,6 +9,21 @@ members = ["crates/*"]
 # compiles changes: `MemoryContentStore::put` and `put_replay` are read by root alone, and so is a
 # hold under a capability naming no principal. A door holding a caller's content moves to
 # `put_for` or `put_replay_for`, under a capability that names the caller.
+# 0.5.12: core's `declare` feature builds for wasm32 on a fresh resolve (getrandom 0.4 with
+# `wasm_js`, ledger #4850); the leaf key's per-request identity costs less (ledger #4854). Patch.
+# 0.5.13: with the leaf key on, the pinned-clock and grant reads are recorded and an answer varies
+# on what its run read (ledger #4855; vocab adds ik:variesOnClock, ik:variesOnGrant, ik:leafMarker);
+# a hidden refusal depends on what a miss depends on (ledger #4795). Additive: a patch.
+# 0.5.14: a kernel's grants are fixed once it has served a request (ledger #4959;
+# GrantError::AfterServing). Additive: a patch.
+# 0.5.18: the prefix shadow's kept note, and PREFIX_NOTE's exact form carries the chain length
+# (ledger #5008). Shadow-on trace notes only: a patch.
+# 0.5.17: urn:kernel:clock and urn:kernel:grant (ledger #4856); the prefix shadow's leaf position and
+# its prefix/entered trace notes (ledger #4991). Additive: a patch.
+# 0.5.16: a request pool per root issue, one unit per request, cache hits included; default
+# 1,000,000, `Kernel::with_max_requests` (ledger #4985). A new default bound, no API break: a patch.
+# 0.5.15: the consulted-prefix shadow, `Kernel::with_prefix_shadow` (ledger #4984), off by default;
+# serving unchanged. Additive: a patch.
 # 0.5.11: verb and opt-in dependency trace notes (ledger #4773). Additive.
 # 0.5.7: clean reuse ON by default (ledger #4598): a clean cached answer is served at any depth within
 # the budget; `with_clean_reuse(false)` keeps the old rule. A default change, no API change.
@@ -22,7 +37,7 @@ members = ["crates/*"]
 # 0.5.3: `ikigai_vocab::practices`, the PracticeSet renderer (ledger #4562). Additive.
 # 0.5.2: sub-request delegation for statically enumerated grants (ledger #3769). Additive.
 # 0.5.1: `Invocation::optional_arg` and `optional_str` (ledger #4370). Additive.
-version = "0.5.11"
+version = "0.5.18"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Brian Sletten <brian.sletten@gmail.com>"]

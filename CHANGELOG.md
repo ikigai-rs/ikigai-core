@@ -29,9 +29,161 @@
   non-zero wait is refused. A wake is a hint, never proof: read again. This is a patch-level
   addition.
 
-## 0.5.11 (2026-12-09)
+## 0.5.18
 
 ### Added
+
+- **The consulted-prefix shadow says when an answer was kept** (ledger #5008). With
+  `Kernel::with_prefix_shadow(true)`, a computed answer's span carries `KEPT_NOTE` (`"kept"`:
+  `chain` or `leaf`, the key it was kept under) whenever the kernel kept it, the same event
+  the shadow records. A served answer, an answer not kept and a failure never carry it. With
+  the shadow off no note is added. Nothing persisted changes.
+
+### Changed
+
+- **`PREFIX_NOTE`'s EXACT form carries the chain's length** (ledger #5008): `exact/3` where it
+  was `exact`; a reader that matched the bare word now matches the `exact/` prefix.
+
+## 0.5.17
+
+### Added
+
+- **The pinned clock and the grant as kernel resources** (ledger #4856, design
+  `docs/design/context-reads.md`, "The facts as resources"). `urn:kernel:clock` answers the
+  innermost temporal corridor of the chain it is asked in (name, pinned instant, `fixed` or
+  `ticking`), or `live`; it is keyed by the chain and cached only under a fixed corridor.
+  `urn:kernel:grant` answers the grant of the endpoint that issued the request, or "no grant"; it
+  is cached under a key that includes the grant's prefix and capability, so two issuers with
+  different grants never share an answer. Both have a text and a Turtle face, take no argument
+  naming an endpoint, and appear in the catalog. The Turtle faces add `ik:ClockReading`,
+  `ik:clockKind`, `ik:corridor`, `ik:pinnedMillis`, `ik:GrantReading` and `ik:granted`: the
+  JSON-LD context is regenerated and needs a vocab publish and a `/ns` deploy. Nothing
+  persisted changes.
+- **The consulted-prefix shadow says what each request recorded** (ledger #4991, design
+  `docs/design/consulted-prefix-key.md`). With `Kernel::with_prefix_shadow(true)`, every
+  answer's trace span carries `PREFIX_NOTE` (`"prefix"`: `R/length`, e.g. `2/4`, or `exact`)
+  and `ENTERED_NOTE` (`"entered"`: the members the request's own resolution entered, in walk
+  order, by the labels the `scope` note uses), computed or served, under the chain's key or
+  the leaf key. With the shadow off no note is added. Nothing persisted changes.
+
+### Changed
+
+- **A leaf hit reports its own resolution's position to the shadow** (ledger #4991). With the
+  leaf key and the shadow both on, a hit on a leaf entry used to report no prefix, which made
+  every composite above it EXACT and left the two keys together unmeasurable; it now reports
+  `R` as the position of the member that answered it in the current chain, re-based by its
+  parent like any sub-answer. The design note states why that is sound, the grants case
+  included. Only the shadow's counts change; nothing served does, and counts with the leaf key
+  off are unchanged.
+
+## 0.5.16
+
+### Changed
+
+- **Resolution trees now have a request limit** (ledger #4985). By default a root issue
+  may issue 1,000,000 sub-requests. Each costs one unit, including a cache hit.
+  A warm cache can answer where a cold one is refused, never with a different answer;
+  clean reuse makes the same trade for depth. Further requests return `OverBudget`.
+  Hosts can set `Kernel::with_max_requests` and narrow a run with
+  `IssueContext::with_request_limit`. Cut retries share the pool. If a retry exhausts
+  it, the kernel returns the last completed answer marked as having crossed a cut.
+  The bound restarts where the run context is dropped, including the `Issuer` methods
+  `issue_at_depth`, `issue_recording`, `issue_in_scope`, `issue_scoped` and
+  `issue_with_parent`, and wrappers using the default `issue_in_context`.
+  Remote kernels have their own limits. **Upgrade** requires no persisted state changes.
+  The API is additive and patch-level. The default changes behavior for larger trees.
+
+## 0.5.15
+
+### Added
+
+- **The consulted-prefix shadow** (ledger #4984, stage 1 of ledger #548, design
+  `docs/design/consulted-prefix-key.md`). `Kernel::with_prefix_shadow(true)` records, for every
+  kept answer, the prefix of its resolution chain the answer was a function of (`R` members in
+  consulted order: its own resolution's answering member and each sub-answer's prefix, re-based
+  onto its chain; a cache hit reports the `R` kept with its entry; a miss, a selection or a
+  `Meta` is EXACT; with host grants declared the prefix also holds whether the chain is
+  confined, which decides an endpoint's grant beyond `R`), and counts what a key on that
+  prefix would have shared: `Kernel::prefix_shadow_counts` (`PrefixShadowCounts`) and a `prefix shadow` line on the
+  `urn:kernel:cache` text face. A measurement only: no lookup, store, answer or trace changes,
+  and the table is bounded (`SHADOW_KEYS`). Off by default, and off nothing changes. Additive:
+  a patch. Nothing persisted changes.
+
+## 0.5.14
+
+### Changed
+
+- **A kernel's grants are fixed once it has served a request** (ledger #4959).
+  `Kernel::try_with_grants` returns the new `GrantError::AfterServing`, and `with_grants`
+  panics with it, once the kernel has served any request, internal and failed ones
+  included. Before this, grants could be added to a kernel that had served requests (it
+  is taken by value, so only before it is shared) with nothing flushed: a composite that
+  caught a refusal kept its cached answer, keyed without the grant table, and served it
+  under the new authority. Grants declared before the first request, and repeated calls
+  before it, work as before. `GrantError` is `#[non_exhaustive]`, so this is additive.
+
+
+## 0.5.13
+
+### Added
+
+- **Leaf key: the pinned-clock and grant reads are recorded, and an answer varies on what its
+  run read** (ledger #4855, design `docs/design/context-reads.md`). Only with
+  `Kernel::with_leaf_key(true)`; off, nothing changes. `Invocation::pinned_now`, `clock_pinned`,
+  `now` (on a fixed corridor's instant) and `grant` are recorded as `ContextReads`; `grant` no
+  longer makes a run reach out. The temporal corridor leaves the base leaf key, so a leaf that
+  never reads the time is shared across corridors and live, and a leaf that reads its grant is
+  shared between chains with an equal grant. A run that read a set stores a marker under the
+  base key and its answer under a secondary key of the set and its values. `urn:kernel:cache`
+  shows `varies` and marker rows; traces carry `LEAF_VARIES_NOTE`. The Turtle face adds
+  `ik:variesOnClock`, `ik:variesOnGrant` and `ik:leafMarker`: the JSON-LD context is
+  regenerated and needs a vocab publish and a `/ns` deploy. Nothing persisted changes.
+
+### Fixed
+
+- **A hidden refusal now depends on what a miss depends on** (ledger #4795). Since ledger
+  #2176, an existence-sensitive endpoint answers a caller it refuses with the same error
+  and trace as a name that is not bound. The dependency set still differed. A composite
+  that caught a real miss inside a `Threaded` or dynamic space depended on that space's
+  thread. A composite that caught a hidden refusal did not. `Representation::threads`,
+  `urn:kernel:explain` and `urn:kernel:dependents` showed the difference. A hidden refusal
+  now records the thread of every changeable space its walk reached, as a miss does, so
+  the two dependency sets differ only in the name asked. Each `Threaded`, dynamic or
+  framed space notes its thread on a hit as it does on a miss, so a space that decorates
+  its hits with an endpoint type of its own (an interception or naming overlay) hides no
+  thread beneath it. Known limit: a miss also walks the spaces after the one holding the
+  door (a later `Fallback` member, an outer chain layer), and a changeable one there is
+  in the miss's set only. A test pins this. This also changes what a cut
+  reaches: a composite that cached "not there" over a hidden door is now recomputed when
+  that space's thread is cut, for example by a swap that changes its bindings. A change of
+  grant is a change of cache key, as before. This is a patch-level change. **Upgrade:**
+  nothing to do; nothing persisted changes.
+
+## 0.5.12
+
+### Changed
+
+- **The leaf key's per-request identity costs less** (ledger #4854). With
+  `Kernel::with_leaf_key(true)`, a request now computes the capability fingerprint once and
+  uses it for both keys. Each instance's thread is named once, when the instance is
+  registered, not on every request. The route hops are peeled by borrowing, not cloning.
+  No partition, answer, sharing or `CacheCounts` value changes. Measured with
+  `--example leaf_key` (Linux x86_64, 16 cores): the switch's cost on a leaf hit fell from
+  about 215 ns to about 130 ns. On a new edit-stream point (cheap leaves probed between
+  edits), the cost per probed lookup fell from about +150 ns to about +50 ns. This is a
+  patch-level change. **Upgrade:** nothing to do; the cache is in memory.
+
+## 0.5.11
+
+### Added
+
+- **Fitted-only action selection** (ledger #4808). Pass `match=fitted` to
+  `urn:kernel:actions` with at least one class in `types` to omit actions
+  that take no inputs, on both the plain-text and Turtle faces. In Rust,
+  set `ActionQuery::fitted_only`; with no present classes it returns no
+  matches. The default keeps the existing selection behavior. Nothing is
+  persisted or needs migration. When an older kernel's engine routes
+  `match=fitted`, it refuses with its ordinary “declares no argument” message.
 
 - **An opt-in leaf key: an answer computed without a sub-request is shared across scopes and
   survives a route cut** (ledger #4844, design `docs/design/leaf-cache-across-arrangements.md`).
@@ -148,6 +300,13 @@
   preserving policy ordering and victim choices (ledger #4752). This is a patch-level change.
 
 ### Fixed
+
+- **`declare` builds for browsers with a fresh dependency resolution** (ledger #4850).
+  Enable the `wasm_js` backend for getrandom 0.4 as well as 0.3 on
+  `wasm32-unknown-unknown`. This is a patch.
+
+  **Upgrade:** once consumers require this release, they may drop their own getrandom 0.4
+  `wasm_js` workaround for `declare`.
 
 - Requests made from a self-delegating mapper and directly from the same level now share
   a cache entry when the mapper's found path differs only by consecutive copies of that

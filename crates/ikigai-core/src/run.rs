@@ -191,9 +191,12 @@ impl RetryBudget {
 
 /// A shared, only-narrowing count: what [`RetryBudget`] and [`MemoryBudget`] are. A child
 /// has its own limit AND draws from every pool above it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Pool(Arc<PoolCell>);
 
+pub(crate) const REQUEST_LIMIT_EXCEEDED: &str = "request limit exceeded";
+
+#[derive(Debug)]
 struct PoolCell {
     left: AtomicU64,
     parent: Option<Pool>,
@@ -642,9 +645,13 @@ impl fmt::Debug for RetryBudget {
 /// under it with [`Kernel::issue_with_context`](crate::Kernel::issue_with_context). Both
 /// halves only ever NARROW: [`with_not_after`](Self::with_not_after) keeps the earlier
 /// deadline, [`with_retry_limit`](Self::with_retry_limit) and
-/// [`with_memory_limit`](Self::with_memory_limit) the smaller count, and the kernel
+/// [`with_memory_limit`](Self::with_memory_limit) and
+/// [`with_request_limit`](Self::with_request_limit) the smaller count, and the kernel
 /// narrows each count again to what each request's capability is entitled to. So a peer that
 /// carries a context across a wire can shorten its own budget, never lengthen it.
+///
+/// Clones share their pools, including across root issues when a host passes clones. A
+/// context without a request pool gets a fresh kernel limit on each root issue.
 ///
 /// `#[non_exhaustive]` and opaque: later halves (a fuel budget, ledger #1889) are added here
 /// without a new seam.
@@ -664,6 +671,7 @@ pub struct IssueContext {
     retries: Option<RetryBudget>,
     not_after: Option<Time>,
     memory: Option<MemoryBudget>,
+    requests: Option<Pool>,
     /// A body handed to ONE request by content id (ledger #2239): what a plan attaches
     /// for an incremental step, resolved only by an invocation whose request carries
     /// `ArgRef::Content` of that id. In-process: it never crosses a wire.
@@ -672,6 +680,13 @@ pub struct IssueContext {
     /// sub-request, or a Source whose action declares `resend_unsafe`. Present only on a
     /// top-level request of a kernel built with `Kernel::with_cut_retries`.
     pub(crate) unresendable: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The host grant of the invocation that ISSUED this request (ledger #4856): what
+    /// `urn:kernel:grant` answers. Set only by `Invocation` as it issues a sub-request
+    /// (from its own crate-private grant), and dropped on admission, so an invocation's
+    /// own context never carries its issuer's grant into the sub-requests it issues.
+    /// Crate-private, as `with_grant` is: an endpoint that could set it could read
+    /// another endpoint's delegation.
+    pub(crate) issuer_grant: Option<Arc<crate::grant::Grant>>,
 }
 
 /// A body attached to a run by content id ([`IssueContext::attached`]).
@@ -727,9 +742,8 @@ impl fmt::Debug for Attached {
 }
 
 impl IssueContext {
-    /// An empty context: no pool and no deadline. What every request ran under before
-    /// 0.1.108, and what [`Kernel::issue`](crate::Kernel::issue) still uses; the kernel
-    /// mints the byte pool from the capability (ledger #2238).
+    /// An empty context: no pool and no deadline. The kernel mints the byte and request
+    /// pools on admission when the host has not set them.
     pub fn new() -> Self {
         IssueContext::default()
     }
@@ -768,6 +782,46 @@ impl IssueContext {
             None => MemoryBudget::new(bytes),
         });
         self
+    }
+
+    /// Limit the number of sub-requests in this run. Clones share the pool; repeated
+    /// calls can only narrow it. The root request itself does not spend a unit.
+    pub fn with_request_limit(mut self, requests: u64) -> Self {
+        self.requests = Some(match self.requests {
+            Some(pool) => pool.narrowed(requests),
+            None => Pool::new(requests),
+        });
+        self
+    }
+
+    /// Requests remaining in the shared pool, or `None` before the kernel admits it.
+    pub fn requests_remaining(&self) -> Option<u64> {
+        self.requests.as_ref().map(Pool::remaining)
+    }
+
+    /// Charge issued requests, including cache hits, before lookup or evaluation.
+    /// Retry a contested take against the new remainder, including any narrower pool.
+    pub(crate) fn charge_requests(&self, amount: u64) -> crate::Result<()> {
+        if amount == 0 {
+            return Ok(());
+        }
+        let pool = self
+            .requests
+            .as_ref()
+            .expect("kernel admitted the request pool");
+        let mut charge = amount;
+        while !pool.try_take(charge) {
+            charge = pool.remaining().min(amount);
+            if charge == 0 {
+                break;
+            }
+        }
+        if charge < amount {
+            return Err(crate::Error::OverBudget {
+                detail: REQUEST_LIMIT_EXCEEDED.into(),
+            });
+        }
+        Ok(())
     }
 
     /// The run's byte pool, `None` until a door or the kernel mints one. Every request
@@ -810,9 +864,24 @@ impl IssueContext {
             retries,
             not_after: self.not_after,
             memory: Some(memory),
+            requests: self.requests,
             attached: self.attached,
             unresendable: self.unresendable,
+            // Admitted into a new invocation: whose grant it is, the kernel sets from the
+            // table, never from the context the request arrived with (ledger #4856).
+            issuer_grant: None,
         }
+    }
+
+    /// This context carrying the issuing invocation's grant (ledger #4856), or none.
+    pub(crate) fn with_issuer_grant(mut self, grant: Option<Arc<crate::grant::Grant>>) -> Self {
+        self.issuer_grant = grant;
+        self
+    }
+
+    /// The grant of the invocation that issued this request, if it had one.
+    pub(crate) fn issuer_grant(&self) -> Option<&Arc<crate::grant::Grant>> {
+        self.issuer_grant.as_ref()
     }
 
     /// This context with `body` attached under `id` (ledger #2239): what

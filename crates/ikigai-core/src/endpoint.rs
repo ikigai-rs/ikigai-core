@@ -582,6 +582,18 @@ struct Recorded {
     /// #4844): what makes a run not a leaf. Set on every recorded sub-request,
     /// whatever its outcome, and by `select_transreptor*` and `select_action`.
     reached_out: AtomicBool,
+    /// What the run read of its context without a sub-request (ledger #4855): the pinned
+    /// clock and the grant, as [`ContextReads`](crate::ContextReads) bits.
+    context_reads: std::sync::atomic::AtomicU8,
+    /// The consulted-prefix shadow (ledger #4984), recorded only when the kernel turned
+    /// it on ([`Invocation::recording_prefix`]): the chain members each sub-answer was
+    /// a function of, and whether one of them needed its whole chain.
+    prefix_recording: AtomicBool,
+    consulted: Mutex<crate::prefix::Consulting>,
+    /// It read its resolution chain through selection (`select_transreptor*`,
+    /// `select_action`): selection walks every member, so its answer needs the whole
+    /// chain (ledger #4984).
+    selected: AtomicBool,
 }
 
 /// What a resolution depended on before it FAILED: the meet of its sub-requests'
@@ -632,6 +644,14 @@ pub struct Dependencies {
     /// by the kernel beside `reach`; `true` when the issuer cannot say, and the issuing
     /// invocation still marks itself unclean on a `DepthExceeded` it is handed.
     pub(crate) clean: bool,
+    /// The members of the chain the resolution was issued in that its answer was a
+    /// function of, in consulted order (ledger #4984, the consulted-prefix shadow): its
+    /// chain's first `R` members, by [`MemberId`](crate::space::MemberId). Written by the
+    /// kernel only with [`Kernel::with_prefix_shadow`](crate::Kernel::with_prefix_shadow)
+    /// on, and only for an answer that does not need the whole chain; `None` means
+    /// EXACT (the whole chain, or the issuer cannot say), so a reader may only ever
+    /// count it as more.
+    pub(crate) consulted: Option<Arc<[crate::space::MemberId]>>,
 }
 
 impl Dependencies {
@@ -644,6 +664,7 @@ impl Dependencies {
             failure_until: None,
             reach: 0,
             clean: true,
+            consulted: None,
         }
     }
 }
@@ -746,6 +767,12 @@ impl Recorded {
         self.reached_out.store(true, Ordering::Relaxed);
         self.reach
             .fetch_max(carried.reach.max(at), Ordering::Relaxed);
+        if self.prefix_recording.load(Ordering::Relaxed) {
+            self.consulted
+                .lock()
+                .expect("consulted lock")
+                .absorb(carried.consulted.as_deref());
+        }
         if !carried.clean || matches!(result, Err(Error::DepthExceeded { .. })) {
             self.unclean.store(true, Ordering::Relaxed);
         }
@@ -1228,6 +1255,7 @@ impl<'a> Invocation<'a> {
     /// assert!(!kernel.is_cached(&stamp(), &cap));
     /// ```
     pub fn clock_pinned(&self) -> bool {
+        self.read_context(crate::leaf::ContextReads::TEMPORAL);
         self.scope.clock().is_some()
     }
 
@@ -1369,6 +1397,7 @@ impl<'a> Invocation<'a> {
     /// assert_eq!(block_on(kernel.issue_in(stamp(), &cap, nested)).unwrap().bytes, b"3000");
     /// ```
     pub fn pinned_now(&self) -> Option<Time> {
+        self.read_context(crate::leaf::ContextReads::TEMPORAL);
         self.scope.instant()
     }
 
@@ -1425,8 +1454,18 @@ impl<'a> Invocation<'a> {
     /// capability). Crate-private for the reason [`with_depth`](Self::with_depth) is: an
     /// endpoint that could replace its pool could refill it.
     pub(crate) fn with_run(mut self, run: crate::run::IssueContext) -> Self {
-        self.run = run;
+        // An invocation's own context never carries its issuer's grant: the grant a
+        // sub-request of THIS invocation names is this one's (ledger #4856).
+        self.run = run.with_issuer_grant(None);
         self
+    }
+
+    /// `run` as a sub-request of this invocation carries it (ledger #4856): naming this
+    /// invocation's own grant as the issuer's, which is what `urn:kernel:grant` answers.
+    /// The grant comes from this invocation's crate-private state, set by the kernel at
+    /// dispatch, never from the request or anything an endpoint can set.
+    fn issuing_run(&self, run: crate::run::IssueContext) -> crate::run::IssueContext {
+        run.with_issuer_grant(self.grant.clone())
     }
 
     /// The run's **retry pool** (ledger #1546): how many failed requests may still be
@@ -1641,6 +1680,16 @@ impl<'a> Invocation<'a> {
             run = run.with_retry_limit(retries);
         }
         self.reborrow_with_run(run)
+    }
+
+    /// Reborrow with at most `requests` sub-requests remaining, shared with the parent.
+    pub fn with_request_limit(&self, requests: u64) -> Invocation<'_> {
+        self.reborrow_with_run(self.run.clone().with_request_limit(requests))
+    }
+
+    /// The remaining number of sub-requests in this run, if a pool is present.
+    pub fn requests_remaining(&self) -> Option<u64> {
+        self.run.requests_remaining()
     }
 
     /// **The same invocation, with its run's byte pool no larger than `bytes`**: a reborrow
@@ -2097,12 +2146,12 @@ impl<'a> Invocation<'a> {
     /// no grant covers, for one a confinement answered, and for any invocation the kernel
     /// did not build.
     ///
-    /// Reading it makes the run not a leaf ([`Kernel::with_leaf_key`](crate::Kernel::with_leaf_key),
-    /// ledger #4844): the grant depends on how the chain answered (none after a
-    /// confinement, the space-reported name when a space rewrote it), which the leaf key
-    /// does not hold.
+    /// Reading it is recorded ([`ContextReads`](crate::ContextReads), ledger #4855): with
+    /// [`Kernel::with_leaf_key`](crate::Kernel::with_leaf_key) on, the answer is keyed by
+    /// the grant this request got (none after a confinement, the space-reported name when
+    /// a space rewrote it), so it is shared only with a request that got an equal one.
     pub fn grant(&self) -> Option<&Capability> {
-        self.recorded.reached_out.store(true, Ordering::Relaxed);
+        self.read_context(crate::leaf::ContextReads::GRANT);
         self.grant.as_deref().map(crate::grant::Grant::capability)
     }
 
@@ -2208,7 +2257,7 @@ impl<'a> Invocation<'a> {
                 trace,
                 self.scope.clone(),
                 self.depth + 1,
-                self.run.clone(),
+                self.issuing_run(self.run.clone()),
             )
             .await;
         // Recorded on BOTH branches — a failure is a dependency too (see
@@ -2254,7 +2303,7 @@ impl<'a> Invocation<'a> {
                 self.trace.clone(),
                 self.scope.clone(),
                 self.depth + 1,
-                run,
+                self.issuing_run(run),
             )
             .await;
         self.recorded
@@ -2529,10 +2578,40 @@ impl<'a> Invocation<'a> {
         self.recorded.note_own(std::iter::once(thread));
     }
 
+    /// Record that the run read `fact` of its context (ledger #4855).
+    fn read_context(&self, fact: crate::leaf::ContextReads) {
+        self.recorded
+            .context_reads
+            .fetch_or(fact.bits(), Ordering::Relaxed);
+    }
+
+    /// What this run read of its context (ledger #4855). Kernel use.
+    pub(crate) fn context_reads(&self) -> crate::leaf::ContextReads {
+        crate::leaf::ContextReads::from_bits(self.recorded.context_reads.load(Ordering::Relaxed))
+    }
+
     /// Whether this invocation issued a sub-request or read its resolution chain through
     /// selection (ledger #4844): false makes this run's answer a leaf answer. Kernel use.
     pub(crate) fn reached_out(&self) -> bool {
         self.recorded.reached_out.load(Ordering::Relaxed)
+    }
+
+    /// Record what each sub-answer consulted of its chain from here on (ledger #4984):
+    /// kernel use, when its consulted-prefix shadow is on.
+    pub(crate) fn recording_prefix(&self, on: bool) {
+        self.recorded.prefix_recording.store(on, Ordering::Relaxed);
+    }
+
+    /// What this invocation's sub-answers consulted, each as members of the chain it
+    /// was issued in, and whether this run needs its whole chain (a sub-answer that
+    /// did, or a selection). Taken, once, by the kernel (ledger #4984).
+    pub(crate) fn take_consulted(&self) -> crate::prefix::Consulting {
+        let mut consulted =
+            std::mem::take(&mut *self.recorded.consulted.lock().expect("consulted lock"));
+        if self.recorded.selected.load(Ordering::Relaxed) {
+            consulted.exact = true;
+        }
+        consulted
     }
 
     /// Record the cone's parts from here on (ledger #4681): kernel use, when its cone
@@ -2588,6 +2667,7 @@ impl<'a> Invocation<'a> {
     /// corridor shadows is the one named — exactly what the step would resolve to.
     pub fn select_transreptor(&self, from: &str, to: &str) -> Option<Vec<TransreptionStep>> {
         self.recorded.reached_out.store(true, Ordering::Relaxed);
+        self.recorded.selected.store(true, Ordering::Relaxed);
         self.issuer?.select_transreptor_in(from, to, &self.scope)
     }
 
@@ -2602,6 +2682,7 @@ impl<'a> Invocation<'a> {
         policy: &TransreptionPolicy,
     ) -> Option<Vec<TransreptionStep>> {
         self.recorded.reached_out.store(true, Ordering::Relaxed);
+        self.recorded.selected.store(true, Ordering::Relaxed);
         self.issuer?
             .select_transreptor_in_with(from, to, &self.scope, policy)
     }
@@ -2616,6 +2697,7 @@ impl<'a> Invocation<'a> {
     /// action the confined sub-request could not then resolve.
     pub fn select_action(&self, present: &[&str]) -> Vec<ActionMatch> {
         self.recorded.reached_out.store(true, Ordering::Relaxed);
+        self.recorded.selected.store(true, Ordering::Relaxed);
         match self.issuer {
             Some(issuer) => issuer.select_action_in(present, &self.scope),
             None => Vec::new(),
@@ -2673,8 +2755,9 @@ impl<'a> Invocation<'a> {
                 // …and the nesting depth: a spawned branch is one deeper than
                 // this invocation, exactly as a sequential `issue` would be.
                 let depth = self.depth + 1;
-                // …and the run: one pool and one deadline across the spawn.
-                let run = self.run.clone();
+                // …and the run: one pool and one deadline across the spawn, carrying
+                // this invocation's grant as the issuer's (ledger #4856).
+                let run = self.issuing_run(self.run.clone());
                 spawner.spawn(Box::pin(async move {
                     let outcome = issuer
                         .issue_in_context(request, &capability, parent, trace, scope, depth, run)
@@ -2778,12 +2861,16 @@ impl<'a> Invocation<'a> {
     /// even if fixed. For cacheable as-of data use [`pinned_now`](Self::pinned_now).
     pub fn now(&self) -> Option<Time> {
         let now = self.world_time();
-        if now.is_some()
-            && !(self.clock.is_none()
+        if now.is_some() {
+            if self.clock.is_none()
                 && self.scope.clock().is_some_and(|clock| clock.is_fixed())
-                && now == self.pinned_now())
-        {
-            self.recorded.live_clock.store(true, Ordering::Relaxed);
+                && now == self.scope.instant()
+            {
+                // The corridor's pinned instant: a read of the corridor (ledger #4855).
+                self.read_context(crate::leaf::ContextReads::TEMPORAL);
+            } else {
+                self.recorded.live_clock.store(true, Ordering::Relaxed);
+            }
         }
         now
     }
@@ -3050,6 +3137,8 @@ impl<'a> Invocation<'a> {
             failure_until: None,
             reach: self.reach(),
             clean: self.is_clean(),
+            // A failure carries no prefix: a fallback built on it counts as EXACT.
+            consulted: None,
         }
     }
 

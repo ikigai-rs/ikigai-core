@@ -41,7 +41,7 @@
 //! (see [`alias`](crate::alias)) with its per-rule hop and miss counters.
 //! `source urn:kernel:catalog` is the self-describing endpoint graph, and
 //! `source urn:kernel:actions types=<classes>` lists the endpoints those typed entities
-//! could drive (selection as a resource).
+//! could drive. Add `match=fitted` to omit actions that require no inputs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -384,6 +384,9 @@ pub const UNDECLARED_FAILURE_NOTE: &str = "undeclared-failure";
 /// that also pays for resolution hops; ikigai's counts sub-request nesting only.
 pub const DEFAULT_MAX_DEPTH: u32 = 64;
 
+/// Default number of sub-requests permitted in one resolution tree.
+pub const DEFAULT_MAX_REQUESTS: u64 = 1_000_000;
+
 /// The longest a [`Kernel`] caches a failure for, unless the host says otherwise
 /// ([`Kernel::with_failure_ceiling`]): five minutes. An endpoint states a failure's
 /// expiry ([`Invocation::failure_expires_at`](crate::Invocation::failure_expires_at));
@@ -628,6 +631,196 @@ pub const UNCACHED_NOTE: &str = "uncached";
 /// stored or meant to be stored under it. Never on a kernel with the leaf key off, so its
 /// events are byte-identical to before.
 pub const LEAF_NOTE: &str = "leaf";
+
+/// The [`TraceEvent::notes`] key under which the kernel names what a leaf entry VARIES on
+/// (ledger #4855, [`crate::ContextReads`]): `clock`, `grant` or `clock,grant`, beside
+/// [`LEAF_NOTE`], on a step whose answer was served from or stored under a secondary key.
+/// Absent when the run read nothing of its context.
+pub const LEAF_VARIES_NOTE: &str = "leaf-varies";
+
+/// The [`TraceEvent::notes`] key under which the **consulted-prefix shadow** (ledger
+/// #4984, [`Kernel::with_prefix_shadow`]) reports what the answer a span served was a
+/// function of (ledger #4991): `R/length`, the number of the chain's members it consulted
+/// in [`Scope`] order beside the chain's length (the root counted), e.g. `2/4`; or
+/// `exact/length`, e.g. `exact/3`, when it needed the whole chain (a miss on the way, a
+/// selection, a `Meta`, a sub-answer that could not say). The length is the same in both
+/// forms, so a reader has it without parsing [`SCOPE_NOTE`]; and an EXACT answer is a
+/// function of a chain of exactly that length, never a prefix of a longer one (ledger
+/// #5008). On every answer's span, computed or served from the cache, under the chain's
+/// key or the leaf key. Never on a kernel with the shadow off, so its events are
+/// byte-identical to before; and never on a failure's or a kernel operation's span.
+///
+/// ```
+/// use std::sync::{Arc, Mutex};
+/// use futures::executor::block_on;
+/// use ikigai_core::{
+///     AsyncFnEndpoint, Capability, EndpointSpace, Error, Exact, FnEndpoint, Iri, Kernel,
+///     ReprType, Representation, Request, Scope, TraceEvent, Tracer, Verb, PREFIX_NOTE,
+/// };
+///
+/// fn text(body: &str) -> Representation {
+///     Representation::new(ReprType::new("text/plain"), body.as_bytes().to_vec()).cacheable()
+/// }
+/// struct Collect(Mutex<Vec<TraceEvent>>);
+/// impl Tracer for Collect {
+///     fn record(&self, event: TraceEvent) {
+///         self.0.lock().unwrap().push(event);
+///     }
+/// }
+/// let iri = |s: &str| Iri::parse(s).unwrap();
+/// // ⟨A, B, root⟩: A answers `urn:x`, so B and the root are never consulted for it.
+/// // `urn:f` asks for a name nothing binds and catches the miss: it needed every member.
+/// let a = EndpointSpace::new()
+///     .bind(Exact::new("urn:x"), FnEndpoint::new("x", |_| Ok(text("x"))))
+///     .bind(
+///         Exact::new("urn:f"),
+///         AsyncFnEndpoint::new("f", |inv| {
+///             Box::pin(async move {
+///                 match inv.source(&Iri::parse("urn:absent").unwrap()).await {
+///                     Err(Error::Unresolved(_)) => Ok(text("fallback")),
+///                     other => other,
+///                 }
+///             })
+///         }),
+///     );
+/// let chain = Scope::empty()
+///     .with_named(iri("urn:ctx:b"), Arc::new(EndpointSpace::new()))
+///     .with_named(iri("urn:ctx:a"), Arc::new(a));
+/// let kernel = Kernel::new(Arc::new(EndpointSpace::new())).with_prefix_shadow(true);
+/// let collect = Arc::new(Collect(Mutex::new(Vec::new())));
+/// kernel.set_tracer(collect.clone());
+/// let cap = Capability::root();
+/// for name in ["urn:x", "urn:x", "urn:f"] {
+///     block_on(kernel.issue_in(Request::new(Verb::Source, iri(name)), &cap, chain.clone()))
+///         .unwrap();
+/// }
+/// let prefixes: Vec<(String, bool, String)> = collect.0.lock().unwrap().iter()
+///     .filter(|e| e.target != "urn:absent")
+///     .map(|e| {
+///         let note = e.notes.iter().find(|(k, _)| k == PREFIX_NOTE).unwrap();
+///         (e.target.clone(), e.cache_hit, note.1.clone())
+///     })
+///     .collect();
+/// assert_eq!(prefixes, [
+///     ("urn:x".to_string(), false, "1/3".to_string()), // computed
+///     ("urn:x".to_string(), true, "1/3".to_string()),  // served: the R kept with its entry
+///     // EXACT, and the length of the chain it needed: A, B and the root.
+///     ("urn:f".to_string(), false, "exact/3".to_string()),
+/// ]);
+/// ```
+pub const PREFIX_NOTE: &str = "prefix";
+
+/// The [`TraceEvent::notes`] key under which the **consulted-prefix shadow** (ledger
+/// #4984, [`Kernel::with_prefix_shadow`]) names the members of the chain the request's OWN
+/// resolution entered, in the order it walked them (ledger #4991): space-separated, each by
+/// the label [`SCOPE_NOTE`] gives it (a named corridor's IRI, `_:{n}` for an anonymous one,
+/// `@` and its name for a level, `root`), up to and including the member that answered; a
+/// member a sealed name was walked past is left out. `none` when it entered no member (a
+/// stream builtin, answered ahead of the chain). It is this request's walk only, never its
+/// sub-requests': [`PREFIX_NOTE`] is the answer's whole closure. On the same spans as
+/// [`PREFIX_NOTE`], served or computed; never with the shadow off.
+///
+/// ```
+/// use std::sync::{Arc, Mutex};
+/// use futures::executor::block_on;
+/// use ikigai_core::{
+///     Capability, EndpointSpace, Exact, FnEndpoint, Iri, Kernel, ReprType, Representation,
+///     Request, Scope, TraceEvent, Tracer, Verb, ENTERED_NOTE,
+/// };
+///
+/// struct Collect(Mutex<Vec<TraceEvent>>);
+/// impl Tracer for Collect {
+///     fn record(&self, event: TraceEvent) {
+///         self.0.lock().unwrap().push(event);
+///     }
+/// }
+/// let iri = |s: &str| Iri::parse(s).unwrap();
+/// let root = EndpointSpace::new().bind(
+///     Exact::new("urn:x"),
+///     FnEndpoint::new("x", |_| {
+///         Ok(Representation::new(ReprType::new("text/plain"), b"x".to_vec()))
+///     }),
+/// );
+/// // ⟨urn:ctx:a, urn:ctx:b, root⟩ (the corridor injected last is walked first): the walk
+/// // enters A and B, both miss, and the root answers.
+/// let chain = Scope::empty()
+///     .with_named(iri("urn:ctx:b"), Arc::new(EndpointSpace::new()))
+///     .with_named(iri("urn:ctx:a"), Arc::new(EndpointSpace::new()));
+/// let kernel = Kernel::new(Arc::new(root)).with_prefix_shadow(true);
+/// let collect = Arc::new(Collect(Mutex::new(Vec::new())));
+/// kernel.set_tracer(collect.clone());
+/// block_on(kernel.issue_in(Request::new(Verb::Source, iri("urn:x")), &Capability::root(), chain))
+///     .unwrap();
+/// let events = collect.0.lock().unwrap();
+/// let entered = events[0].notes.iter().find(|(k, _)| k == ENTERED_NOTE).unwrap();
+/// assert_eq!(entered.1, "urn:ctx:a urn:ctx:b root");
+/// ```
+pub const ENTERED_NOTE: &str = "entered";
+
+/// The [`TraceEvent::notes`] key under which the **consulted-prefix shadow** (ledger
+/// #4984, [`Kernel::with_prefix_shadow`]) says the kernel KEPT the answer this span
+/// computed (ledger #5008), paired with the key it was kept under: `chain` (the chain's
+/// key) or `leaf` (the leaf key, [`Kernel::with_leaf_key`]). It marks the same event the
+/// shadow records, so a reader need not infer it. The contract: a computed answer the
+/// kernel kept always carries it; an answer served from the cache never does (it was kept
+/// by the span that computed it), and neither does an answer the kernel did not keep (its
+/// span carries [`UNCACHED_NOTE`] instead), nor a failure's. A kept answer the shadow's
+/// full table could not track still carries it: the note says what the cache did, the
+/// shadow's `untracked` count what the measurement missed. Never on a kernel with the
+/// shadow off, so its events are byte-identical to before.
+///
+/// ```
+/// use std::sync::{Arc, Mutex};
+/// use futures::executor::block_on;
+/// use ikigai_core::{
+///     Capability, EndpointSpace, Exact, FnEndpoint, Iri, Kernel, ReprType, Representation,
+///     Request, Scope, TraceEvent, Tracer, Verb, KEPT_NOTE,
+/// };
+///
+/// struct Collect(Mutex<Vec<TraceEvent>>);
+/// impl Tracer for Collect {
+///     fn record(&self, event: TraceEvent) {
+///         self.0.lock().unwrap().push(event);
+///     }
+/// }
+/// let iri = |s: &str| Iri::parse(s).unwrap();
+/// let text = |body: &str| Representation::new(ReprType::new("text/plain"), body.as_bytes().to_vec());
+/// let x = EndpointSpace::new()
+///     .bind(Exact::new("urn:x"), FnEndpoint::new("x", move |_| Ok(text("x").cacheable())))
+///     // Declares no caching: computed every time, never kept.
+///     .bind(Exact::new("urn:now"), FnEndpoint::new("now", move |_| Ok(text("now"))));
+/// let x = Arc::new(x);
+/// let kernel = Kernel::new(Arc::new(EndpointSpace::new()))
+///     .with_leaf_key(true)
+///     .with_prefix_shadow(true);
+/// let collect = Arc::new(Collect(Mutex::new(Vec::new())));
+/// kernel.set_tracer(collect.clone());
+/// let cap = Capability::root();
+/// let in_chain = |outer: &str| {
+///     Scope::empty().with_named(iri(outer), Arc::new(EndpointSpace::new()))
+///         .with_named(iri("urn:ctx:x"), Arc::clone(&x) as _)
+/// };
+/// // `urn:x` computed in one chain (kept under its key), served from that entry, then
+/// // seen in a second chain (kept under the leaf key); `urn:now` never kept.
+/// for (name, outer) in [("urn:x", "urn:ctx:w1"), ("urn:x", "urn:ctx:w1"),
+///                       ("urn:x", "urn:ctx:w2"), ("urn:now", "urn:ctx:w1")] {
+///     block_on(kernel.issue_in(Request::new(Verb::Source, iri(name)), &cap, in_chain(outer)))
+///         .unwrap();
+/// }
+/// let kept: Vec<(String, bool, Option<String>)> = collect.0.lock().unwrap().iter()
+///     .map(|e| {
+///         let kept = e.notes.iter().find(|(k, _)| k == KEPT_NOTE).map(|(_, v)| v.clone());
+///         (e.target.clone(), e.cache_hit, kept)
+///     })
+///     .collect();
+/// assert_eq!(kept, [
+///     ("urn:x".to_string(), false, Some("chain".to_string())),
+///     ("urn:x".to_string(), true, None),
+///     ("urn:x".to_string(), false, Some("leaf".to_string())),
+///     ("urn:now".to_string(), false, None),
+/// ]);
+/// ```
+pub const KEPT_NOTE: &str = "kept";
 
 /// The [`TraceEvent::notes`] key under which the kernel marks a **revalidated** step
 /// (ledger #2534), paired with the deadline the endpoint gave in milliseconds since the
@@ -956,6 +1149,7 @@ pub struct Kernel {
     /// [`with_max_depth`](Self::with_max_depth) for what it does and does not
     /// bound.
     max_depth: u32,
+    max_requests: u64,
     /// Whether a CLEAN cached answer is reused at any depth within the budget, not only
     /// where its depth consumed still fits (ledger #4581); see
     /// [`with_clean_reuse`](Self::with_clean_reuse). On by default since 0.5.7.
@@ -967,6 +1161,9 @@ pub struct Kernel {
     /// instead of the chain ([`with_leaf_key`](Self::with_leaf_key)). Off by default
     /// (ledger #4844).
     leaf_key: bool,
+    /// The consulted-prefix shadow ([`with_prefix_shadow`](Self::with_prefix_shadow)):
+    /// `None` unless a host turns it on (ledger #4984). It measures and serves nothing.
+    prefix_shadow: Option<Arc<crate::prefix::PrefixShadow>>,
     /// The leaf identities this kernel assigned (ledger #4844): one token per endpoint
     /// instance, never reused. Empty unless the leaf key is on.
     leaf_ids: crate::leaf::LeafIdentities,
@@ -1024,6 +1221,10 @@ pub struct Kernel {
     /// The host's delegations ([`with_grants`](Self::with_grants)): fixed at construction,
     /// never named or enlarged by a request (ledger #3769).
     grants: crate::grant::Grants,
+    /// Whether the kernel has served any request, internal ones included. Once it has, the
+    /// grant table is fixed: [`try_with_grants`](Self::try_with_grants) refuses, because an
+    /// answer cached under the old table would outlive it (ledger #4959).
+    served: AtomicBool,
     /// The registered cut listeners ([`listen`](Self::listen)). With none registered
     /// a cut pays one atomic load for them.
     listeners: Listeners,
@@ -2350,6 +2551,12 @@ struct PreparedListener {
 /// rewritten and defaulted, where it resolved, and the facts of the resolution, moved back
 /// into the async body whole (ledger #4672).
 struct Prepared<'f> {
+    /// The members this request's own resolution consulted (ledger #4984), read only
+    /// with the consulted-prefix shadow on.
+    consulted_at: Option<usize>,
+    /// The members that resolution entered, as [`ENTERED_NOTE`] writes them: only when
+    /// the request is traced and the shadow is on (ledger #4991).
+    entered: Option<String>,
     request: Request,
     parent: Option<u64>,
     incoming: Option<Provenance>,
@@ -2384,6 +2591,12 @@ struct Prepared<'f> {
 /// What [`Kernel::store_computed`] finishes: a computed answer and the facts of the
 /// resolution that produced it, moved out of `issue_answer`'s frame whole (ledger #4672).
 struct Computed<'c, 'f> {
+    /// What this computation consulted of its chain (ledger #4984), read only with the
+    /// consulted-prefix shadow on.
+    consulted: crate::prefix::Reached,
+    /// The members this request's own resolution entered, for [`ENTERED_NOTE`]: only
+    /// when traced with the shadow on (ledger #4991).
+    entered: Option<String>,
     request: Request,
     capability: &'c Capability,
     representation: Representation<crate::Body>,
@@ -2543,9 +2756,11 @@ impl Kernel {
             aliases: None,
             subclass_closure: BTreeMap::new(),
             max_depth: DEFAULT_MAX_DEPTH,
+            max_requests: DEFAULT_MAX_REQUESTS,
             clean_reuse: true,
             cone_validity: crate::cache::forced_shadow(),
             leaf_key: false,
+            prefix_shadow: None,
             leaf_ids: crate::leaf::LeafIdentities::default(),
             cut_retries: None,
             failure_ceiling: DEFAULT_FAILURE_CEILING,
@@ -2561,6 +2776,7 @@ impl Kernel {
             uncached: Mutex::new(UncachedLog::default()),
             seals,
             grants: crate::grant::Grants::default(),
+            served: AtomicBool::new(false),
             listeners: Listeners::default(),
             listener_registry: Default::default(),
             timer: None,
@@ -2792,7 +3008,14 @@ impl Kernel {
 
     /// [`with_grants`](Self::with_grants), with a refusal returned rather than panicked
     /// on, for a host whose grants come from configuration. On `Err` the kernel is
-    /// consumed. Calling it again adds to the table, under the same rules.
+    /// consumed. Calling it again adds to the table, under the same rules, until the
+    /// kernel serves its first request.
+    ///
+    /// ★ Once the kernel has served any request, internal ones included, the table is
+    /// fixed and this returns [`GrantError::AfterServing`](crate::GrantError::AfterServing)
+    /// (ledger #4959). A grant changes authority, and an answer cached under the old table
+    /// (a composite that caught a refusal, say) would otherwise be served under the new one.
+    /// Declare every grant before the first request.
     ///
     /// ```
     /// use std::sync::Arc;
@@ -2826,6 +3049,9 @@ impl Kernel {
         S: IntoIterator<Item = T>,
         T: Into<String>,
     {
+        if *self.served.get_mut() {
+            return Err(crate::GrantError::AfterServing);
+        }
         self.grants = self.grants.extend(&self.root, host, grants)?;
         Ok(self)
     }
@@ -3515,6 +3741,21 @@ impl Kernel {
         self
     }
 
+    /// Set the maximum number of sub-requests per root issue, including cache hits.
+    /// Each sub-request costs one unit, including a cache hit; the root is free.
+    /// A warm cache can answer where a cold one is refused, never with a different
+    /// answer, the same trade clean reuse makes for depth. Defaults to
+    /// [`DEFAULT_MAX_REQUESTS`]. A host may narrow it further in the issue context.
+    ///
+    /// The bound restarts when an issuer drops the run context. This includes
+    /// `Issuer::issue_at_depth`, `issue_recording`, `issue_in_scope`, `issue_scoped`,
+    /// `issue_with_parent` and wrappers using the default `issue_in_context`.
+    /// Remote work and endpoint CPU time are outside the bound.
+    pub fn with_max_requests(mut self, max_requests: u64) -> Self {
+        self.max_requests = max_requests;
+        self
+    }
+
     /// Reuse a **clean** cached answer at any depth within the nesting budget (builder;
     /// ledger #4581). **On by default since 0.5.7** (ledger #4598); `false` restores the rule
     /// of [`with_max_depth`](Self::with_max_depth) exactly: an entry is served at depth `n`
@@ -3686,6 +3927,83 @@ impl Kernel {
     pub fn with_leaf_key(mut self, on: bool) -> Self {
         self.leaf_key = on;
         self
+    }
+
+    /// Record, for every answer this kernel keeps, the PREFIX of its resolution chain the
+    /// answer was a function of, and count what a cache key on that prefix would have
+    /// shared (builder; ledger #4984, stage 1 of ledger #548,
+    /// `docs/design/consulted-prefix-key.md`). **Off by default**, and a measurement
+    /// only, on or off: no lookup, no store, no answer, no trace changes. Read the counts
+    /// with [`prefix_shadow_counts`](Self::prefix_shadow_counts) or on the
+    /// `urn:kernel:cache` text face, which prints a `prefix shadow` line only with the
+    /// switch on.
+    ///
+    /// An answer's prefix is `R` members of its chain in consulted order: the member
+    /// that answered its own resolution, and every member a sub-answer consulted,
+    /// re-based onto this chain; a cache hit reports the `R` recorded with its entry. An
+    /// answer that needs the whole chain (a miss on the way, a `Meta`, a selection, a
+    /// chain-reading kernel operation) is EXACT. The table remembers at most
+    /// [`SHADOW_KEYS`](crate::SHADOW_KEYS) whole keys, so it is bounded beside a
+    /// bounded cache.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use futures::executor::block_on;
+    /// use ikigai_core::{
+    ///     Capability, EndpointSpace, Exact, FnEndpoint, Iri, Kernel, ReprType, Representation,
+    ///     Request, Scope, Verb,
+    /// };
+    ///
+    /// let door = || {
+    ///     let door = FnEndpoint::new("door", |_| {
+    ///         Ok(Representation::new(ReprType::new("text/plain"), b"hi".to_vec()).cacheable())
+    ///     });
+    ///     Arc::new(EndpointSpace::new().bind(Exact::new("urn:door"), door))
+    /// };
+    /// let kernel = Kernel::new(Arc::new(EndpointSpace::new())).with_prefix_shadow(true);
+    /// let cap = Capability::root();
+    /// let iri = |name: &str| Iri::parse(name).unwrap();
+    /// // The corridor `urn:ctx:a` answers, consulted first, ahead of an outer corridor
+    /// // that differs between the two chains and is never asked.
+    /// let chain = |outer: &str| {
+    ///     Scope::empty()
+    ///         .with_named(iri(outer), Arc::new(EndpointSpace::new()))
+    ///         .with_named(iri("urn:ctx:a"), door())
+    /// };
+    /// let get = || Request::new(Verb::Source, iri("urn:door"));
+    /// block_on(kernel.issue_in(get(), &cap, chain("urn:ctx:x"))).unwrap();
+    /// block_on(kernel.issue_in(get(), &cap, chain("urn:ctx:y"))).unwrap();
+    /// // Two entries, as without the switch: serving is unchanged.
+    /// assert_eq!(kernel.cache_len(), 2);
+    /// let counts = kernel.prefix_shadow_counts().unwrap();
+    /// assert_eq!((counts.kept, counts.whole_keys), (2, 2));
+    /// // A key on the consulted prefix ⟨urn:ctx:a⟩ would have held one, and shared it.
+    /// assert_eq!((counts.prefix_keys, counts.shared), (1, 1));
+    /// assert_eq!((counts.consulted_members, counts.chain_members), (2, 6));
+    /// ```
+    pub fn with_prefix_shadow(mut self, on: bool) -> Self {
+        self.prefix_shadow = on.then(Default::default);
+        self
+    }
+
+    /// What the consulted-prefix shadow recorded for `request`'s kept answer in
+    /// `scope`, for a test (ledger #4984).
+    #[cfg(test)]
+    pub(crate) fn prefix_reached(
+        &self,
+        request: &Request,
+        capability: &Capability,
+        scope: &Scope,
+    ) -> Option<crate::prefix::Reached> {
+        let key =
+            CacheKey::new(request.id(), capability_key(capability)).in_scope(scope.fingerprint());
+        self.prefix_shadow.as_ref()?.stored(&key)
+    }
+
+    /// What the consulted-prefix shadow has measured ([`with_prefix_shadow`](Self::with_prefix_shadow)),
+    /// `None` with the switch off.
+    pub fn prefix_shadow_counts(&self) -> Option<crate::prefix::PrefixShadowCounts> {
+        self.prefix_shadow.as_ref().map(|shadow| shadow.counts())
     }
 
     /// Say that `endpoint` changed its behavior IN PLACE (ledger #4844): a reload or a
@@ -4220,6 +4538,8 @@ impl Kernel {
             started,
             scope,
             row,
+            consulted_at,
+            entered,
             ..
         } = hit;
         // A hit credits the row that computed the entry; one the host stored through the
@@ -4262,8 +4582,9 @@ impl Kernel {
                         expiry: Expiry::At(cached.until),
                         threads: cached.threads,
                         failure_until: Some(cached.until),
-                        reach: depth + cached.consumed,
-                        clean: cached.clean,
+                        reach: depth + cached.facts.consumed,
+                        clean: cached.facts.clean,
+                        consulted: None,
                     };
                 }
                 return Some(Err(cached.error));
@@ -4275,43 +4596,87 @@ impl Kernel {
         // request, so a request that issued a sub-request on its last run is under the
         // chain's key. The two lookups count the request once (`cache::Pass`). An offer the
         // second makes turns the request back into an ordinary one (`issue_answer`).
-        let (cached, consumed, stored_row, clean, leaf_hit) = match leaf {
-            Some((leaf_key, plan)) => match self.cache.get_leaf(
-                leaf_key,
-                &plan.identity,
-                started,
-                buffer,
-                incoming,
-                miss,
-                admit,
-            ) {
-                crate::cache::LeafLookup::Hit((cached, consumed, row, clean)) => {
-                    let cached = cached.with_route(&plan.route, |set| {
-                        self.cache
-                            .cone_set(plan.route.clone(), vec![Arc::clone(set)])
-                    });
-                    (cached, consumed, row, clean, true)
+        let mut varies = crate::leaf::ContextReads::NONE;
+        let (cached, facts, stored_row, leaf_hit) = match leaf {
+            Some((leaf_key, plan)) => {
+                // The base key; a marker there names the set to probe the secondary key
+                // with (ledger #4855), under the values this request has for it.
+                let mut found = self.cache.get_leaf(
+                    leaf_key,
+                    &plan.identity,
+                    started,
+                    buffer,
+                    incoming,
+                    miss,
+                    admit,
+                );
+                if let crate::cache::LeafLookup::Marker(set) = found {
+                    varies = set;
+                    // A leaf lookup registers no miss, so it takes a scratch one: the
+                    // secondary key is a local, the guard borrows for the frame.
+                    found = self.cache.get_leaf(
+                        &plan.varied_key(set),
+                        &plan.identity,
+                        started,
+                        buffer,
+                        incoming,
+                        &mut Miss::default(),
+                        admit,
+                    );
+                    // Nothing found under it is a miss, never the marker's own.
+                    if matches!(found, crate::cache::LeafLookup::Marker(_)) {
+                        found = crate::cache::LeafLookup::Miss(None);
+                    }
                 }
-                crate::cache::LeafLookup::Miss(cause) => {
-                    let (cached, consumed, row, clean) = self.cache.get_or_offer_after_leaf(
-                        key, cause, started, buffer, incoming, miss, admit,
-                    )?;
-                    (cached, consumed, row, clean, false)
+                match found {
+                    crate::cache::LeafLookup::Hit((cached, facts, row)) => {
+                        let cached = cached.with_route(&plan.route, |set| {
+                            self.cache
+                                .cone_set(plan.route.clone(), vec![Arc::clone(set)])
+                        });
+                        (cached, facts, row, true)
+                    }
+                    crate::cache::LeafLookup::Marker(_) => unreachable!("handled above"),
+                    crate::cache::LeafLookup::Miss(cause) => {
+                        let (cached, facts, row) = self.cache.get_or_offer_after_leaf(
+                            key, cause, started, buffer, incoming, miss, admit,
+                        )?;
+                        (cached, facts, row, false)
+                    }
                 }
-            },
+            }
             None => {
-                let (cached, consumed, row, clean) = self
+                let (cached, facts, row) = self
                     .cache
                     .get_or_offer(key, started, buffer, incoming, miss, admit)?;
-                (cached, consumed, row, clean, false)
+                (cached, facts, row, false)
             }
         };
         // A hit at depth `d` for an entry that consumed δ reaches `d + δ`: what the
         // issuing invocation's own δ counts (ledger #3792). And it is clean exactly when
         // the stored computation was (ledger #4581).
+        // ★ A HIT REPORTS THE PREFIX RECORDED WITH ITS ENTRY (ledger #4984), counted from
+        // the head of this very chain (the entry's key holds the whole chain's fingerprint),
+        // never a re-traversal. An entry the shadow did not record reports none: EXACT.
+        // ★ A LEAF HIT REPORTS ITS OWN RESOLUTION'S POSITION (ledger #4991): a leaf entry
+        // is kept only for a run that issued no sub-request, so it consulted exactly the
+        // members up to the one that answered it HERE, whatever chain it was kept in (the
+        // soundness argument is in `docs/design/consulted-prefix-key.md`). Read only for a
+        // caller that folds it in or a trace that prints it.
+        let reached = match self.prefix_shadow.as_deref() {
+            Some(shadow) if failed.is_some() || trace.is_some() => Some(if leaf_hit {
+                consulted_at.map(|r| crate::prefix::Reached { r, exact: false })
+            } else {
+                shadow.stored(key)
+            }),
+            _ => None,
+        };
         if let Some(failed) = failed {
-            failed.reach = depth + consumed;
-            failed.clean = clean;
+            failed.reach = depth + facts.consumed;
+            failed.clean = facts.clean;
+            if let Some(reached) = reached {
+                failed.consulted = reached.and_then(|reached| reached.members(scope));
+            }
         }
         // A stored `Replay` is collected by a buffer caller under the run's pool,
         // admitted here only for such a hit: a buffer hit admits nothing.
@@ -4325,6 +4690,12 @@ impl Kernel {
             let mut notes = hit.provenance();
             if let (Some((_, plan)), true) = (leaf, leaf_hit) {
                 notes.push((LEAF_NOTE.to_string(), plan.identity.label()));
+                if !varies.is_empty() {
+                    notes.push((LEAF_VARIES_NOTE.to_string(), varies.to_string()));
+                }
+            }
+            if let Some(reached) = reached {
+                notes.extend(prefix_notes(reached, scope, entered));
             }
             self.trace_record(
                 recording,
@@ -4433,7 +4804,7 @@ impl Kernel {
         depended: &Dependencies,
         taken: crate::cache::CutSnapshot,
         incoming: Option<&Provenance>,
-        depth: crate::cache::DepthFacts,
+        facts: crate::cache::DepthFacts,
         row: u32,
     ) -> Option<(Time, BTreeSet<Thread>)> {
         let stated = stated?;
@@ -4486,7 +4857,7 @@ impl Kernel {
                 &threads,
                 taken,
                 incoming,
-                depth,
+                facts,
                 row,
             )
             .ok()?;
@@ -5164,8 +5535,9 @@ impl Kernel {
     }
 
     /// Issue a request as a **run** a door minted (ledger #1546, decisions 7 and 8): under
-    /// `context`'s deadline and retry limit, both inherited by every sub-request and both
-    /// only ever narrowed on the way down. [`issue`](Self::issue) is this with
+    /// `context`'s deadline and pools, inherited by every sub-request and only narrowed
+    /// on the way down. Its request pool is capped by [`with_max_requests`](Self::with_max_requests).
+    /// [`issue`](Self::issue) is this with
     /// [`IssueContext::new`](crate::IssueContext::new).
     ///
     /// The deadline is READ, not enforced, by the kernel: an endpoint sees it as
@@ -5722,6 +6094,16 @@ impl Kernel {
         if chain_dependent {
             key = key.in_scope(scope.fingerprint());
         }
+        // ★ `urn:kernel:grant` answers the ISSUER's grant (ledger #4856), which neither the
+        // request, the capability nor the chain names: two endpoints with different grants
+        // issue the same request under the same capability in the same chain. So the
+        // grant's identity (its prefix and its capability, or "none") is folded into the
+        // key's capability fingerprint, and each grant's answer is cached under its own
+        // key, never served to the holder of another.
+        let issuer_grant = run.issuer_grant().map(Arc::as_ref);
+        if op == "grant" {
+            key.capability = grant_keyed(key.capability, issuer_grant);
+        }
         let empty_chain = Scope::empty();
         let event_chain = if chain_dependent {
             &scope
@@ -5767,20 +6149,27 @@ impl Kernel {
                 return Ok(cached);
             }
         }
-        let representation =
-            match self.issue_kernel(op, &request, capability, &trace, parent, &scope) {
-                Ok(representation) => representation.into_body(),
-                // A denial is already on the trace, as the refusal it is.
-                Err(error @ Error::Denied(_)) => return Err(error),
-                Err(error) => {
-                    record(
-                        false,
-                        vec![(FAILED_NOTE.to_string(), error.kind().to_string())],
-                        TraceDependencies::None,
-                    );
-                    return Err(error);
-                }
-            };
+        let representation = match self.issue_kernel(
+            op,
+            &request,
+            capability,
+            &trace,
+            parent,
+            &scope,
+            issuer_grant,
+        ) {
+            Ok(representation) => representation.into_body(),
+            // A denial is already on the trace, as the refusal it is.
+            Err(error @ Error::Denied(_)) => return Err(error),
+            Err(error) => {
+                record(
+                    false,
+                    vec![(FAILED_NOTE.to_string(), error.kind().to_string())],
+                    TraceDependencies::None,
+                );
+                return Err(error);
+            }
+        };
         let representation = if let Some(incoming) = &incoming {
             let threads = representation.thread_set().with_names(&incoming.threads);
             let expiry = representation.expiry.most_restrictive(incoming.expiry);
@@ -5950,7 +6339,20 @@ impl Kernel {
         capability: &Capability,
         ctx: IssueCtx<'_>,
     ) -> Result<Answer> {
+        let mut ctx = ctx;
+        if ctx.run.requests_remaining().is_none() {
+            ctx.run = ctx.run.with_request_limit(self.max_requests);
+        }
+        if ctx.depth > 0 {
+            ctx.run.charge_requests(1)?;
+        }
+        // Every request, top-level or not, passes here: from now on the grant table is
+        // fixed (`try_with_grants`). Relaxed is enough, since the table can only change
+        // while the kernel is owned, which orders it after every issue that set this.
+        self.served.store(true, Ordering::Relaxed);
         let Prepared {
+            consulted_at,
+            entered,
             mut request,
             parent,
             incoming,
@@ -6032,10 +6434,20 @@ impl Kernel {
         // kernel with the switch off pays one pointer of frame for it. Failures stay under
         // `key`.
         let (leaf, instance) = if self.leaf_key && cacheable_verb {
+            // The grant this request would run under, by the rule dispatch uses, for a run
+            // that reads it (ledger #4855).
+            let grant = if confined_hit || self.grants.is_empty() {
+                None
+            } else {
+                self.grant_at(&request.target, probed_as.as_ref(), answering.as_ref())
+            };
             self.leaf_plan(
                 (&resolved.endpoint, answering.as_ref()),
                 (&request, id, bindings),
-                capability,
+                grant,
+                // The capability's fingerprint, already computed for the chain's key
+                // (ledger #4854): a BLAKE3 hash, not paid twice.
+                key.capability,
                 &scope,
                 references.is_some(),
             )
@@ -6062,6 +6474,7 @@ impl Kernel {
                 (&trace, &scope, &run),
                 (span, parent, started, row, depth, buffer),
                 (alias, answered, levels, &defaulted, &collected),
+                (consulted_at, entered.as_deref()),
                 incoming.as_ref(),
                 &mut miss,
                 failed.as_deref_mut(),
@@ -6089,6 +6502,9 @@ impl Kernel {
         let mut reach = depth;
         // Whether no depth refusal occurred anywhere in this computation (ledger #4581).
         let mut clean = true;
+        // What it consulted of its chain (ledger #4984): EXACT unless the invocation arm
+        // says otherwise, so a `Meta` needs its whole chain. Read only with the shadow on.
+        let mut consulted = crate::prefix::Reached::EXACT;
         let mut nothing_written = false;
         // ★ OPEN THE WRITE'S CHANGE BEFORE ITS ENDPOINT RUNS (ledger #4724, P2 of
         // `docs/design/validate-and-retry.md` §6). Closed when this frame ends, after the
@@ -6149,7 +6565,7 @@ impl Kernel {
             // Every answer an identified instance computes hangs from its thread, whatever
             // key it is stored under, so `endpoint_reloaded` reaches it (`leaf::instance_thread`).
             if let Some(thread) = &instance {
-                invocation.depends_on(thread.clone());
+                invocation.depends_on(Thread::clone(thread));
             }
             let endpoint = match leaf.as_deref() {
                 Some(plan) => {
@@ -6171,6 +6587,11 @@ impl Kernel {
                 Ok(representation) => {
                     reach = invocation.reach();
                     clean = invocation.is_clean();
+                    if self.prefix_shadow.is_some() {
+                        consulted = invocation
+                            .take_consulted()
+                            .reached(consulted_at, &scope.member_ids());
+                    }
                     representation
                 }
                 // ★ A FAILURE CARRIES ITS DEPENDENCIES (ledger #611). What this
@@ -6220,6 +6641,10 @@ impl Kernel {
                 }
                 leaf = None;
             }
+            // What the run read of its context, for the store (ledger #4855).
+            if let Some(plan) = leaf.as_deref_mut() {
+                plan.reads = invocation.context_reads();
+            }
             // A `revalidated` answer `Revalidate` did not turn into a stored body answered
             // an invocation that was offered nothing (ledger #2534).
             let (representation, notes, wrote_nothing) = self.invoked(
@@ -6256,6 +6681,8 @@ impl Kernel {
         // only where `depth + consumed <= max_depth`. An answer of "still valid" to an
         // offer serves the offered computation's body, so it keeps that one's δ too.
         self.store_computed(Computed {
+            consulted,
+            entered,
             request,
             capability,
             representation,
@@ -6468,22 +6895,41 @@ impl Kernel {
         // grant (ledger #3769). Tracked only when the host declared grants, so the hot
         // path is the walk it always was.
         let mut confined_hit = false;
-        let (resolution, mut missed) = if crate::stream::is_stream(request.target.as_str()) {
+        // The members its own resolution consulted, for the consulted-prefix shadow
+        // (ledger #4984): the answering member's position plus one. Read only with the
+        // shadow on; a stream builtin consults none of the chain.
+        let mut consulted_at = None;
+        // …and, traced, the members it ENTERED, by their labels (ledger #4991, `ENTERED_NOTE`).
+        let mut entered = None;
+        let (resolution, mut missed, reached) = if crate::stream::is_stream(request.target.as_str())
+        {
+            consulted_at = Some(0);
+            if trace.is_some() && self.prefix_shadow.is_some() {
+                entered = Some(entered_labels(&scope, &self.root, 0, &[]));
+            }
             (
                 Ok(self.streams.resolve(&request, &Scope::empty())),
+                Vec::new(),
                 Vec::new(),
             )
         } else {
             let record = crate::dynamic::MissRecord::begin();
-            let resolution = if self.grants.is_empty() {
+            let resolution = if self.grants.is_empty() && self.prefix_shadow.is_none() {
                 scope.resolve_in(&request, &self.root, &self.seals)
             } else {
-                let (resolution, confined) =
+                let (resolution, confined, hit_at, skipped) =
                     scope.resolve_noting_confined(&request, &self.root, &self.seals);
-                confined_hit = confined;
+                confined_hit = confined && !self.grants.is_empty();
+                consulted_at = hit_at.map(|at| at + 1);
+                if let (Some(upto), true, true) =
+                    (consulted_at, trace.is_some(), self.prefix_shadow.is_some())
+                {
+                    entered = Some(entered_labels(&scope, &self.root, upto, &skipped));
+                }
                 resolution
             };
-            (resolution, record.finish())
+            let (missed, reached) = record.finish();
+            (resolution, missed, reached)
         };
         // The endpoint the space answered with, before the kernel wraps it: the identity a
         // grant is checked against (ledger #3769, round 3). Only when grants exist.
@@ -6723,6 +7169,18 @@ impl Kernel {
                 hop,
                 &scope,
             );
+            // ★ And the dependencies a miss records (ledger #4795): the threads of every
+            // changeable space the walk reached. A miss of this name walks the same spaces
+            // and records each one it falls through; here the walk hit, so each space
+            // noted its thread on the way out (`dynamic::MissRecord`), whatever endpoint
+            // type a space further out decorated the hit with. Without them the catcher's
+            // answer would lack a thread a miss's answer carries, and
+            // `Representation::threads`, `urn:kernel:explain` and `urn:kernel:dependents`
+            // would tell the refusal from a miss. They are also what a cut must reach: a
+            // swap that unbinds the hidden door drops the cached "not there" too.
+            if let Some(failed) = failed.as_deref_mut() {
+                failed.threads.extend(reached);
+            }
             return Err(Error::Unresolved(target.clone()));
         }
         // What the cache-status probe will prefill this name with, so it keys the next
@@ -6813,6 +7271,8 @@ impl Kernel {
         }
 
         *prepared = Some(Prepared {
+            consulted_at,
+            entered,
             request,
             parent,
             incoming,
@@ -6853,10 +7313,11 @@ impl Kernel {
         &self,
         (resolved, answering): (&Arc<dyn Endpoint>, Option<&Arc<dyn Endpoint>>),
         (request, id, bindings): (&Request, crate::request::RequestId, &Bindings),
-        capability: &Capability,
+        grant: Option<Arc<crate::grant::Grant>>,
+        capability: u64,
         scope: &Scope,
         references: bool,
-    ) -> (Option<Box<crate::leaf::LeafPlan>>, Option<Thread>) {
+    ) -> (Option<Box<crate::leaf::LeafPlan>>, Option<Arc<Thread>>) {
         let peeled = crate::leaf::peel(resolved);
         // A forwarder issues its target's request, whose instance records its own thread.
         // An instance only this resolution holds is never reached again: it is never
@@ -6864,12 +7325,11 @@ impl Kernel {
         if peeled.endpoint.forwards().is_some() || !peeled.is_held_elsewhere(answering) {
             return (None, None);
         }
-        let (identity, earlier) = self.leaf_ids.identify_once(&peeled.endpoint);
+        let (identity, thread, earlier) = self.leaf_ids.identify_instance(peeled.endpoint);
         // Only a new registration sweeps, so only then can there be tokens to cut.
         if !earlier {
             self.cut_retired_instances();
         }
-        let thread = crate::leaf::instance_thread(identity.token);
         // A `Source` only; never with the cone deciding validity (its sets are built for the
         // chain's key, ledger #4681). A reference or an interned body is read through the
         // chain or the run, not the request's bytes: such a request is keyed by its chain.
@@ -6886,13 +7346,16 @@ impl Kernel {
         {
             return (None, Some(thread));
         }
-        let partition = crate::leaf::partition(&identity, &peeled.held, bindings, scope);
+        let partition = crate::leaf::partition(&identity, &peeled.held, bindings);
         let plan = crate::leaf::LeafPlan {
-            key: CacheKey::new(id, capability_key(capability)).in_scope(partition),
-            endpoint: peeled.endpoint,
-            route: peeled.route,
-            held: peeled.held,
+            key: CacheKey::new(id, capability).in_scope(partition),
+            endpoint: Arc::clone(peeled.endpoint),
+            route: peeled.route.into_iter().cloned().collect(),
+            held: peeled.held.into_iter().cloned().collect(),
             identity,
+            temporal: crate::leaf::temporal_value(scope),
+            grant,
+            reads: crate::leaf::ContextReads::NONE,
         };
         (Some(Box::new(plan)), Some(thread))
     }
@@ -6926,6 +7389,7 @@ impl Kernel {
             &[String],
             &[String],
         ),
+        (consulted_at, entered): (Option<usize>, Option<&str>),
         incoming: Option<&Provenance>,
         miss: &mut Miss<'a>,
         failed: Option<&mut Dependencies>,
@@ -6945,6 +7409,8 @@ impl Kernel {
             defaulted,
             collected,
             row,
+            consulted_at,
+            entered,
         };
         let served =
             self.served_from_cache((key, leaf, buffer, incoming, miss, run, depth), failed, hit)?;
@@ -7038,6 +7504,9 @@ impl Kernel {
                 self.grant_at(&request.target, probed_as, answering)
             });
         invocation.recording_cones(self.cone_validity);
+        if self.prefix_shadow.is_some() {
+            invocation.recording_prefix(true);
+        }
         invocation.offer(offer);
         // A body attached under a NONCE id (ledger #2239, #2402) makes this request one
         // that can never be asked for again, whether or not the endpoint reads it: its
@@ -7328,6 +7797,8 @@ impl Kernel {
     #[inline(never)]
     fn store_computed(&self, computed: Computed<'_, '_>) -> Result<Answer> {
         let Computed {
+            consulted,
+            entered,
             request,
             capability,
             representation,
@@ -7371,6 +7842,10 @@ impl Kernel {
         // What this computation adds to its totals row (ledger #4096): set below once
         // the store has said whether it kept the answer, and why not.
         let mut tally = crate::constraint::Tally::row(row);
+        // What the stored answer varies on, as the trace names it (ledger #4855).
+        let mut leaf_varies = leaf
+            .as_deref()
+            .map_or(crate::leaf::ContextReads::NONE, |plan| plan.reads);
         if cacheable_verb {
             match representation.expiry {
                 Expiry::Always => {
@@ -7406,17 +7881,46 @@ impl Kernel {
                 // invocation recorded, so the route's threads hang from each delivery and
                 // never from the entry. Through the same lost-cut check as any store; and an
                 // answer computed across a reload of its instance is stale on arrival too.
+                //
+                // ★ AN ANSWER VARIES ON WHAT ITS RUN READ (ledger #4855). A run that read
+                // nothing stores under the base key. One that read a set R stores under a
+                // secondary key (the base key, the set, its values for this request) and
+                // a marker under the base key names the set; the marker only grows, so
+                // the set stored under is R joined with the marker's: more than the run
+                // read, never less.
                 let stored = if self.leaf_ids.is_current(&plan.endpoint, &plan.identity) {
-                    self.cache.store_leaf_outcome(
-                        plan.key,
+                    let marked = self.cache.leaf_marker(&plan.key);
+                    let set = marked.unwrap_or_default().union(plan.reads);
+                    let key = if set.is_empty() {
+                        plan.key
+                    } else {
+                        plan.varied_key(set)
+                    };
+                    let target = request.target.as_str().to_string();
+                    let stored = self.cache.store_leaf_outcome(
+                        key,
                         plan.identity.clone(),
-                        request.target.as_str().to_string(),
+                        set,
+                        target.clone(),
                         &representation,
                         taken,
                         self.elapsed_since(started),
                         incoming.as_ref(),
                         row,
-                    )
+                    );
+                    if stored.is_ok() && marked != Some(set) && !set.is_empty() {
+                        // A marker the policy declines costs one probe less and no
+                        // answer: the secondary entry is simply not found again.
+                        let _ = self.cache.store_leaf_marker(
+                            plan.key,
+                            plan.identity.clone(),
+                            set,
+                            target,
+                            taken,
+                        );
+                    }
+                    leaf_varies = set;
+                    stored
                 } else {
                     Err(Declined::CutInFlight)
                 };
@@ -7468,16 +7972,41 @@ impl Kernel {
             }
         }
 
+        // ★ THE CONSULTED-PREFIX SHADOW (ledger #4984): a kept answer is recorded under
+        // its whole key with what it consulted, and the counts say what a key on the prefix
+        // would have shared. Recorded, never read for serving.
+        if let Some(shadow) = self.prefix_shadow.as_deref() {
+            if tally.stored {
+                shadow.record(key, &scope, consulted, !self.grants.is_empty());
+            }
+        }
         // How deep this computation went, for the invocation that issued it (ledger #3792).
         if let Some(failed) = failed {
             failed.reach = reach;
             failed.clean = clean;
+            // …and, with the shadow on, what it consulted of the chain it was issued in.
+            if self.prefix_shadow.is_some() {
+                failed.consulted = consulted.members(&scope);
+            }
         }
 
         // A leaf's delivery hangs from the route that reached it (ledger #4844).
         let route: &[Thread] = leaf.as_deref().map_or(&[], |plan| &plan.route);
         if let (Some(plan), true) = (leaf.as_deref(), trace.is_some()) {
             trace_notes.push((LEAF_NOTE.to_string(), plan.identity.label()));
+            if !leaf_varies.is_empty() {
+                trace_notes.push((LEAF_VARIES_NOTE.to_string(), leaf_varies.to_string()));
+            }
+        }
+        // What this answer consulted, and what its resolution entered (ledger #4991); and,
+        // when the kernel kept it, under which key (ledger #5008): the same event the
+        // shadow's `record` above was given.
+        if let (true, true) = (trace.is_some(), self.prefix_shadow.is_some()) {
+            trace_notes.extend(prefix_notes(Some(consulted), &scope, entered.as_deref()));
+            if tally.stored {
+                let under = if leaf.is_some() { "leaf" } else { "chain" };
+                trace_notes.push((KEPT_NOTE.to_string(), under.to_string()));
+            }
         }
 
         // Computed (not served from cache) — record after the invocation completes.
@@ -7703,7 +8232,8 @@ impl Kernel {
     /// a piped upstream), is returned marked: [`Representation::crossed_cut`], and
     /// `urn:kernel:uncached` says `cut-in-flight after N attempts` when the store declined it.
     /// `with_cut_retries(0)` validates and marks without retrying. A cache hit is never
-    /// marked.
+    /// marked. All attempts share the request pool. If a retry exhausts it, the last
+    /// completed answer is returned marked with its attempt number.
     ///
     /// Recommended, when a host opts in: `2`.
     pub fn with_cut_retries(mut self, retries: u32) -> Self {
@@ -7719,6 +8249,8 @@ impl Kernel {
         capability: &Capability,
         ctx: IssueCtx<'_>,
     ) -> Result<Answer> {
+        let mut ctx = ctx;
+        ctx.run = ctx.run.with_request_limit(self.max_requests);
         let Some(retries) = self.cut_retries else {
             return self.issue_answer(request, capability, ctx).await;
         };
@@ -7738,6 +8270,7 @@ impl Kernel {
             validated: _,
         } = ctx;
         let mut attempt = 0u32;
+        let mut last_crossed = None;
         loop {
             attempt += 1;
             let unresendable = Arc::new(std::sync::atomic::AtomicBool::new(piped));
@@ -7764,15 +8297,22 @@ impl Kernel {
                 .await;
             let mut answer = match answer {
                 Ok(answer) => answer,
+                Err(Error::OverBudget { detail })
+                    if detail == crate::run::REQUEST_LIMIT_EXCEEDED =>
+                {
+                    return last_crossed.ok_or(Error::OverBudget { detail });
+                }
                 Err(error) => return Err(error),
             };
             if hit || !self.cache.crossed(answer.thread_set(), taken) {
                 return Ok(answer);
             }
+            answer.mark_crossed(attempt);
             if attempt > retries || unresendable.load(Ordering::Relaxed) {
-                answer.mark_crossed(attempt);
                 return Ok(answer);
             }
+            // A retry shares the pool and may run out before it produces an answer.
+            last_crossed = Some(answer);
         }
     }
 
@@ -7874,6 +8414,7 @@ impl Kernel {
     /// capability; and `describe`/the dashboard can see them. Results are live
     /// kernel state, so they are uncacheable — except the faces derived from the
     /// bindings (catalog, actions, validate), which cache under [`BINDINGS_THREAD`].
+    #[allow(clippy::too_many_arguments)] // the request, its authority, its chain and its issuer
     fn issue_kernel(
         &self,
         op: &str,
@@ -7882,6 +8423,7 @@ impl Kernel {
         trace: &Option<TraceScope>,
         parent: Option<u64>,
         chain: &Scope,
+        issuer_grant: Option<&crate::grant::Grant>,
     ) -> Result<Representation> {
         // The capability gate for these operations. A refusal is REPORTED, not just
         // returned — a denied `urn:kernel:cut` is the same kind of security fact as
@@ -8056,6 +8598,23 @@ impl Kernel {
                         c.leaf_hits, c.leaf_stores
                     ));
                 }
+                // The consulted-prefix shadow (ledger #4984): what a key on each kept
+                // answer's consulted prefix would have shared. Printed only with the switch
+                // on, so the face is unchanged off.
+                if let Some(p) = self.prefix_shadow_counts() {
+                    body.push_str(&format!(
+                        "  prefix shadow  kept {}, exact {}, would share {}; consulted {} of {} \
+                         chain members; {} whole keys, {} prefix keys; untracked {}\n",
+                        p.kept,
+                        p.exact,
+                        p.shared,
+                        p.consulted_members,
+                        p.chain_members,
+                        p.whole_keys,
+                        p.prefix_keys,
+                        p.untracked
+                    ));
+                }
                 if overlap_counting {
                     let misses = c.miss_never
                         + c.miss_expired
@@ -8086,6 +8645,12 @@ impl Kernel {
                     let size = human_size(row.bytes);
                     let scope = match (&row.leaf, row.scope) {
                         // A leaf entry's key holds no chain: name its identity instead.
+                        (Some(leaf), _) if row.marker => {
+                            format!("leaf {} marker {}", leaf.label(), row.varies)
+                        }
+                        (Some(leaf), _) if !row.varies.is_empty() => {
+                            format!("leaf {} varies {}", leaf.label(), row.varies)
+                        }
                         (Some(leaf), _) => format!("leaf {}", leaf.label()),
                         (None, 0) => "root".to_string(),
                         (None, fingerprint) => names
@@ -8265,6 +8830,42 @@ impl Kernel {
             // two different spaces claim one name cannot be rendered faithfully (the
             // graph would state only the first), so it is refused as the conflict it
             // is rather than rendered as a different arrangement.
+            // ★ THE PINNED CLOCK AS A RESOURCE (ledger #4856): the innermost temporal
+            // corridor of the asker's chain, what `Invocation::pinned_now` and
+            // `clock_pinned` read without a sub-request. Keyed by the chain
+            // (`depends_on_chain`), whose fingerprint hashes the corridor's name and the
+            // instant it read. Cacheable only under a FIXED corridor, the rule
+            // `Invocation::now` keeps: a ticking corridor is live even though it pinned an
+            // instant, and a live chain has no instant to key on.
+            ("clock", Verb::Source) => {
+                let facts = chain.temporal();
+                let turtle = kernel_face(request)?;
+                let answer = if turtle {
+                    kernel_turtle(crate::inspect_graph::clock_turtle(facts))
+                } else {
+                    kernel_text(crate::inspect_graph::clock_text(facts))
+                };
+                Ok(match facts {
+                    Some((_, _, true)) => answer.cacheable(),
+                    _ => answer,
+                })
+            }
+            // ★ THE ISSUER'S GRANT AS A RESOURCE (ledger #4856): what `Invocation::grant`
+            // returns to the endpoint that issued this request, taken from that
+            // invocation's own grant as it rode on the sub-request (`IssueContext`,
+            // crate-private), never from an argument: none names an endpoint. No issuer
+            // (a top-level request), no grant covering it, or a confinement having
+            // answered it: no grant, which is an answer. Grants are fixed when the kernel
+            // is built, so the answer is cacheable, under a key that names the grant
+            // (`grant_keyed`).
+            ("grant", Verb::Source) => {
+                let answer = if kernel_face(request)? {
+                    kernel_turtle(crate::inspect_graph::grant_turtle(issuer_grant))
+                } else {
+                    kernel_text(crate::inspect_graph::grant_text(issuer_grant))
+                };
+                Ok(answer.cacheable())
+            }
             ("topology", Verb::Source) => {
                 require_cap("urn:cap:kernel:inspect")?;
                 kernel_single_face(request, "text/turtle")?;
@@ -8485,7 +9086,7 @@ impl Kernel {
             // the RDF classes in `types` (comma/space-separated IRIs) — "given these typed
             // entities, what can I do with them?" (see [`crate::select_action`]). One endpoint
             // IRI per line, so it pipes into a `..` map. Cacheable like the catalog (a pure
-            // function of the binding set + `types`).
+            // function of the binding set, arguments, and capability).
             ("actions", Verb::Source) => {
                 let turtle = kernel_face(request)?;
                 // NO inspect gate, deliberately: unlike the catalog (which discloses the
@@ -8501,6 +9102,26 @@ impl Kernel {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .collect();
+                // Intrinsic operations bypass ordinary argument checks. Check the
+                // value against the same enumeration that Meta and the catalog expose.
+                let match_arg = crate::kernel_ops::action_match_arg();
+                let mode = kernel_arg(request, "match").ok_or_else(|| Error::InvalidArgument {
+                    name: match_arg.name.clone(),
+                    detail: "pass the match mode as inline UTF-8 text".to_string(),
+                })?;
+                if let Some(violation) = crate::check::check_value(&match_arg, mode) {
+                    return Err(Error::InvalidArgument {
+                        name: match_arg.name,
+                        detail: violation.message,
+                    });
+                }
+                let fitted_only = mode == "fitted";
+                if fitted_only && types.is_empty() {
+                    return Err(Error::InvalidArgument {
+                        name: "match".to_string(),
+                        detail: "Fitted matches need at least one class in `types`.".to_string(),
+                    });
+                }
                 let verb = match kernel_arg(request, "verb") {
                     None => None,
                     Some(v) => Some(parse_verb(v)?),
@@ -8508,6 +9129,7 @@ impl Kernel {
                 let want = kernel_arg(request, "want");
                 let query = crate::select::ActionQuery {
                     present: &types,
+                    fitted_only,
                     verb,
                     want,
                     // The AMBIENT capability: selection is cap-scoped by construction,
@@ -8961,10 +9583,13 @@ impl Kernel {
         // serve. Keyed by capability too, so the probe answers "cached *for this
         // authority*" — consistent with what issuing under it would actually serve.
         // Does not evict — eviction happens on the serving path.
-        self.cache.probe(
-            &CacheKey::new(id, capability_key(capability)).in_scope(scope.fingerprint()),
-            now,
-        )
+        let mut key = CacheKey::new(id, capability_key(capability)).in_scope(scope.fingerprint());
+        // A probe has no issuer: it asks after the answer a top-level request is served,
+        // which for `urn:kernel:grant` is the one keyed by no grant (ledger #4856).
+        if kernel_op(probed.target.as_str()) == Some("grant") {
+            key.capability = grant_keyed(key.capability, None);
+        }
+        self.cache.probe(&key, now)
     }
 
     /// Enumerate this kernel's bindings, if the root space supports enumeration:
@@ -9154,6 +9779,26 @@ impl Kernel {
 /// partitions cached representations BY AUTHORITY — an engineered collision would
 /// serve one authority's cached result to another. Recomputed per request; the cache
 /// holds the `u64`, never the capability.
+/// The capability fingerprint `urn:kernel:grant` is keyed under (ledger #4856): the
+/// request's own, combined with the identity of the issuer's grant, its prefix and its
+/// capability's fingerprint, or a distinct tag for none. Two issuers with different grants
+/// therefore never share an entry, whatever capability and chain they asked under.
+fn grant_keyed(capability: u64, grant: Option<&crate::grant::Grant>) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    crate::hashing::feed_str(&mut hasher, "urn:kernel:grant");
+    hasher.update(&capability.to_le_bytes());
+    match grant {
+        None => crate::hashing::feed_u8(&mut hasher, 0),
+        Some(grant) => {
+            crate::hashing::feed_u8(&mut hasher, 1);
+            crate::hashing::feed_str(&mut hasher, grant.prefix());
+            hasher.update(&grant.fingerprint().to_le_bytes());
+        }
+    }
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8-byte prefix"))
+}
+
 pub(crate) fn capability_key(capability: &Capability) -> u64 {
     let mut hasher = blake3::Hasher::new();
     match capability.scopes() {
@@ -9207,6 +9852,11 @@ struct Hit<'x> {
     /// The resolved endpoint's constraint-totals row (ledger #4096): what a hit on an
     /// entry that names no computing row (one the host stored itself) credits.
     row: u32,
+    /// The request's own resolution's `R` (ledger #4984): what a LEAF hit reports
+    /// (ledger #4991). Read only with the consulted-prefix shadow on.
+    consulted_at: Option<usize>,
+    /// The members that resolution entered, for [`ENTERED_NOTE`] (ledger #4991).
+    entered: Option<&'x str>,
 }
 
 impl Hit<'_> {
@@ -9334,6 +9984,44 @@ fn refuse_attached_to_kernel_op(request: &Request, run: &crate::run::IssueContex
 /// before.
 fn collected_note(collected: &[String]) -> Option<(String, String)> {
     (!collected.is_empty()).then(|| (COLLECTED_NOTE.to_string(), collected.join(",")))
+}
+
+/// The consulted-prefix shadow's notes for one answer's span (ledger #4991): its
+/// [`PREFIX_NOTE`] (`R/length`, or `exact/length` for `None` and an EXACT answer) and, when
+/// the request's own resolution was walked, its [`ENTERED_NOTE`].
+fn prefix_notes(
+    reached: Option<crate::prefix::Reached>,
+    scope: &Scope,
+    entered: Option<&str>,
+) -> Vec<(String, String)> {
+    let length = scope.member_count();
+    let prefix = match reached {
+        Some(reached) if !reached.exact => format!("{}/{length}", reached.r),
+        _ => format!("exact/{length}"),
+    };
+    let mut notes = vec![(PREFIX_NOTE.to_string(), prefix)];
+    notes.extend(entered.map(|entered| (ENTERED_NOTE.to_string(), entered.to_string())));
+    notes
+}
+
+/// The [`ENTERED_NOTE`] value: the members at positions before `upto` in consulted order
+/// that the walk asked (`skipped` are the ones a seal passed by), by the labels the
+/// [`SCOPE_NOTE`] uses, space-separated; `none` when it entered no member (a stream
+/// builtin, answered ahead of the chain).
+fn entered_labels(scope: &Scope, root: &Arc<dyn Space>, upto: usize, skipped: &[usize]) -> String {
+    let labels: Vec<String> = scope
+        .members(root)
+        .into_iter()
+        .take(upto)
+        .enumerate()
+        .filter(|(at, _)| !skipped.contains(at))
+        .map(|(_, member)| member.label)
+        .collect();
+    if labels.is_empty() {
+        "none".to_string()
+    } else {
+        labels.join(" ")
+    }
 }
 
 /// The trace notes disclosing the resolution chain — and, when the chain carries a
@@ -10824,6 +11512,117 @@ mod tests {
     }
 
     #[test]
+    fn actions_resource_offers_a_fitted_only_mode_on_both_faces() {
+        let endpoint = |id, description| {
+            FnEndpoint::new(id, |_inv| {
+                Ok(Representation::new(ReprType::new("text/plain"), Vec::new()))
+            })
+            .with_description(description)
+        };
+        let mut space = EndpointSpace::new().bind(
+            Exact::new("urn:demo:greet"),
+            endpoint(
+                "greet",
+                Description::new("greet")
+                    .verb(Verb::Source)
+                    .input(crate::ArgSpec::new("who").class("https://schema.org/Person")),
+            ),
+        );
+        for (id, target) in [("about", "urn:demo:about"), ("help", "urn:demo:help")] {
+            space = space.bind(
+                Exact::new(target),
+                endpoint(id, Description::new(id).verb(Verb::Source)),
+            );
+        }
+        let kernel = Kernel::new(Arc::new(space));
+        let cap = Capability::scoped([] as [&str; 0]);
+        for face in ["text/plain", "text/turtle"] {
+            let request = |mode: Option<&str>, types: Option<&str>| {
+                let mut req = Request::new(Verb::Source, iri("urn:kernel:actions"))
+                    .with_arg("as", ArgRef::Inline(face.as_bytes().to_vec()));
+                if let Some(types) = types {
+                    req = req.with_arg("types", ArgRef::Inline(types.as_bytes().to_vec()));
+                }
+                if let Some(mode) = mode {
+                    req = req.with_arg("match", ArgRef::Inline(mode.as_bytes().to_vec()));
+                }
+                req
+            };
+            let person = Some("https://schema.org/Person");
+            let default = request(None, person);
+            let explicit_all = request(Some("all"), person);
+            let fitted = request(Some("fitted"), person);
+
+            // Exact output captured before adding the mode, including order and contract IRIs.
+            let (baseline, fitted_baseline) = if face == "text/plain" {
+                (
+                    "urn:demo:greet\nurn:demo:about\nurn:demo:help\n",
+                    "urn:demo:greet\n",
+                )
+            } else {
+                let all = include_str!("../tests/fixtures/actions-default.ttl");
+                let end = all
+                    .find("\n<urn:ikigai:match:source:urn:demo:about>")
+                    .unwrap();
+                (all, &all[..end])
+            };
+            let all = block_on(kernel.issue(default.clone(), &cap)).unwrap();
+            assert_eq!(all.repr_type.media_type, face);
+            assert_eq!(all.bytes, baseline.as_bytes());
+            assert!(kernel.is_cached(&default, &cap));
+            assert!(kernel.is_cached(&explicit_all, &cap));
+            assert!(!kernel.is_cached(&fitted, &cap));
+
+            let only = block_on(kernel.issue(fitted.clone(), &cap)).unwrap();
+            assert_eq!(only.repr_type, all.repr_type);
+            assert_eq!(only.bytes, fitted_baseline.as_bytes());
+            assert_eq!(only.expiry, all.expiry);
+            assert_eq!(only.threads(), all.threads());
+            assert!(only.threads().contains(&Thread::from(BINDINGS_THREAD)));
+            assert!(kernel.is_cached(&fitted, &cap));
+            assert_eq!(
+                block_on(kernel.issue(fitted.clone(), &cap)).unwrap().bytes,
+                only.bytes
+            );
+            assert_eq!(
+                block_on(kernel.issue(explicit_all, &cap)).unwrap().bytes,
+                all.bytes
+            );
+            kernel.cut_thread(BINDINGS_THREAD);
+            assert!(!kernel.is_cached(&fitted, &cap));
+            assert!(!kernel.is_cached(&default, &cap));
+
+            let invalid_match =
+                |mode, types| match block_on(kernel.issue(request(mode, types), &cap)) {
+                    Err(ref error @ Error::InvalidArgument { ref name, .. }) if name == "match" => {
+                        error.to_string()
+                    }
+                    other => panic!("expected invalid argument `match`, got {other:?}"),
+                };
+            assert_eq!(
+                invalid_match(Some("other"), person),
+                "invalid argument `match`: `other` is not an accepted value of `match` (one of: all, fitted)"
+            );
+            for types in [None, Some(" , \t")] {
+                assert_eq!(
+                    invalid_match(Some("fitted"), types),
+                    "invalid argument `match`: Fitted matches need at least one class in `types`."
+                );
+            }
+            for mode in [None, Some("fitted")] {
+                let missing = request(mode, Some("urn:demo:NoSuchClass"));
+                let empty = block_on(kernel.issue(missing, &cap)).unwrap();
+                let expected = if face == "text/plain" {
+                    ""
+                } else {
+                    "@prefix ik: <https://ikigai-rs.dev/ns#> .\n"
+                };
+                assert_eq!(empty.bytes, expected.as_bytes());
+            }
+        }
+    }
+
+    #[test]
     fn the_action_manifold_is_capability_scoped() {
         // An endpoint whose Source and Sink are different actions under different
         // capabilities — the calendar shape. An attenuated agent's manifold simply
@@ -11131,7 +11930,14 @@ mod tests {
         // Ungated by design: "what can I do?" must be answerable by any capability
         // about itself, and the pre-flight that checks a proposal is not itself
         // authority (see the `actions` arm).
-        const UNGATED: [&str; 2] = ["urn:kernel:actions", "urn:kernel:validate"];
+        // So are the asker's own context facts (ledger #4856): the clock of its own chain
+        // and its own grant, which the `Invocation` accessors hand out ungated.
+        const UNGATED: [&str; 4] = [
+            "urn:kernel:actions",
+            "urn:kernel:clock",
+            "urn:kernel:grant",
+            "urn:kernel:validate",
+        ];
 
         let root = kernel_manifold(&kernel, &Capability::root());
         for op in INSPECT_ONLY.iter().chain(UNGATED.iter()) {
@@ -11163,7 +11969,7 @@ mod tests {
             );
         }
 
-        // No kernel authority at all: only the two self-limiting resources.
+        // No kernel authority at all: only the self-limiting resources.
         let none = kernel_manifold(&kernel, &Capability::scoped(Vec::<String>::new()));
         assert_eq!(none, UNGATED.map(str::to_string).to_vec(), "{none:?}");
     }
@@ -13619,7 +14425,11 @@ mod tests {
                     .map(|(_, v)| v.clone())
             })
             .collect();
-        assert_eq!(filled, [Some("as".to_string()), None], "{events:?}");
+        assert_eq!(
+            filled,
+            [Some("match,as".to_string()), Some("match".to_string())],
+            "{events:?}"
+        );
     }
 
     /// A tracer that keeps every event, for the denial tests below.

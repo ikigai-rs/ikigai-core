@@ -586,3 +586,84 @@ fn grant_prefixes_match_and_overlap_only_on_a_segment_boundary() {
         "{refused:?}"
     );
 }
+
+/// A dashboard that catches a refused delegated read and answers a cacheable fallback:
+/// the composite whose cached answer would outlive a grant added after it was served.
+fn forgiving_dashboard() -> AsyncFnEndpoint {
+    AsyncFnEndpoint::new("forgiving-dashboard", move |inv| {
+        Box::pin(async move {
+            let corridor = Arc::new(EndpointSpace::new().bind(
+                Exact::new("urn:file:prices"),
+                file_door(PRICES_READ, "prices"),
+            ));
+            let confined = inv.confine(iri("urn:ctx:dash"), corridor);
+            let got = match confined.issue_granted(source("urn:file:prices")).await {
+                Ok(got) => got,
+                Err(_) => Representation::new(ReprType::new("text/plain"), b"unavailable".to_vec()),
+            };
+            Ok(got.cacheable())
+        })
+    })
+    .with_description(
+        Description::new("forgiving-dashboard")
+            .verb(Verb::Source)
+            .requires(DASH_READ),
+    )
+}
+
+#[test]
+fn grants_are_fixed_once_the_kernel_has_served_a_request() {
+    // Ledger #4959. Served without a grant, the composite caches its fallback under a key
+    // the grant table is not part of. Were a grant accepted now, that cached answer would
+    // be served under the new authority; the table is refused instead.
+    let mut kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind(Exact::new("urn:dash:prices"), forgiving_dashboard()),
+    ));
+    let got = block_on(kernel.issue(source("urn:dash:prices"), &caller())).unwrap();
+    assert_eq!(got.bytes, b"unavailable");
+    assert!(kernel.is_cached(&source("urn:dash:prices"), &caller()));
+    let refused = kernel
+        .try_with_grants(&host(), [("urn:dash:", [PRICES_READ])])
+        .err()
+        .unwrap();
+    assert_eq!(refused, GrantError::AfterServing);
+    assert!(
+        refused.to_string().contains("before the first request"),
+        "{refused}"
+    );
+
+    // Declared before the first request, the same grant works, and repeated calls still add.
+    kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind(Exact::new("urn:dash:prices"), forgiving_dashboard()),
+    ))
+    .try_with_grants(&host(), [("urn:dash:", [PRICES_READ])])
+    .unwrap()
+    .try_with_grants(&host(), [("urn:other:", [TRANSCRIPTS_READ])])
+    .unwrap();
+    let got = block_on(kernel.issue(source("urn:dash:prices"), &caller())).unwrap();
+    assert_eq!(got.bytes, format!("prices [{PRICES_READ}]").into_bytes());
+}
+
+#[test]
+fn any_request_fixes_the_grants_a_failed_or_internal_one_included() {
+    let empty = || Kernel::new(Arc::new(EndpointSpace::new()));
+    // A request that fails (nothing is bound) has still been served.
+    let failed = empty();
+    assert!(block_on(failed.issue(source("urn:nothing:here"), &Capability::root())).is_err());
+    assert_eq!(
+        failed
+            .try_with_grants(&host(), [("urn:dash:", [PRICES_READ])])
+            .err(),
+        Some(GrantError::AfterServing)
+    );
+    // So has a kernel operation, such as a host reading its own catalog during setup
+    // (this kernel has no Meta renderer, so the read fails; it was still served).
+    let internal = empty();
+    let _ = block_on(internal.issue(source("urn:kernel:catalog"), &Capability::root()));
+    assert_eq!(
+        internal
+            .try_with_grants(&host(), [("urn:dash:", [PRICES_READ])])
+            .err(),
+        Some(GrantError::AfterServing)
+    );
+}
