@@ -457,15 +457,15 @@ to the top-level estimate would require modeling which nested lookups a serving 
 actually avoids. The estimate excludes subrequest and lookup costs; it is not a measured
 end-to-end speedup. The work is synthetic and timings vary.
 
-An order-of-magnitude stage-2 comparison is an estimate, not a measurement. As an
+PR 464 estimated stage-2 costs before measuring the individual operations. As an
 illustration, suppose each kept answer triggers a lookup and only valid shadow candidates
 hit: with leaf off, 968 − 420 − 140 = 408 misses; with it on, 829 − 420 − 1 = 408
 misses. Assume one marker read and up to `k = 3` probes per miss, each probe requiring a
 prefix hash and table lookup, and assume 0.1–1 µs for each marker read or probe. That
 illustrative range is roughly 408 × (0.2–4) µs, or 82–1632 µs, against the roughly
-1374–1546 µs of top-level composite compute above. These per-operation costs and the
-miss counts are assumptions, not measured stage-2 costs; actual serving changes the lookup
-stream, `k`, and the leaf-key interaction. The shadow's approximately 450 ns per stored
+1374–1546 µs of top-level composite compute above. The measurements below replace the assumed prices.
+The 408 misses remain hypothetical. Serving can change the lookup stream, `k`, and the
+leaf-key interaction. The shadow's approximately 450 ns per stored
 answer is its own overhead, not a measurement of a stage-2 miss.
 
 Pure pages, entities and neighborhoods have a corpus-only consulted closure and can share;
@@ -477,3 +477,47 @@ Recommendation for ledger #4986: **keep deferring** serving until an actual note
 measures composite cost, invalidation, role distribution, pinned instants, and stage-2 miss
 cost. This spike establishes a plausible shape, including with the leaf key enabled, but
 neither builds the host nor measures a serving implementation.
+
+### Measured cost of a consulted-prefix miss
+
+**The measured miss cost alone would not erase the estimated saving.** For PR 464's
+one to three probes, the whole-miss medians below give 408 × 170.4–636.8 ns, or
+about **70–260 µs** across table sizes. Even the slowest three-probe batch averaged
+639.4 ns per miss, or 261 µs for 408. Compare that with the original 1374–1546 µs
+of avoidable compute, or 1776–2711 µs from one run of `notebook_prefix` in the same
+build as these measurements. The five-probe stress case reaches 571 µs at the largest
+table's median. These figures leave out hits, synchronization, validity checks and
+invalidation. They do not establish an end-to-end speedup.
+
+Run `cargo run --release -p ikigai-core --example prefix_miss`. Measured 2026-12-20
+on an Apple M5 Pro, macOS 27.2.1 arm64, rustc 1.100.1 (20ddd0171). Each cell gives
+**median nanoseconds per operation (minimum–maximum)** across 11 batches of 32,768
+operations after one warm-up batch. Column headings give entries in each table.
+
+| Operation | 100 | 10,000 | 1,000,000 |
+|---|---:|---:|---:|
+| Marker read | 24.0 (24.0–24.5) | 14.1 (13.9–14.8) | 53.1 (52.8–54.6) |
+| Probe at length 1 | 166.9 (158.5–225.4) | 151.5 (149.4–152.0) | 155.8 (153.2–161.4) |
+| Probe at length 2 | 178.3 (175.5–181.1) | 168.9 (167.1–169.9) | 173.6 (170.9–174.9) |
+| Probe at length 3 | 177.2 (175.9–180.3) | 173.1 (170.5–174.7) | 179.4 (177.5–230.8) |
+| Probe at length 4 | 282.2 (279.9–284.7) | 278.8 (269.6–284.9) | 282.5 (279.8–283.8) |
+| Probe at length 5 | 288.1 (285.7–290.8) | 278.2 (272.7–281.6) | 286.9 (284.5–288.5) |
+| Miss with 1 probe | 176.5 (174.5–178.1) | 170.4 (169.4–172.9) | 280.6 (277.7–290.1) |
+| Miss with 2 probes | 359.7 (358.0–362.9) | 344.3 (341.3–346.3) | 456.7 (453.2–477.4) |
+| Miss with 3 probes | 542.1 (539.1–544.6) | 523.0 (520.7–531.3) | 636.8 (631.6–639.4) |
+| Miss with 5 probes | 1274.7 (1270.2–1320.9) | 1243.1 (1237.9–1317.0) | 1399.0 (1389.2–1425.8) |
+
+The example reads two private `HashMap`s. A marker maps a request ID and capability
+fingerprint to candidate lengths. The prefix table adds the fingerprint produced by
+the same `Scope::prefix_fingerprint` that `Kernel::with_prefix_shadow(true)` uses.
+Request IDs and a fixed capability fingerprint are ready before timing. Each target
+has a marker and a stored prefix for a different corpus. A standalone marker read
+checks presence. Each standalone probe hashes the first `r` members and checks the
+prefix table. A whole miss reads the marker and tries lengths 1 through `k` in order.
+It is timed directly, so separate operation medians need not add up.
+
+The chain has a named corpus, a named person and the root, with grants off and no
+pinned instant. Lengths four and five and the entire five-probe miss use two more
+outer corridors. Chain length matters even for short prefixes because the fingerprint
+routine collects all member IDs before taking the first `r`. These are single-threaded
+batch averages with no answers stored or served.
