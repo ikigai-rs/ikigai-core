@@ -1,5 +1,9 @@
 //! Notebook-shaped prefix-shadow experiment. Run with:
 //! `cargo run --release -p ikigai-core --example notebook_prefix`.
+//!
+//! With `NOTEBOOK_PREFIX_TIME=1` it instead times the shadow's own cost on this workload
+//! (ledger #5171): the whole workload with the shadow off and on, alternating, [`REPS`]
+//! times each, and reports the difference of the medians per kept answer.
 use futures::executor::block_on;
 use ikigai_core::{
     AsyncFnEndpoint, CacheBound, Capability, EndpointSpace, Exact, FnEndpoint, Iri, Kernel, Lru,
@@ -13,6 +17,7 @@ use std::time::Instant;
 
 const PEOPLE: usize = 8;
 const PASSES: usize = 20;
+const REPS: usize = 21;
 fn iri(s: &str) -> Iri {
     Iri::parse(s).unwrap()
 }
@@ -20,7 +25,10 @@ fn text(s: &str) -> Representation {
     Representation::new(ReprType::new("text/plain"), s.as_bytes().to_vec()).cacheable()
 }
 
-fn run(leaf: bool, grants: bool) {
+/// Runs the workload; with `report` prints the shadow's counts and the compute times.
+/// Answers the time spent issuing, in nanoseconds, and the answers kept (0 with the
+/// shadow off).
+fn run(leaf: bool, grants: bool, shadow: bool, report: bool) -> (u128, u64) {
     let times: Arc<[AtomicU64; 3]> = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
     let calls: Arc<[AtomicU64; 3]> = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
     let composite = |kind: usize, child: &'static str, trail: bool| {
@@ -105,7 +113,7 @@ fn run(leaf: bool, grants: bool) {
             usize::MAX,
         ))))
         .with_leaf_key(leaf)
-        .with_prefix_shadow(true);
+        .with_prefix_shadow(shadow);
     if grants {
         kernel = kernel.with_grants(
             &Capability::root(),
@@ -120,6 +128,7 @@ fn run(leaf: bool, grants: bool) {
         "urn:note:entity:trail",
     ];
     let mut top_shared = [0u64; 4];
+    let start = Instant::now();
     for pass in 0..PASSES {
         if pass > 0 {
             kernel.cut("urn:note:corpus-edit");
@@ -138,6 +147,11 @@ fn run(leaf: bool, grants: bool) {
             }
         }
     }
+    let elapsed = start.elapsed().as_nanos();
+    let kept = kernel.prefix_shadow_counts().map_or(0, |c| c.kept);
+    if !report {
+        return (elapsed, kept);
+    }
     let c = kernel.prefix_shadow_counts().unwrap();
     println!("leaf {leaf}, grants {grants}: prefix shadow  kept {}, exact {}, would share {}; consulted {} of {} chain members; {} whole keys, {} prefix keys; untracked {}", c.kept, c.exact, c.shared, c.consulted_members, c.chain_members, c.whole_keys, c.prefix_keys, c.untracked);
     for (i, name) in ["page", "entity", "neighborhood"].iter().enumerate() {
@@ -155,11 +169,39 @@ fn run(leaf: bool, grants: bool) {
         })
         .sum();
     println!("  pure top-level candidates: page {}, entity {}; estimated exclusive compute saved {saved:.1} µs", top_shared[0], top_shared[1]);
+    (elapsed, kept)
+}
+
+fn median(mut values: Vec<u128>) -> u128 {
+    values.sort_unstable();
+    values[values.len() / 2]
+}
+
+/// The shadow's cost per kept answer: the median workload time with the shadow on, less
+/// the median with it off, over the answers kept.
+fn time(leaf: bool, grants: bool) {
+    run(leaf, grants, true, false);
+    let (mut off, mut on, mut kept) = (Vec::new(), Vec::new(), 0);
+    for _ in 0..REPS {
+        off.push(run(leaf, grants, false, false).0);
+        let (elapsed, k) = run(leaf, grants, true, false);
+        on.push(elapsed);
+        kept = k;
+    }
+    let (off, on) = (median(off), median(on));
+    println!(
+        "leaf {leaf}, grants {grants}: shadow off {off} ns, on {on} ns, kept {kept}: {} ns per kept answer",
+        (on as i128 - off as i128) / kept as i128
+    );
 }
 fn main() {
     for leaf in [false, true] {
         for grants in [false, true] {
-            run(leaf, grants);
+            if std::env::var("NOTEBOOK_PREFIX_TIME").is_ok_and(|value| value == "1") {
+                time(leaf, grants);
+            } else {
+                run(leaf, grants, true, true);
+            }
         }
     }
 }

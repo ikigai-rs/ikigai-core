@@ -111,7 +111,10 @@ pub struct PrefixShadowCounts {
     /// selection, a `Meta`, a sub-answer that was EXACT or could not say.
     pub exact: u64,
     /// Kept answers whose prefix key had already been recorded under ANOTHER whole-chain
-    /// key: an answer a key on the consulted prefix would have shared.
+    /// key whose entry the cache would still serve: an answer a key on the consulted prefix
+    /// would have shared (ledger #5171). The check is the cache's own probe, so an earlier
+    /// entry that a cut invalidated, that expired by time or that was evicted for capacity
+    /// stops a share.
     pub shared: u64,
     /// The sum over kept answers of the members their answer was a function of (`R`;
     /// the whole chain for an EXACT one).
@@ -160,8 +163,9 @@ impl PrefixShadow {
     ///
     /// `live` says whether the cache would still serve the entry under a whole-chain key
     /// (ledger #5171): the cache's own judgment, so a cut that invalidated the answer, or
-    /// the lazy eviction that followed it, makes the record stale. A prefix record whose
-    /// answer a serving cache would have dropped is not a share.
+    /// the lazy eviction that followed it, makes the record stale, and so does an entry
+    /// that expired by time or was evicted for capacity. A prefix record whose answer a
+    /// serving cache would have dropped is not a share.
     pub(crate) fn record(
         &self,
         key: CacheKey,
