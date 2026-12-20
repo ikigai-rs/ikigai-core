@@ -382,8 +382,9 @@ inner members and differing behind the member that answers. If a host's corridor
 ## A notebook-shaped workload
 
 In this synthetic run, 420 composite candidates could share after cuts, even with the leaf
-key on. The shadow reports 636/968 with the leaf key off and 497/829 with it on, but
-those totals also include leaf candidates and stale records, as broken down below.
+key on. The shadow reports 560/968 with the leaf key off and 421/829 with it on, but
+those totals also include leaf candidates, as broken down below. Stale records are no longer
+counted (ledger #5171).
 
 The public `ikigai-notebook` design puts each notebook's corpus in a corridor and each
 person's workspaces, trail and private overlay in a person space. The person space is a
@@ -430,20 +431,28 @@ authorization check. Each composition performs 100 BLAKE3 rounds as synthetic co
 this is not a measurement of notebook rendering or graph queries.
 
 ```text
-leaf false, grants false: prefix shadow  kept 968, exact 0, would share 636; consulted 1296 of 2904 chain members; 56 whole keys, 28 prefix keys; untracked 0
-leaf false, grants true: prefix shadow  kept 968, exact 0, would share 636; consulted 1296 of 2904 chain members; 56 whole keys, 28 prefix keys; untracked 0
-leaf true, grants false: prefix shadow  kept 829, exact 0, would share 497; consulted 1157 of 2487 chain members; 50 whole keys, 28 prefix keys; untracked 0
-leaf true, grants true: prefix shadow  kept 829, exact 0, would share 497; consulted 1157 of 2487 chain members; 50 whole keys, 28 prefix keys; untracked 0
+leaf false, grants false: prefix shadow  kept 968, exact 0, would share 560; consulted 1296 of 2904 chain members; 56 whole keys, 28 prefix keys; untracked 0
+leaf false, grants true: prefix shadow  kept 968, exact 0, would share 560; consulted 1296 of 2904 chain members; 56 whole keys, 28 prefix keys; untracked 0
+leaf true, grants false: prefix shadow  kept 829, exact 0, would share 421; consulted 1157 of 2487 chain members; 50 whole keys, 28 prefix keys; untracked 0
+leaf true, grants true: prefix shadow  kept 829, exact 0, would share 421; consulted 1157 of 2487 chain members; 50 whole keys, 28 prefix keys; untracked 0
 ```
 
-The shadow's 636/968 (65.7%) with the leaf key off breaks down into 420 composite
-candidates (page, entity and neighborhood: three kinds × seven later people × 20 passes),
-140 passage leaf candidates, and 76 stale records (four kinds × person 0 × 19 cuts). The
-leaf key already covers the passage. With the leaf key on, 497/829 (60.0%) breaks down
-into the same 420 composites, one passage leaf and 76 stale records. The remaining passage
-is the first after the first cut; later passages hit the leaf cache before the shadow records
-them. The shadow remembers keys across cuts, so a serving cache could not serve the 76
-first recomputations after edits. These are shadow counts, not measured serving hits.
+The shadow's 560/968 (57.9%) with the leaf key off breaks down into 420 composite
+candidates (page, entity and neighborhood: three kinds × seven later people × 20 passes)
+and 140 passage leaf candidates. The leaf key already covers the passage. With the leaf key
+on, 421/829 (50.8%) breaks down into the same 420 composites and one passage leaf. The
+remaining passage is the first after the first cut; later passages hit the leaf cache before
+the shadow records them.
+
+Stale records are no longer counted (ledger #5171). Before, the shadow reported 636/968 and
+497/829, which included 76 shares that were first recomputations after edits (four kinds ×
+person 0 × 19 cuts): each matched a prefix record from before the cut, and a serving cache
+would have dropped that answer on the cut. The shadow now asks the cache whether the entry
+under each earlier whole-chain key would still be served, and counts a share only against
+one that would. A cut, or the lazy eviction that follows it, makes the record stale. The fix removes
+the 76 in both configurations (636 to 560, 497 to 421); a first reading that asked only
+whether the old entry was still resident and cut removed 57 of them with the leaf key on,
+because the leaf lookup had already evicted the cut chain-keyed entry. These are shadow counts, not measured serving hits.
 
 For a conservative estimate, count only the seven later persons' pure page and entity
 views: 140 of each over the 20 passes. These candidates are counted by the example's loop

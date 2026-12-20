@@ -7977,7 +7977,9 @@ impl Kernel {
         // would have shared. Recorded, never read for serving.
         if let Some(shadow) = self.prefix_shadow.as_deref() {
             if tally.stored {
-                shadow.record(key, &scope, consulted, !self.grants.is_empty());
+                shadow.record(key, &scope, consulted, !self.grants.is_empty(), |whole| {
+                    self.cache.probe(whole, self.now())
+                });
             }
         }
         // How deep this computation went, for the invocation that issued it (ledger #3792).
