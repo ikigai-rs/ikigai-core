@@ -29,3 +29,8 @@ pub fn spaces(scope: &Scope) -> &[Arc<dyn Space>] {
 pub fn levels(scope: &Scope) -> &LevelPath {
     scope.levels()
 }
+
+/// Fingerprint the first `r` members exactly as the consulted-prefix shadow does.
+pub fn prefix_fingerprint(scope: &Scope, r: usize, grants: bool) -> u64 {
+    scope.prefix_fingerprint(r, grants)
+}
