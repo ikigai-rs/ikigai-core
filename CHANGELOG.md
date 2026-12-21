@@ -37,6 +37,18 @@
   non-zero wait is refused. A wake is a hint, never proof: read again. This is a patch-level
   addition.
 
+### Fixed
+
+- **The prefix shadow no longer counts a share against an entry the cache would not serve**
+  (ledger #5171). With `Kernel::with_prefix_shadow(true)`, `PrefixShadowCounts::shared`
+  counted a kept answer as *would share* against an earlier whole-chain key even after a
+  cut had invalidated that entry. It now asks the cache (`Cache::probe`), so an earlier
+  entry that was cut, expired by time or evicted for capacity stops a share. The `shared`
+  count, and the `would share` figure on the `urn:kernel:cache` text face, can drop: the
+  `notebook_prefix` example goes from 636 to 560 with the leaf key off and from 497 to 421
+  with it on. Nothing is served differently. With the shadow on, each kept answer costs
+  about 64–118 ns more on that workload; with it off (the default), nothing changes.
+
 ## 0.5.18
 
 ### Added
