@@ -26,6 +26,11 @@ use crate::{Capability, Endpoint, Iri, Request, Resolution, Scope, Space, Verb};
 /// it, or continues it after a `:` or `/` (the prefix's own last character, or the next one
 /// of `name`). So `urn:dash` and `urn:dash:` both cover `urn:dash:prices`, and neither covers
 /// `urn:dashboard-other:x`.
+///
+/// Unlike the routing rule `space::under_prefix` (which [`Mount`](crate::Mount),
+/// [`Limit`](crate::Limit) and alias prefix rules use), `#` and `?` are deliberately not
+/// boundaries here: a grant decides authority, so its reach stays as it was. A grant on
+/// `urn:dash` does not cover `urn:dash#x`; declare the grant on the exact name to delegate it.
 pub(crate) fn covers(prefix: &str, name: &str) -> bool {
     let Some(rest) = name.strip_prefix(prefix) else {
         return false;
