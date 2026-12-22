@@ -44,18 +44,22 @@
   `starts_with`, so a prefix written without a trailing separator also took sibling names:
   `Mount::new("urn:notebook:person:alice", …)` answered `urn:notebook:person:alicex:notes`,
   and a `Limit` on that prefix carved it out. A name is now under a prefix when it equals
-  the prefix or continues it after a `:` or `/`, the rule delegation grants already used.
-  A prefix that ends in `:` or `/` matches exactly as before, and so does the empty prefix.
+  the prefix or continues it after a `:`, `/`, `#` or `?` (the prefix's last character or
+  the next one of the name). So a hash namespace such as `http://ex.org/ns#` still covers
+  `http://ex.org/ns#Thing`, and `urn:a` covers its fragment and query forms `urn:a#x` and
+  `urn:a?x`. A prefix that ends in one of these four characters matches exactly as before,
+  and so does the empty prefix. Delegation grants keep their own rule, `:` and `/` only:
+  they decide authority, and their reach does not change.
   Outside this repository, a code search of `ikigai-rs` found literal prefixes without a
   separator in one test file only (`ikigai-throttle`). A level mounted under a
   prefix may seal only names under it on the same boundary; otherwise the kernel refuses it
   with `SealError::OutsideNamespace`. The vocabulary's `ik:Mount` and `ik:prefix` comments
   say so.
 
-  **Upgrade from older versions.** A host whose prefix ends in `:` or `/` sees no change.
-  A host with a prefix such as `urn:a` keeps `urn:a`, `urn:a:…` and `urn:a/…`, but a name
-  such as `urn:ab:…` no longer reaches the mount, is no longer limited, and is no longer
-  rewritten by the alias rule. A later member of the arrangement answers it, or it is
+  **Upgrade from older versions.** A host whose prefix ends in `:`, `/`, `#` or `?` sees no
+  change. A host with a prefix such as `urn:a` keeps `urn:a`, `urn:a:…`, `urn:a/…`,
+  `urn:a#…` and `urn:a?…`, but a name such as `urn:ab:…` no longer reaches the mount, is
+  no longer limited, and is no longer rewritten by the alias rule. A later member of the arrangement answers it, or it is
   unresolved. If a host relied on the old reach, it binds that sibling itself, for example
   with a second `Mount` at `urn:ab`. A level that sealed a sibling of its mount's prefix is
   refused when the kernel is built. Nothing persisted changes.

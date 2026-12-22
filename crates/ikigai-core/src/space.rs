@@ -2036,20 +2036,32 @@ impl Space for EndpointSpace {
 }
 
 /// Whether `name` is under `prefix` **on a segment boundary** (ledger #5175): the
-/// prefix is empty, or `name` equals it, or continues it after a `:` or `/` (the
-/// prefix's own last character, or the next one of `name`). So `urn:a` and `urn:a:`
-/// both cover `urn:a:b`, and neither covers the sibling `urn:ab:c`. The rule
-/// [`Mount`], [`Limit`] and an alias prefix rule match by, and the one a delegation
-/// grant already used.
+/// prefix is empty, or `name` equals it, or continues it after a `:`, `/`, `#` or `?`
+/// (the prefix's own last character, or the next one of `name`). So `urn:a` and
+/// `urn:a:` both cover `urn:a:b`, `urn:a` covers its fragment and query forms
+/// `urn:a#x` and `urn:a?x`, the hash namespace `http://ex.org/ns#` covers
+/// `http://ex.org/ns#Thing`, and none of them covers the sibling `urn:ab:c`. The rule
+/// [`Mount`], [`Limit`] and an alias prefix rule match by.
+///
+/// A delegation grant (`grant::covers`) deliberately stays on `:` and `/` only: it
+/// decides authority, and widening what a grant reaches is not part of this rule.
 pub(crate) fn under_prefix(prefix: &str, name: &str) -> bool {
-    prefix.is_empty() || crate::grant::covers(prefix, name)
+    const BOUNDARY: [char; 4] = [':', '/', '#', '?'];
+    if prefix.is_empty() {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.is_empty() || prefix.ends_with(BOUNDARY) || rest.starts_with(BOUNDARY)
 }
 
 /// Mount a space behind an IRI prefix; only requests whose target is under the
 /// prefix are delegated to the inner space.
 ///
 /// "Under" is on a segment boundary: the target equals the prefix, or continues it
-/// after a `:` or `/`. A prefix written without a trailing separator covers its
+/// after a `:`, `/`, `#` or `?` (the prefix's last character, or the next one of the
+/// target). A prefix written without a trailing separator covers its
 /// own segment and nothing that merely shares its spelling:
 ///
 /// ```
@@ -2306,7 +2318,7 @@ pub struct Limit {
 impl Limit {
     /// A limiter over every identifier under `prefix` — the family shape
     /// [`Mount`] takes, matched on the same segment boundary: `urn:a` carves out
-    /// `urn:a` and `urn:a:b`, never the sibling `urn:ab`.
+    /// `urn:a`, `urn:a:b`, `urn:a#x` and `urn:a?x`, never the sibling `urn:ab`.
     pub fn new(prefix: impl Into<String>) -> Self {
         Limit {
             family: Family::Prefix(prefix.into()),
@@ -3124,6 +3136,82 @@ mod tests {
                 .resolve(&source("urn:notebook:person:bob"), &Scope::empty()),
             Resolution::Hit(_)
         ));
+    }
+
+    /// Ledger #5175, round 2: `#` and `?` are segment boundaries too, as the
+    /// prefix's last character (a hash namespace) and as the next character of the
+    /// name (an exact name's fragment and query forms).
+    #[test]
+    fn a_mount_treats_hash_and_query_as_segment_boundaries() {
+        let names = [
+            "http://ex.org/ns#Thing",
+            "http://ex.org/ns?q",
+            "http://ex.org/nsx#Thing",
+            "urn:a",
+            "urn:a#x",
+            "urn:a?x",
+            "urn:ab#x",
+        ];
+        let inner = || -> Arc<dyn Space> {
+            Arc::new(names.iter().fold(EndpointSpace::new(), |space, name| {
+                space.bind(Exact::new(*name), builtins::to_upper())
+            }))
+        };
+        let hits = |prefix: &str, name: &str| {
+            matches!(
+                Mount::new(prefix, inner()).resolve(&source(name), &Scope::empty()),
+                Resolution::Hit(_)
+            )
+        };
+        assert!(hits("http://ex.org/ns#", "http://ex.org/ns#Thing"));
+        assert!(!hits("http://ex.org/ns#", "http://ex.org/nsx#Thing"));
+        assert!(hits("http://ex.org/ns?", "http://ex.org/ns?q"));
+        assert!(hits("urn:a", "urn:a#x"));
+        assert!(hits("urn:a", "urn:a?x"));
+        assert!(!hits("urn:a", "urn:ab#x"));
+    }
+
+    #[test]
+    fn a_limiter_treats_hash_and_query_as_segment_boundaries() {
+        let carved = |prefix: &str, name: &str| {
+            matches!(
+                Limit::new(prefix).resolve(&source(name), &Scope::empty()),
+                Resolution::Hit(_)
+            )
+        };
+        assert!(carved("http://ex.org/ns#", "http://ex.org/ns#Thing"));
+        assert!(!carved("http://ex.org/ns#", "http://ex.org/nsx#Thing"));
+        assert!(carved("http://ex.org/ns?", "http://ex.org/ns?q"));
+        assert!(carved("urn:a", "urn:a#x"));
+        assert!(carved("urn:a", "urn:a?x"));
+        assert!(!carved("urn:a", "urn:ab#x"));
+    }
+
+    /// The routing rule takes `#` and `?` as boundaries; a delegation grant
+    /// deliberately does not, so its authority is unchanged.
+    #[test]
+    fn routing_and_grants_differ_only_on_hash_and_query() {
+        for (prefix, name) in [
+            ("http://ex.org/ns#", "http://ex.org/ns#Thing"),
+            ("urn:a", "urn:a#x"),
+            ("urn:a", "urn:a?x"),
+        ] {
+            assert!(under_prefix(prefix, name), "{name} is under {prefix}");
+            assert!(
+                !crate::grant::covers(prefix, name),
+                "a grant on {prefix} does not cover {name}"
+            );
+        }
+        for (prefix, name, under) in [
+            ("urn:a", "urn:a", true),
+            ("urn:a", "urn:a:b", true),
+            ("urn:a", "urn:a/b", true),
+            ("urn:a:", "urn:a:b", true),
+            ("urn:a", "urn:ab", false),
+        ] {
+            assert_eq!(under_prefix(prefix, name), under);
+            assert_eq!(crate::grant::covers(prefix, name), under);
+        }
     }
 
     #[test]
