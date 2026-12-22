@@ -20,7 +20,9 @@ accepted when one of these holds:
 
 Anything else is `InvalidArgument`, and the refusal names every undeclared argument. The rule
 covers only verbs with a declared action whose set is closed or an envelope. An endpoint that
-declares no action, an undeclared verb, `Meta` and an open set are not checked.
+declares no action, an undeclared verb, `Meta` and an open set are not checked. A request to a
+mounted remote endpoint is checked by the peer, against its live contract, and not by the local
+kernel against its copy.
 
 Roll it out in three steps:
 
@@ -29,7 +31,8 @@ Roll it out in three steps:
 2. **Warn.** A kernel switch adds an `undeclared` trace note to every request that the default
    rule would refuse, so hosts and modules can find their callers through the tracer they already
    have.
-3. **Default.** One minor release later, every closed action refuses.
+3. **Default.** One minor release later, every closed action refuses. The kernel states this
+   outside the contract digest, so no contract IRI changes.
 
 The check is a few dozen string comparisons per request, with no allocation when it passes.
 Its inputs are memoized, and a refusal is never cached.
@@ -179,7 +182,7 @@ line cites its source):
 | `content-type` | web door (cli) | Sink, when the header is present | [cli web `lib.rs:1952`][web-content]-1954 |
 | `received`, `client`, `principal` | web door (cli) | every mutating verb (`principal` when the host's hook names one) | [cli web `lib.rs:1966`][web-prov]-1977, reserved by `is_provenance` [`lib.rs:4226`][web-isprov] |
 | `principal` | MCP, IPC and QUIC doors | every request, stamped (or removed) by `stamp_principal` | [ikigai-resolve `principal.rs:48`][resolve-principal] |
-| `in` | engine | a piped value to a target with no contract, or with no Source inputs | [engine `engine.rs:3244`][engine-in]-3274 |
+| `in` | engine | a piped value to a target with no contract, or with no Source inputs; when the engine cannot read a contract the kernel still holds, this becomes a refusal (section 6) | [engine `engine.rs:3244`][engine-in]-3274 |
 | `idempotency-key` | none: it is **declared** | `replay::declare` adds it as an input of each keyed action | [ikigai-ledger `replay.rs:82`][ledger-replay] |
 | (MCP's own) | none | MCP sends the client's JSON arguments and already refuses unknown names through `ActionSpec::check` | [ikigai-mcp `lib.rs:945`][mcp-check] |
 
@@ -251,8 +254,29 @@ door's decision, not the kernel's, and it belongs in the door's own rollout (sec
 | **A template's arguments** (`compose`: `open_arguments("each fills a {name} marker")`, [ikigai-fn `lib.rs:538`][fn-compose]) | open | **Exempt at its own hop.** `Open` is the opt-out, stated in the contract. The requests a marker issues are each checked against *their* targets. |
 | **A view or named request** (`ViewEndpoint`) | describes itself as `open_arguments("an argument of the target, passed through unchanged")` ([`alias.rs:1682`](../../crates/ikigai-core/src/alias.rs#L1682)) | **Exempt at its own hop, checked at the target's.** The view forwards through `inv.issue` ([`alias.rs:1637`](../../crates/ikigai-core/src/alias.rs#L1637)), so the forwarded request is checked against the target's own contract. A caller's attempt to set a **fixed** argument is already refused ([`alias.rs:1571`](../../crates/ikigai-core/src/alias.rs#L1571)-1576). The *projected* contract (target inputs minus the fixed ones, [`forward.rs:173`](../../crates/ikigai-core/src/forward.rs#L173)-260) is what callers see, and it agrees with the check: a fixed name is refused by the view, and any other name is decided by the target. |
 | **`forwards()`** in general | the kernel describes a forwarder by its target ([`endpoint.rs:3305`](../../crates/ikigai-core/src/endpoint.rs#L3305)-3317) | the same as a view: an overlay that forwards `forwards()` and `describe()` is checked at the target. One that does not is checked against what it describes about itself. |
+| **A mounted remote endpoint** (ikigai-resolve's `ForwardingEndpoint`, [resolve `lib.rs:338`][resolve-fwd]) | `describe()` returns the peer's contract from the mount's own memo, fresh for `CONTRACT_TTL` (5 s, [resolve `lib.rs:934`][resolve-ttl]), or asks the peer ([resolve `lib.rs:625`][resolve-describe]-660). It does not answer `forwards()`, so the kernel treats it as a plain endpoint. `invoke` sends the request to the peer through the mount's resolver, under the caller's capability and run ([resolve `lib.rs:561`][resolve-invoke]-592) | **Checked at the peer's hop only.** The local kernel skips the check for a mount, and the peer's kernel runs it against its live contract. The reasons are below the table. *Proposed:* `Endpoint::checks_arguments_remotely() -> bool`, default `false`; `ForwardingEndpoint` answers `true`, and the floor marks that endpoint's rows as not enforced. |
+| **A mount whose peer is down** (the placeholder from `unavailable`, [resolve `lib.rs:742`][resolve-placeholder]-764) | `Description::new("remote")` with a title and a summary only | **Not checked.** It declares no verb, so it falls under "an endpoint that declares no action". The request then fails at the peer, or at the transport, as it does today. |
 | **An envelope** (`ikigai-intake`'s form fields inside `content`) | `check` accepts the carrier or the fields | unchanged: both are declared names |
 | **Kernel operations** (`urn:kernel:*`) | answered ahead of the chain ([`kernel.rs:6064`](../../crates/ikigai-core/src/kernel.rs#L6064)) | checked on their own path from `kernel_ops::description` ([`kernel_ops.rs:95`](../../crates/ikigai-core/src/kernel_ops.rs#L95)). The listener's hand list becomes its declaration. |
+
+**Which hop checks a mounted request: the peer's.** A local check would read a copy of the peer's
+contract, up to `CONTRACT_TTL` old. That copy goes stale in two ways, and both give a wrong
+answer:
+
+- **The peer adds an input.** Say the peer's module gains `if_digest` and its host restarts.
+  For up to 5 seconds, or longer when the mount's TTL is raised, the local kernel refuses
+  `if_digest` that the peer would accept. A new guard is exactly the case this design exists
+  for, and the local copy would refuse it.
+- **The peer drops an input.** The local check accepts the name, and the peer refuses it.
+
+In both cases the peer runs the check anyway, from step 3, or for an action that opted in.
+So a local check adds no protection, and it adds the first failure. The local hop leaves the
+check to the peer, and the caller gets the peer's refusal back through the mount, worded by
+the peer. A peer on an older core does not check, and the caller learns that from the
+peer's own contract (section 4). The local copy is still used for routing, for the floor and
+for `urn:kernel:validate`'s pre-flight, which is advisory. `checks_arguments_remotely()` is
+deliberately narrower than `forwards()`: a view or an overlay forwards inside the same kernel,
+where the target's contract is live and the target's own hop checks.
 
 **An endpoint that reads a name it does not declare must declare it or open its set.** The
 kernel would refuse the name before the endpoint could read it. The survey found these, besides
@@ -280,8 +304,12 @@ it relies on a new guard argument, that the host refuses rather than ignores a n
 take. It is the opposite of the ledger's older-host problem (ikigai-ledger
 `guarded-edits.md` §5, [ledger `guarded-edits.md:388`][ledger-s5]). The field puts the action's
 contract digest into the v2 form, like every other v2 addition (`uses_v2`,
-[`contract.rs:119`](../../crates/ikigai-core/src/contract.rs#L119)). The ledger's four guarded
-Sinks are the first users. The kernel enforces exactly the opted-in actions.
+[`contract.rs:119`](../../crates/ikigai-core/src/contract.rs#L119)-138). It is fed only when
+set, after the last tail in use today, as a new tail byte `9` (the last one is `8`,
+[`contract.rs:754`](../../crates/ikigai-core/src/contract.rs#L754)). So the contract IRI of
+every action that does not opt in stays the same, and an action that opts in gets a new one.
+That is correct, because the author changed the contract. The ledger's four guarded Sinks are
+the first users. The kernel enforces exactly the opted-in actions.
 
 **Step 2: warn, to find what would be refused.** *Proposed:* `Kernel::with_undeclared_arguments(Undeclared::Warn)`.
 For every request that the step-3 default would refuse but this release does not, the kernel
@@ -309,6 +337,32 @@ not only the opted-in ones. The kernel already composes a forwarder's `Meta` fro
 contract ([`forward.rs:173`](../../crates/ikigai-core/src/forward.rs#L173)), so stating what it
 enforces is the same kind of composition. A client therefore reads one field, whatever the host
 version.
+
+**The kernel's statement stays out of the contract digest. Recommended.** Contract IRIs are
+content-addressed: the digest covers the id, the verb and every triple the catalog writes on
+the contract node ([`contract.rs:15`](../../crates/ikigai-core/src/contract.rs#L15)-20). If
+step 3 wrote `"undeclared": "refused"` into every enforced `ActionSpec`, every closed action
+would enter the v2 form. Every contract IRI in the organization would then change on the day a
+host upgrades. The same module would also have two IRIs, one on an old host and one on a new
+host, although its author changed nothing. So the two statements are kept apart:
+
+| Statement | Who makes it | Where it is written | In the digest |
+|---|---|---|---|
+| `refuses_undeclared` (step 1) | the action's author | the `ActionSpec`, as `"undeclared": "refused"`, and `ik:refusesUndeclared` on the contract node | **yes**, as tail byte `9` |
+| "this kernel refuses" (step 3) | the host's kernel | *proposed:* a field on `Description` outside `actions[]`, written only by the kernel, as `delegations` is today: the kernel replaces whatever `describe()` put there, and omits it when empty, so an older host serves the same JSON ([`describe.rs:1694`](../../crates/ikigai-core/src/describe.rs#L1694)-1701, CHANGELOG 0.5.5); in the catalog, `ik:refusesUndeclared` on the **match** node (one door and verb, not content-addressed, [`contract.rs:11`](../../crates/ikigai-core/src/contract.rs#L11)-15) | **no**: `contract_id` reads only the `ActionSpec` and the endpoint id ([`contract.rs:612`](../../crates/ikigai-core/src/contract.rs#L612)-643) |
+
+For a mount, the local kernel does not enforce (section 3), so it states the peer's field as
+the peer served it, not its own. A client then reads both: the action refuses when its author opted in, or when the host states
+that it refuses and the action's set is not `Open`. The rejected alternative is to accept the
+change. Then every holder of a contract IRI would have to re-read it at step 3:
+
+- the catalog's contract nodes and the inputs hung under them ([vocab `lib.rs:720`](../../crates/ikigai-vocab/src/lib.rs#L720));
+- `urn:kernel:validate`'s report, whose focus node is the contract IRI ([`kernel.rs:9346`](../../crates/ikigai-core/src/kernel.rs#L9346));
+- auto-invocation's `ActionMatch::action` ([`select.rs:819`](../../crates/ikigai-core/src/select.rs#L819));
+- any client that saved an IRI to pass to `urn:kernel:validate` as `action=` ([`kernel.rs:3366`](../../crates/ikigai-core/src/kernel.rs#L3366));
+- the shared vectors and every face pinned to them (section 6).
+
+That cost buys nothing a host-level field does not already give.
 
 | Setting | Opted-in actions | Every other closed action |
 |---|---|---|
@@ -361,7 +415,6 @@ complete.
 | engine pipe into a target with a contract and no Source inputs | `in` ([engine `engine.rs:3274`][engine-in]) | e.g. a `source` stage that takes nothing | undeclared; today the piped value is dropped | the engine refuses the pipe itself, with the kernel's sentence |
 | both web doors | any stray query parameter (`?utm_source=`, `?_=…`) ([cli web `lib.rs:2481`][web-forwarded]; [ikigai-web `serve.rs:804`][web2-serve]) | the resource the page names | undeclared | the door decides: drop names the contract does not take on reads (and keep the 400 on writes), or answer 400 |
 | ikigai-clojure handlers | whatever a caller gives, merged into the handler's map ([clojure `serve.clj:400`][clj-merge]) | a handler that reads an undeclared key | undeclared | the face opens the set when a handler takes the whole map |
-| gonk's SPARQL budget stamp | `budget` ([gonk `budget.rs:355`][gonk-budget]) | the store's select endpoints | **not confirmed**: the store's contracts are outside the snapshot | confirm under `Warn` |
 
 **What survives unchanged**, because the names are declared, core's, or registered:
 
@@ -376,7 +429,27 @@ complete.
   accepted because the host registers it, and it is still handed to the endpoint. The registry
   accepts a name; it never strips one.
 - `content-type`, `received`, `client` from the web door (registered);
+- gonk's SPARQL `budget` stamp ([gonk `budget.rs:355`][gonk-budget]), sent to the endpoints in
+  `SPARQL_IDS` ([gonk `budget.rs:100`][gonk-sparql-ids]-115). Every one of them declares
+  `budget`. The ten `store-*` ids are ikigai-store's: its `budget_arg()`
+  ([store `endpoints.rs:2619`][store-budget]) is an input of the query forms, `store-select`
+  through `store-graph-describe` ([store `endpoints.rs:910`][store-query]), of `store-update`
+  ([`:2074`][store-update]) and of `store-graph-update` ([`:2298`][store-graph-update]). The
+  four `sparql-*` ids are ikigai-sparql's (ikigai-linkeddata,
+  [sparql `lib.rs:426`][sparql-ids]-429), and its `budget_arg` declares `budget` on each
+  ([sparql `lib.rs:1226`][sparql-budget]-1227, used at [`:799`][sparql-budget-use]);
 - every MCP tool call (MCP already refuses unknown names).
+
+**A behavior change in the engine's pipe, even when nothing in the engine changes.** When the
+engine cannot read the target's contract, for example because the kernel has no JSON Meta
+renderer, it routes a piped value to `in` ([engine `engine.rs:3245`][engine-in-none]-3247).
+The engine's own comment says this arm "fails OPEN". The kernel does not need the JSON face:
+it reads `describe()` directly. So if the target's action is closed and does not declare `in`,
+the kernel refuses the request from step 3, where today the endpoint never reads the value and
+it is silently dropped. This is the intended result, because a dropped pipe is the same silent
+loss as a dropped guard. Hosts should still know about it: a pipe that "worked" on a kernel
+without a Meta renderer starts answering `InvalidArgument` naming `in`. The fix belongs to the
+engine (read `describe()` through the kernel, or refuse the pipe itself), not to the target.
 
 Two adapters already apply a version of this rule. Gonk's text commands refuse an undeclared
 name, exempting `as` and an action with no inputs ([gonk `k.rs:207`][gonk-k]-235). Gonk's form
@@ -396,6 +469,37 @@ the rule, both become redundant. They can stay as earlier, door-worded refusals.
    a name it should not, or your contract is missing an input.
 4. **Opt in early** with `refuses_undeclared()` on any write that gains a guard argument, as the
    ledger's guarded Sinks do.
+
+**What the contract identity and the faces need.** These steps follow from section 4, and are
+listed with the release that needs them:
+
+1. **Step 1: the opt-in field enters the digest.** `refuses_undeclared` puts an action in the
+   v2 form, as tail byte `9`. Core adds a case that sets it to ikigai-vocab's
+   `tests/vectors/contract_cases.json`, and regenerates `contract_vectors.json`
+   (`cargo test -p ikigai-vocab --test contract_vectors -- --ignored`,
+   [`contract_vectors.rs:11`](../../crates/ikigai-vocab/tests/contract_vectors.rs#L11)-14). The
+   file is the one copy the faces pin against
+   ([`contract.rs:40`](../../crates/ikigai-core/src/contract.rs#L40)-42).
+2. **Each face mirrors the field and recopies the vectors.** The faces compute the digest by hand.
+   Each must add the field to its own `uses_v2` and feed the tail, or it computes a wrong IRI for
+   every action that opts in:
+   - Python: `_uses_v2` ([python `contract.py:524`][py-usesv2]-544) and its v2 digest, then
+     recopy `tests/vectors/contract_vectors.json`.
+   - TypeScript: `usesV2` ([ts `contract.ts:372`][ts-usesv2]-384), then recopy
+     `tests/contract_vectors.json`.
+   - .NET: there is no code yet. The repository holds verbatim copies of the vectors, checked by
+     `SHA256SUMS`, and plans the `Contract` mirror for its phase 2 ([dotnet `PLAN.md:17`][dotnet-plan]).
+     It recopies the vector files and their sums, and the field is part of phase 2.
+3. **Step 1: the vocabulary.** `ik:refusesUndeclared` is a new term in
+   `crates/ikigai-vocab/src/vocabulary.ttl`, with its shape, and the regenerated `context.jsonld`.
+   It needs an ikigai-vocab release and a deploy of `ikigai-rs.dev/ns`, both done by hand, as for
+   every earlier term ([CHANGELOG.md:561](../../CHANGELOG.md#L561)). Until `/ns` is deployed, the
+   catalog writes a term that a reader cannot look up.
+4. **Step 3: nothing moves.** With the recommendation in section 4, the kernel's statement is
+   outside the digest, so no contract IRI changes at step 3 and no vector is regenerated. The
+   faces only learn to read the new `Description` field and the match node's
+   `ik:refusesUndeclared`. A face that ignores them still computes every contract IRI
+   correctly. It only cannot tell the caller that the host refuses.
 
 **What a host must do:** register its doors' transport names on the kernel builder (section 2).
 Turn on `Warn` for one release. Decide how its web door treats query parameters that are not
@@ -417,6 +521,11 @@ the guard's input) in `Meta` before it sends the write.
 4. **Does a non-blank `content` to a write that does not declare it get refused (recommended)?**
 5. **Should the kernel later enforce the rest of `check` (missing, `one_of`, groups) at
    dispatch?** This is out of scope here.
+6. **Does the kernel-wide statement at step 3 enter the contract digest?** Recommended: no. It
+   is a kernel-written `Description` field and a match-node triple, so no contract IRI changes
+   (section 4). Only the author's opt-in is digested.
+7. **Which hop checks a mounted request?** Recommended: the peer only, through
+   `checks_arguments_remotely()` on `ForwardingEndpoint` (section 3).
 
 ## Sources
 
@@ -439,6 +548,8 @@ Other repositories, at their `main` on 2026-12-22:
 | ikigai-dotnet | `e6dafe8632151ec421271083a429ce8fc0531706` |
 | ikigai-emacs | `cf865e7fa856bf684a509e52f6eddf91b04af748` |
 | ikigai-module | `d3b24997e3f55697ec73384c3197ac6ad9542969` |
+| ikigai-store | `ccb88c377c05ea158db98ef749a2c3c7f2ec0bea` |
+| ikigai-linkeddata (ikigai-sparql) | `4eb82a7c637a891e7971000974137798d6435a8e` |
 
 [web-faces]: https://github.com/ikigai-rs/ikigai-cli/blob/cdf03c82fb09c62542e858a787696664e9420f6c/crates/ikigai-web/src/lib.rs#L3585-L3611
 [web-content]: https://github.com/ikigai-rs/ikigai-cli/blob/cdf03c82fb09c62542e858a787696664e9420f6c/crates/ikigai-web/src/lib.rs#L1943-L1955
@@ -476,3 +587,20 @@ Other repositories, at their `main` on 2026-12-22:
 [ui-ws-send]: https://github.com/ikigai-rs/ikigai-ui/blob/9b9cebcc242985c70efb11fdbfd9e91ab38e856a/src/workspace.rs#L2200-L2211
 [rt-http]: https://github.com/ikigai-rs/ikigai-runtime/blob/f2a8e6a88c097e7bef73a66781f5bf850dd8b498/crates/ikigai-runtime-wasmtime/src/component/http.rs#L56-L94
 [http-body]: https://github.com/ikigai-rs/ikigai-http/blob/7f6da82a7fbc030341b9a172f95f542c3a468d31/src/lib.rs#L1255-L1268
+[gonk-sparql-ids]: https://github.com/ikigai-rs/ikigai-gonk/blob/832392423ade305f68699607a93ce2d8b5b1c280/src/budget.rs#L100-L115
+[store-budget]: https://github.com/ikigai-rs/ikigai-store/blob/ccb88c377c05ea158db98ef749a2c3c7f2ec0bea/src/endpoints.rs#L2617-L2629
+[store-query]: https://github.com/ikigai-rs/ikigai-store/blob/ccb88c377c05ea158db98ef749a2c3c7f2ec0bea/src/endpoints.rs#L860-L910
+[store-update]: https://github.com/ikigai-rs/ikigai-store/blob/ccb88c377c05ea158db98ef749a2c3c7f2ec0bea/src/endpoints.rs#L2053-L2074
+[store-graph-update]: https://github.com/ikigai-rs/ikigai-store/blob/ccb88c377c05ea158db98ef749a2c3c7f2ec0bea/src/endpoints.rs#L2249-L2298
+[sparql-ids]: https://github.com/ikigai-rs/ikigai-linkeddata/blob/4eb82a7c637a891e7971000974137798d6435a8e/crates/ikigai-sparql/src/lib.rs#L426-L429
+[sparql-budget]: https://github.com/ikigai-rs/ikigai-linkeddata/blob/4eb82a7c637a891e7971000974137798d6435a8e/crates/ikigai-sparql/src/lib.rs#L1225-L1236
+[sparql-budget-use]: https://github.com/ikigai-rs/ikigai-linkeddata/blob/4eb82a7c637a891e7971000974137798d6435a8e/crates/ikigai-sparql/src/lib.rs#L799
+[engine-in-none]: https://github.com/ikigai-rs/ikigai-engine/blob/045da3428fd7f3a939ce9752b21572fa33e214a9/crates/ikigai-engine/src/engine.rs#L3236-L3247
+[resolve-fwd]: https://github.com/ikigai-rs/ikigai-engine/blob/045da3428fd7f3a939ce9752b21572fa33e214a9/crates/ikigai-resolve/src/lib.rs#L338
+[resolve-ttl]: https://github.com/ikigai-rs/ikigai-engine/blob/045da3428fd7f3a939ce9752b21572fa33e214a9/crates/ikigai-resolve/src/lib.rs#L934
+[resolve-describe]: https://github.com/ikigai-rs/ikigai-engine/blob/045da3428fd7f3a939ce9752b21572fa33e214a9/crates/ikigai-resolve/src/lib.rs#L625-L660
+[resolve-invoke]: https://github.com/ikigai-rs/ikigai-engine/blob/045da3428fd7f3a939ce9752b21572fa33e214a9/crates/ikigai-resolve/src/lib.rs#L561-L592
+[resolve-placeholder]: https://github.com/ikigai-rs/ikigai-engine/blob/045da3428fd7f3a939ce9752b21572fa33e214a9/crates/ikigai-resolve/src/lib.rs#L742-L764
+[py-usesv2]: https://github.com/ikigai-rs/ikigai-python/blob/01d81e32d9da6940ad70ba50cd9b332a15ae7a69/src/ikigai/contract.py#L524-L544
+[ts-usesv2]: https://github.com/ikigai-rs/ikigai-ts/blob/8c9adc09ff4b3d16d44959c853a1f69b2fe4a9e3/src/contract.ts#L371-L384
+[dotnet-plan]: https://github.com/ikigai-rs/ikigai-dotnet/blob/e6dafe8632151ec421271083a429ce8fc0531706/PLAN.md#L17
