@@ -2035,8 +2035,44 @@ impl Space for EndpointSpace {
     }
 }
 
-/// Mount a space behind an IRI prefix; only requests whose target starts with
-/// the prefix are delegated to the inner space.
+/// Whether `name` is under `prefix` **on a segment boundary** (ledger #5175): the
+/// prefix is empty, or `name` equals it, or continues it after a `:` or `/` (the
+/// prefix's own last character, or the next one of `name`). So `urn:a` and `urn:a:`
+/// both cover `urn:a:b`, and neither covers the sibling `urn:ab:c`. The rule
+/// [`Mount`], [`Limit`] and an alias prefix rule match by, and the one a delegation
+/// grant already used.
+pub(crate) fn under_prefix(prefix: &str, name: &str) -> bool {
+    prefix.is_empty() || crate::grant::covers(prefix, name)
+}
+
+/// Mount a space behind an IRI prefix; only requests whose target is under the
+/// prefix are delegated to the inner space.
+///
+/// "Under" is on a segment boundary: the target equals the prefix, or continues it
+/// after a `:` or `/`. A prefix written without a trailing separator covers its
+/// own segment and nothing that merely shares its spelling:
+///
+/// ```
+/// use std::sync::Arc;
+/// use ikigai_core::{
+///     EndpointSpace, Exact, FnEndpoint, Iri, Mount, ReprType, Representation, Request,
+///     Resolution, Scope, Space, Verb,
+/// };
+///
+/// let door = || FnEndpoint::new("door", |_| Ok(Representation::new(ReprType::new("text/plain"), vec![])));
+/// let inner: Arc<dyn Space> = Arc::new(
+///     EndpointSpace::new()
+///         .bind(Exact::new("urn:person:alice:notes"), door())
+///         .bind(Exact::new("urn:person:alicex:notes"), door()),
+/// );
+/// let mount = Mount::new("urn:person:alice", inner);
+/// let hits = |name: &str| {
+///     let request = Request::new(Verb::Source, Iri::parse(name).unwrap());
+///     matches!(mount.resolve(&request, &Scope::empty()), Resolution::Hit(_))
+/// };
+/// assert!(hits("urn:person:alice:notes"));
+/// assert!(!hits("urn:person:alicex:notes")); // a sibling, not under the mount
+/// ```
 pub struct Mount {
     prefix: String,
     inner: Arc<dyn Space>,
@@ -2063,7 +2099,7 @@ impl Mount {
 
 impl Space for Mount {
     fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
-        if request.target.as_str().starts_with(&self.prefix) {
+        if under_prefix(&self.prefix, request.target.as_str()) {
             answered(self.inner.resolve(request, scope), &self.id)
         } else {
             Resolution::Miss
@@ -2269,7 +2305,8 @@ pub struct Limit {
 
 impl Limit {
     /// A limiter over every identifier under `prefix` — the family shape
-    /// [`Mount`] takes.
+    /// [`Mount`] takes, matched on the same segment boundary: `urn:a` carves out
+    /// `urn:a` and `urn:a:b`, never the sibling `urn:ab`.
     pub fn new(prefix: impl Into<String>) -> Self {
         Limit {
             family: Family::Prefix(prefix.into()),
@@ -2308,7 +2345,7 @@ impl Limit {
 
     fn admits(&self, iri: &Iri) -> bool {
         match &self.family {
-            Family::Prefix(prefix) => iri.as_str().starts_with(prefix.as_str()),
+            Family::Prefix(prefix) => under_prefix(prefix, iri.as_str()),
             Family::Grammar(grammar) => grammar.match_iri(iri).is_some(),
         }
     }
@@ -3021,6 +3058,71 @@ mod tests {
         assert!(matches!(
             by_grammar.resolve(&source("urn:doc:7"), &Scope::empty()),
             Resolution::Miss
+        ));
+    }
+
+    /// Ledger #5175: a prefix written without a trailing separator covers its own
+    /// segment, not a sibling name that merely shares its spelling.
+    #[test]
+    fn a_mount_at_a_prefix_without_a_separator_does_not_answer_a_sibling_name() {
+        let inner: Arc<dyn Space> = Arc::new(
+            EndpointSpace::new()
+                .bind(
+                    Exact::new("urn:notebook:person:alice"),
+                    builtins::to_upper(),
+                )
+                .bind(
+                    Exact::new("urn:notebook:person:alice:x"),
+                    builtins::to_upper(),
+                )
+                .bind(
+                    Exact::new("urn:notebook:person:alicex:x"),
+                    builtins::to_upper(),
+                ),
+        );
+        let mount = Mount::new("urn:notebook:person:alice", inner);
+        for inside in ["urn:notebook:person:alice", "urn:notebook:person:alice:x"] {
+            assert!(
+                matches!(
+                    mount.resolve(&source(inside), &Scope::empty()),
+                    Resolution::Hit(_)
+                ),
+                "{inside} is under the mount"
+            );
+        }
+        assert!(
+            matches!(
+                mount.resolve(&source("urn:notebook:person:alicex:x"), &Scope::empty()),
+                Resolution::Miss
+            ),
+            "a sibling name is not under the mount"
+        );
+    }
+
+    #[test]
+    fn a_limiter_on_a_prefix_without_a_separator_does_not_carve_out_a_sibling_name() {
+        let limit = Limit::new("urn:notebook:person:alice");
+        for inside in ["urn:notebook:person:alice", "urn:notebook:person:alice:x"] {
+            assert!(
+                matches!(
+                    limit.resolve(&source(inside), &Scope::empty()),
+                    Resolution::Hit(_)
+                ),
+                "{inside} is in the family"
+            );
+        }
+        assert!(
+            matches!(
+                limit.resolve(&source("urn:notebook:person:alicex:x"), &Scope::empty()),
+                Resolution::Miss
+            ),
+            "a sibling name is not in the family"
+        );
+        // A prefix that ends in a separator is unchanged.
+        assert!(matches!(
+            Limit::new("urn:notebook:person:")
+                .resolve(&source("urn:notebook:person:bob"), &Scope::empty()),
+            Resolution::Hit(_)
         ));
     }
 

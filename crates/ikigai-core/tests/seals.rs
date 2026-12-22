@@ -465,6 +465,29 @@ fn sealing_outside_its_namespace_is_refused_and_the_host_can_accept_one() {
     assert!(Kernel::check_sealing(accepted.as_ref(), Vec::<String>::new()).is_ok());
 }
 
+/// Ledger #5175: a mount at `urn:mod` reaches `urn:mod` and `urn:mod:…`, not the
+/// sibling `urn:modx:…`, so a level under it may not seal that sibling either.
+#[test]
+fn a_level_may_not_seal_a_sibling_of_a_mount_without_a_separator() {
+    let inside = module(
+        "urn:mod",
+        level("urn:example:level:mod", EndpointSpace::new()).sealing(["urn:mod:key:"]),
+    );
+    assert!(Kernel::check_sealing(inside.as_ref(), Vec::<String>::new()).is_ok());
+    let sibling = module(
+        "urn:mod",
+        level("urn:example:level:mod", EndpointSpace::new()).sealing(["urn:modx:"]),
+    );
+    assert_eq!(
+        Kernel::check_sealing(sibling.as_ref(), Vec::<String>::new()).unwrap_err(),
+        SealError::OutsideNamespace {
+            level: iri("urn:example:level:mod"),
+            prefix: "urn:modx:".into(),
+            namespace: Some("urn:mod".into()),
+        }
+    );
+}
+
 #[test]
 fn two_overlapping_claims_are_refused_naming_both() {
     // Two modules under one mount, sealing prefixes one inside the other.

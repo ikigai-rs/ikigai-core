@@ -460,7 +460,7 @@ ik:Fallback a rdfs:Class ;
 ik:Mount a rdfs:Class ;
     rdfs:subClassOf ik:Space ;
     rdfs:label "Mount" ;
-    rdfs:comment "A prefix-guarded import: a request whose target starts with ik:prefix is delegated to the ik:space it mounts. No rewrite — the mounted space's patterns are already full identifiers." .
+    rdfs:comment "A prefix-guarded import: a request whose target is under ik:prefix (equal to it, or continuing it after a \":\" or \"/\") is delegated to the ik:space it mounts. No rewrite — the mounted space's patterns are already full identifiers." .
 
 ik:Rewrite a rdfs:Class ;
     rdfs:subClassOf ik:Space ;
@@ -559,7 +559,7 @@ ik:namespace a rdf:Property ;
 ik:prefix a rdf:Property ;
     rdfs:range xsd:string ;
     rdfs:label "prefix" ;
-    rdfs:comment "The identifier prefix an ik:Mount admits: only a request whose target starts with it reaches the mounted space." .
+    rdfs:comment "The identifier prefix an ik:Mount admits: only a request whose target equals it, or continues it after a \":\" or \"/\", reaches the mounted space; a sibling name that merely shares its spelling does not." .
 
 ik:family a rdf:Property ;
     rdfs:range xsd:string ;

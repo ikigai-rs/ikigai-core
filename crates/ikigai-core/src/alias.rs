@@ -510,9 +510,8 @@ impl AliasRule {
         }
         let next = match self.kind {
             RuleKind::Exact => (target == self.from).then(|| self.to.clone())?,
-            RuleKind::Prefix => target
-                .strip_prefix(self.from.as_str())
-                .map(|rest| format!("{}{rest}", self.to))?,
+            RuleKind::Prefix => crate::space::under_prefix(&self.from, target)
+                .then(|| format!("{}{}", self.to, &target[self.from.len()..]))?,
         };
         Some((next, Bindings::default()))
     }
@@ -700,7 +699,9 @@ impl AliasTable {
     }
 
     /// Rewrite every name under the namespace `from` to the same name under `to`
-    /// (builder) — the case a namespace migration needs.
+    /// (builder) — the case a namespace migration needs. "Under" is on a segment
+    /// boundary, as a [`Mount`](crate::Mount) matches: `from` itself, or `from`
+    /// continued after a `:` or `/`; a sibling such as `{from}x` is not rewritten.
     pub fn prefix(self, from: impl Into<String>, to: impl Into<String>) -> Self {
         self.rule(RuleKind::Prefix, from, to)
     }
@@ -1973,6 +1974,23 @@ mod tests {
             &captures
         )
         .is_err());
+    }
+
+    /// Ledger #5175: a prefix rule rewrites names under its namespace on a segment
+    /// boundary, never a sibling that only shares the spelling.
+    #[test]
+    fn a_prefix_rule_without_a_separator_does_not_rewrite_a_sibling_name() {
+        let table = AliasTable::new().prefix("urn:old", "urn:new");
+        let rewritten = |name: &str| {
+            table
+                .canonicalize(&iri(name))
+                .canonical()
+                .map(|c| c.as_str().to_string())
+        };
+        assert_eq!(rewritten("urn:old").as_deref(), Some("urn:new"));
+        assert_eq!(rewritten("urn:old:x").as_deref(), Some("urn:new:x"));
+        assert_eq!(rewritten("urn:old/x").as_deref(), Some("urn:new/x"));
+        assert_eq!(rewritten("urn:oldx:y"), None);
     }
 
     #[test]
