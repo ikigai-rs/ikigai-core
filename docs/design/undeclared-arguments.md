@@ -22,7 +22,8 @@ Anything else is `InvalidArgument`, and the refusal names every undeclared argum
 covers only verbs with a declared action whose set is closed or an envelope. An endpoint that
 declares no action, an undeclared verb, `Meta` and an open set are not checked. A request to a
 mounted remote endpoint is checked by the peer, against its live contract, and not by the local
-kernel against its copy.
+kernel against its copy. The mount drops its own host's transport names that the peer does not
+declare, because the peer does not register them.
 
 Roll it out in three steps:
 
@@ -254,7 +255,7 @@ door's decision, not the kernel's, and it belongs in the door's own rollout (sec
 | **A template's arguments** (`compose`: `open_arguments("each fills a {name} marker")`, [ikigai-fn `lib.rs:538`][fn-compose]) | open | **Exempt at its own hop.** `Open` is the opt-out, stated in the contract. The requests a marker issues are each checked against *their* targets. |
 | **A view or named request** (`ViewEndpoint`) | describes itself as `open_arguments("an argument of the target, passed through unchanged")` ([`alias.rs:1682`](../../crates/ikigai-core/src/alias.rs#L1682)) | **Exempt at its own hop, checked at the target's.** The view forwards through `inv.issue` ([`alias.rs:1637`](../../crates/ikigai-core/src/alias.rs#L1637)), so the forwarded request is checked against the target's own contract. A caller's attempt to set a **fixed** argument is already refused ([`alias.rs:1571`](../../crates/ikigai-core/src/alias.rs#L1571)-1576). The *projected* contract (target inputs minus the fixed ones, [`forward.rs:173`](../../crates/ikigai-core/src/forward.rs#L173)-260) is what callers see, and it agrees with the check: a fixed name is refused by the view, and any other name is decided by the target. |
 | **`forwards()`** in general | the kernel describes a forwarder by its target ([`endpoint.rs:3305`](../../crates/ikigai-core/src/endpoint.rs#L3305)-3317) | the same as a view: an overlay that forwards `forwards()` and `describe()` is checked at the target. One that does not is checked against what it describes about itself. |
-| **A mounted remote endpoint** (ikigai-resolve's `ForwardingEndpoint`, [resolve `lib.rs:338`][resolve-fwd]) | `describe()` returns the peer's contract from the mount's own memo, fresh for `CONTRACT_TTL` (5 s, [resolve `lib.rs:934`][resolve-ttl]), or asks the peer ([resolve `lib.rs:625`][resolve-describe]-660). It does not answer `forwards()`, so the kernel treats it as a plain endpoint. `invoke` sends the request to the peer through the mount's resolver, under the caller's capability and run ([resolve `lib.rs:561`][resolve-invoke]-592) | **Checked at the peer's hop only.** The local kernel skips the check for a mount, and the peer's kernel runs it against its live contract. The reasons are below the table. *Proposed:* `Endpoint::checks_arguments_remotely() -> bool`, default `false`; `ForwardingEndpoint` answers `true`, and the floor marks that endpoint's rows as not enforced. |
+| **A mounted remote endpoint** (ikigai-resolve's `ForwardingEndpoint`, [resolve `lib.rs:338`][resolve-fwd]) | `describe()` returns the peer's contract from the mount's own memo, fresh for `CONTRACT_TTL` (5 s, [resolve `lib.rs:934`][resolve-ttl]), or asks the peer ([resolve `lib.rs:625`][resolve-describe]-660). It does not answer `forwards()`, so the kernel treats it as a plain endpoint. `resolve` captures the whole resolved request, every argument included (`request: request.clone()`, [resolve `lib.rs:316`][resolve-capture]), and `invoke` sends that captured request to the peer through `wire_request` ([resolve `lib.rs:488`][resolve-wire]-506), under the caller's capability and run ([resolve `lib.rs:561`][resolve-invoke]-592). So the names the local door stamped reach the peer | **Checked at the peer's hop only.** The local kernel skips the check for a mount, and the peer's kernel runs it against its live contract. Before forwarding, the mount drops the local host's registered transport names that the peer's action does not declare (see "Transport names across a mount" below the table). The reasons are below the table. *Proposed:* `Endpoint::checks_arguments_remotely() -> bool`, default `false`; `ForwardingEndpoint` answers `true`, and the floor marks that endpoint's rows as not enforced. |
 | **A mount whose peer is down** (the placeholder from `unavailable`, [resolve `lib.rs:742`][resolve-placeholder]-764) | `Description::new("remote")` with a title and a summary only | **Not checked.** It declares no verb, so it falls under "an endpoint that declares no action". The request then fails at the peer, or at the transport, as it does today. |
 | **An envelope** (`ikigai-intake`'s form fields inside `content`) | `check` accepts the carrier or the fields | unchanged: both are declared names |
 | **Kernel operations** (`urn:kernel:*`) | answered ahead of the chain ([`kernel.rs:6064`](../../crates/ikigai-core/src/kernel.rs#L6064)) | checked on their own path from `kernel_ops::description` ([`kernel_ops.rs:95`](../../crates/ikigai-core/src/kernel_ops.rs#L95)). The listener's hand list becomes its declaration. |
@@ -277,6 +278,53 @@ peer's own contract (section 4). The local copy is still used for routing, for t
 for `urn:kernel:validate`'s pre-flight, which is advisory. `checks_arguments_remotely()` is
 deliberately narrower than `forwards()`: a view or an overlay forwards inside the same kernel,
 where the target's contract is live and the target's own hop checks.
+
+**Transport names across a mount.** Today the names a local door stamps cross the mount
+unchanged:
+
+- The local web door adds `content-type` to a Sink and `received`, `client` and `principal` to
+  every mutating verb ([cli web `lib.rs:1952`][web-content]-1954,
+  [`:1966`][web-prov]-1977).
+- The mount captures that request with all its arguments when it resolves
+  ([resolve `lib.rs:316`][resolve-capture]; `MountedRemote` clones it the same way,
+  [resolve `lib.rs:1321`][resolve-mounted-clone]). `wire_request` forwards that captured request.
+  It only inlines content ids and references ([resolve `lib.rs:488`][resolve-wire]-506).
+- The peer's door (MCP, IPC or QUIC) rewrites only `principal`, through `stamp_principal`
+  ([resolve `principal.rs:48`][resolve-principal]-56). `received`, `client` and `content-type`
+  arrive as ordinary arguments.
+
+Under this design, the peer's registry holds only the names of its own doors, and the local web
+door is not one of them. So the peer would refuse a web-door write through a mount for `received`
+and `client`, or `content-type` on a Sink, unless the action declares them. That starts at step 3
+for every closed action, or immediately for an action that opted in (section 4). A
+`principal` is not affected, because the peer's door replaces it with its own.
+
+There are three possible answers:
+
+- **The wire marks the names as registered, and the peer accepts them. Rejected.** The mark
+  comes from whoever holds the connection, so any client of the peer could exempt any name,
+  `if_digst` included. That is the check switched off by the caller. The peer cannot verify a
+  name against another host's registry.
+- **The peer registers every name any door in the organization adds. Rejected.** A peer would
+  then accept `received` from any client, on any action, and would have to know every door that
+  might mount it.
+- **The mount drops the local host's registered names that the peer's action does not declare.
+  Recommended.** In `wire_request`, the mount removes each argument that is a registered
+  transport name of the local kernel, unless the peer's contract for this verb declares it or
+  is `Open`. It reads that contract from the memo it already holds for `describe()`
+  ([resolve `lib.rs:625`][resolve-describe]-660). With no contract held, it forwards the
+  request as today, and the peer does not check an endpoint with no contract. *Proposed:*
+  `Invocation::transport_arguments()`, so an endpoint can read the kernel's registry. The mount
+  must strip, and not the kernel, because the mount forwards its own captured request, not
+  `inv.request`.
+
+This answer keeps what works today. A peer's intake action that declares `received` still gets
+it, and a peer's file Sink that declares `content-type` still gets it. A name nobody on the peer
+reads is dropped, which is what the peer does with it today. The stale-copy risk is small and
+one-sided. The mount uses its copy only to decide on **its own host's** names, never on a
+caller's. A peer that has just started declaring `received` can lose it for up to
+`CONTRACT_TTL`. It is never refused. A caller's own argument is always forwarded, and the peer
+decides on it. The local hop still does not refuse anything.
 
 **An endpoint that reads a name it does not declare must declare it or open its set.** The
 kernel would refuse the name before the endpoint could read it. The survey found these, besides
@@ -349,10 +397,12 @@ host, although its author changed nothing. So the two statements are kept apart:
 | Statement | Who makes it | Where it is written | In the digest |
 |---|---|---|---|
 | `refuses_undeclared` (step 1) | the action's author | the `ActionSpec`, as `"undeclared": "refused"`, and `ik:refusesUndeclared` on the contract node | **yes**, as tail byte `9` |
-| "this kernel refuses" (step 3) | the host's kernel | *proposed:* a field on `Description` outside `actions[]`, written only by the kernel, as `delegations` is today: the kernel replaces whatever `describe()` put there, and omits it when empty, so an older host serves the same JSON ([`describe.rs:1694`](../../crates/ikigai-core/src/describe.rs#L1694)-1701, CHANGELOG 0.5.5); in the catalog, `ik:refusesUndeclared` on the **match** node (one door and verb, not content-addressed, [`contract.rs:11`](../../crates/ikigai-core/src/contract.rs#L11)-15) | **no**: `contract_id` reads only the `ActionSpec` and the endpoint id ([`contract.rs:612`](../../crates/ikigai-core/src/contract.rs#L612)-643) |
+| "this kernel refuses" (step 3) | the host's kernel | *proposed:* a field on `Description` outside `actions[]`, written only by the kernel, as `delegations` is today: the kernel replaces whatever `describe()` put there, and omits it when empty, so an older host serves the same JSON ([`describe.rs:1694`](../../crates/ikigai-core/src/describe.rs#L1694)-1701, CHANGELOG 0.5.5); in RDF, `ik:refusesUndeclared true` on the `ik:ActionMatch` node (one door and verb, not content-addressed, [`contract.rs:11`](../../crates/ikigai-core/src/contract.rs#L11)-15). That node is written by the action manifold, `urn:kernel:actions` ([`kernel.rs:9147`](../../crates/ikigai-core/src/kernel.rs#L9147)-9176), so the manifold writes the triple. The catalog writes only endpoint and contract nodes ([vocab `lib.rs:713`](../../crates/ikigai-vocab/src/lib.rs#L713)-726). The catalog needs the statement too, because it is what a client walks. *Proposed:* it writes a per-door node, as it does for a delegation ([vocab `lib.rs:688`](../../crates/ikigai-vocab/src/lib.rs#L688)-697): `<{endpoint}:undeclared:{door}>`, holding `ik:refusesUndeclared true` and the door, linked from the endpoint. It is never written on the endpoint node itself, which every copy of an id shares ([vocab `lib.rs:717`](../../crates/ikigai-vocab/src/lib.rs#L717)-719): a local copy that refuses and a mounted copy that does not would merge there | **no**: `contract_id` reads only the `ActionSpec` and the endpoint id ([`contract.rs:612`](../../crates/ikigai-core/src/contract.rs#L612)-643) |
 
-For a mount, the local kernel does not enforce (section 3), so it states the peer's field as
-the peer served it, not its own. A client then reads both: the action refuses when its author opted in, or when the host states
+**Endpoints that answer `checks_arguments_remotely()` are the one exception to the replace
+rule.** For a mount, the local kernel does not enforce (section 3). So it does not replace the
+field. It passes the peer's field through as the peer served it, in `Meta`, in the catalog's
+per-door node and on the manifold's match node. A client then reads both: the action refuses when its author opted in, or when the host states
 that it refuses and the action's set is not `Open`. The rejected alternative is to accept the
 change. Then every holder of a contract IRI would have to re-read it at step 3:
 
@@ -497,13 +547,16 @@ listed with the release that needs them:
    catalog writes a term that a reader cannot look up.
 4. **Step 3: nothing moves.** With the recommendation in section 4, the kernel's statement is
    outside the digest, so no contract IRI changes at step 3 and no vector is regenerated. The
-   faces only learn to read the new `Description` field and the match node's
-   `ik:refusesUndeclared`. A face that ignores them still computes every contract IRI
+   faces only learn to read the new `Description` field, the match node's
+   `ik:refusesUndeclared` and the catalog's per-door node. A face that ignores them still computes every contract IRI
    correctly. It only cannot tell the caller that the host refuses.
 
 **What a host must do:** register its doors' transport names on the kernel builder (section 2).
 Turn on `Warn` for one release. Decide how its web door treats query parameters that are not
-arguments.
+arguments. A host that mounts a peer needs an ikigai-resolve that drops its registered names
+the peer does not declare (section 3), **before the peer reaches step 3**. Otherwise a web-door
+write through the mount is refused for `received` or `client`. A mount to a peer that opted an
+action in needs it as soon as that peer ships the opt-in.
 
 **What a caller sees:** a typed `InvalidArgument` naming the argument, where today the write
 silently ignores it. MCP clients see nothing new: MCP already refuses unknown names before it
@@ -526,6 +579,10 @@ the guard's input) in `Meta` before it sends the write.
    (section 4). Only the author's opt-in is digested.
 7. **Which hop checks a mounted request?** Recommended: the peer only, through
    `checks_arguments_remotely()` on `ForwardingEndpoint` (section 3).
+8. **What happens to the local door's names across a mount?** Recommended: the mount drops
+   the local host's registered names that the peer's action does not declare, before it
+   forwards. The peer never accepts a name because the wire says it is registered
+   (section 3).
 
 ## Sources
 
@@ -596,6 +653,9 @@ Other repositories, at their `main` on 2026-12-22:
 [sparql-budget]: https://github.com/ikigai-rs/ikigai-linkeddata/blob/4eb82a7c637a891e7971000974137798d6435a8e/crates/ikigai-sparql/src/lib.rs#L1225-L1236
 [sparql-budget-use]: https://github.com/ikigai-rs/ikigai-linkeddata/blob/4eb82a7c637a891e7971000974137798d6435a8e/crates/ikigai-sparql/src/lib.rs#L799
 [engine-in-none]: https://github.com/ikigai-rs/ikigai-engine/blob/045da3428fd7f3a939ce9752b21572fa33e214a9/crates/ikigai-engine/src/engine.rs#L3236-L3247
+[resolve-capture]: https://github.com/ikigai-rs/ikigai-engine/blob/045da3428fd7f3a939ce9752b21572fa33e214a9/crates/ikigai-resolve/src/lib.rs#L296-L321
+[resolve-mounted-clone]: https://github.com/ikigai-rs/ikigai-engine/blob/045da3428fd7f3a939ce9752b21572fa33e214a9/crates/ikigai-resolve/src/lib.rs#L1301-L1328
+[resolve-wire]: https://github.com/ikigai-rs/ikigai-engine/blob/045da3428fd7f3a939ce9752b21572fa33e214a9/crates/ikigai-resolve/src/lib.rs#L488-L506
 [resolve-fwd]: https://github.com/ikigai-rs/ikigai-engine/blob/045da3428fd7f3a939ce9752b21572fa33e214a9/crates/ikigai-resolve/src/lib.rs#L338
 [resolve-ttl]: https://github.com/ikigai-rs/ikigai-engine/blob/045da3428fd7f3a939ce9752b21572fa33e214a9/crates/ikigai-resolve/src/lib.rs#L934
 [resolve-describe]: https://github.com/ikigai-rs/ikigai-engine/blob/045da3428fd7f3a939ce9752b21572fa33e214a9/crates/ikigai-resolve/src/lib.rs#L625-L660
