@@ -1,6 +1,6 @@
 # Per-entry describe outcomes and enumeration completeness
 
-**Status: design only (ledger #4353). Nothing in this note is implemented.** It follows
+**Accepted design (ledger #4353). Core implementation in ledger #4299.** It follows
 [`describe-timeouts.md`](describe-timeouts.md) (ledger #409), which recommended a classified
 unresolved catalog entry and a separate incomplete-manifold diagnostic. This note specifies
 the two signals that recommendation needs, and how they move through every space combinator
@@ -9,10 +9,23 @@ it, is the follow-up named "Specify diagnostic faces and disclosure" in that not
 references that item and does not design it. The code it describes is core main at
 `41d76f6`.
 
-## Evidence: what the walk does today
+## Implementation boundary and version
 
-`crates/ikigai-core/tests/describe_outcomes.rs` pins four gaps, each of them today's
-behavior. Every assertion is meant to flip when the matching follow-up lands:
+Ledger #4299 implements steps 1–3 below for the next additive 0.5.x release
+(target 0.5.20, after 0.5.19). Existing implementations compile without edits.
+Forwarding spaces must pass through `enumerate`, and endpoint wrappers must pass
+through `describe_outcome` to preserve a wrapped adapter's failures. The legacy
+`entries` and infallible `describe` methods remain available. The evidence below
+describes the baseline before those steps.
+
+These steps change aggregate expiry. They leave the rendered formats, disclosure
+policy, single-request Meta, and capability floor to their respective follow-ups.
+Adapters still need their in-flight contract until those paths are covered.
+
+## Evidence: the original walk
+
+Before ledger #4299, `crates/ikigai-core/tests/describe_outcomes.rs` pinned four gaps.
+The original test names and observations follow for comparison.
 
 - `an_opaque_member_vanishes_beside_an_enumerable_one`. `Fallback::entries` answers `None`
   only when no member enumerates. A member that cannot enumerate, beside one that can, is
@@ -349,16 +362,17 @@ What changes in behavior:
 
 ## Tests
 
-- `crates/ikigai-core/tests/describe_outcomes.rs`, added with this note, pins the four gaps
-  above. Each test's doc comment names the gap it pins. The follow-up that closes a gap
-  flips the matching assertion in the same pull request.
+- `crates/ikigai-core/tests/describe_outcomes.rs` now tests the typed results for
+  all four original cases, forwarding through overlays and aliases, shadowing,
+  peer miss bounds, and recovery after a timeout. The chain view and a grammar
+  that refuses the probe have unit tests in `space.rs` and `select.rs`.
 - `crates/ikigai-core/tests/describe_timeout.rs` (from #409) stays as it is. Its stand-in
   is marked volatile, which is why its faces are not cached today.
 
-## Proposed follow-up items
+## Implementation sequence
 
-Each item is one reviewable pull request. They are in order, and the order matters. Items 1
-to 3 change no face's text. Item 3 changes only cache expiry and gives completeness to
+The first three steps ship together in ledger #4299. They introduce no new rendered
+diagnostic. Item 3 changes only cache expiry and gives completeness to
 callers. Items 4 to 6 change what readers see.
 
 1. **core: `Space::enumerate` and enumeration completeness.** Add `Enumeration` and `Gap`,

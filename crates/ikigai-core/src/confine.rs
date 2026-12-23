@@ -139,6 +139,10 @@ impl Endpoint for Confine {
         self.inner.describe()
     }
 
+    fn describe_outcome(&self) -> crate::DescribeOutcome {
+        self.inner.describe_outcome()
+    }
+
     fn forwards(&self) -> Option<crate::Forward> {
         self.inner.forwards()
     }

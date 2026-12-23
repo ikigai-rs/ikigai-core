@@ -1473,6 +1473,10 @@ impl Endpoint for SettleReferences {
         self.inner.describe()
     }
 
+    fn describe_outcome(&self) -> crate::DescribeOutcome {
+        self.inner.describe_outcome()
+    }
+
     /// Never asked on the issue path (this wrapper is built only for a verb that is not
     /// `Meta`), forwarded so that the rule on [`Endpoint::meta_failure`] holds for every
     /// wrapper of one endpoint.
@@ -3249,33 +3253,20 @@ impl Kernel {
         crate::select::select_action(&self.described_in(scope), &refs)
     }
 
-    /// The action-level selection funnel over this kernel's bindings (see
-    /// `select::select_actions`, crate-private): capability-scoped, verb- and output-aware,
-    /// with the present types expanded through the `rdfs:subClassOf` closure first.
-    pub fn select_actions(&self, query: &crate::select::ActionQuery<'_>) -> Vec<ActionMatch> {
-        let expanded = self.expand_present(query.present);
-        let refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
-        let expanded_query = crate::select::ActionQuery {
-            present: &refs,
-            ..*query
-        };
-        crate::select::select_actions(&self.described(), &expanded_query)
+    /// Select actions with the present types expanded through the subclass closure.
+    pub fn select_actions(&self, query: &crate::ActionQuery<'_>) -> Vec<ActionMatch> {
+        self.select_actions_walk(query).matches
     }
 
-    /// [`select_actions`](Self::select_actions) with the tightest [`ContractCaching`] of
-    /// every description the walk read, matched or not — how long the manifold built
-    /// from it may be kept (ledger #1579).
-    fn select_actions_bounded(
-        &self,
-        query: &crate::select::ActionQuery<'_>,
-    ) -> (Vec<ActionMatch>, ContractCaching) {
+    /// Like [`select_actions`](Self::select_actions), with completeness and cache bounds.
+    pub fn select_actions_walk(&self, query: &crate::ActionQuery<'_>) -> crate::ActionWalk {
         let expanded = self.expand_present(query.present);
         let refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
         let expanded_query = crate::select::ActionQuery {
             present: &refs,
             ..*query
         };
-        crate::select::select_actions_bounded(&self.described(), &expanded_query)
+        crate::select::select_actions_walk(&self.described(), &expanded_query)
     }
 
     /// [`select_actions`](Self::select_actions) **in a resolution chain** — see
@@ -9008,55 +8999,39 @@ impl Kernel {
                 let mut described: Vec<Description> = Vec::new();
                 // Each listed description's fixed grants, by position (ledger #4163).
                 let mut granted: Vec<Vec<crate::Delegation>> = Vec::new();
-                // The tightest bound of every contract read, folded BEFORE the dedup: a
-                // description equal to one already listed may still be kept for less
-                // (equality ignores cache policy), and the catalog says what it says.
-                let mut caching = ContractCaching::UntilRebind;
-                let mut templates = Vec::new();
-                // The kernel's own operations come first (see [`Self::described`]),
-                // so the catalog opens with the resources that make the rest of it
-                // legible. Note the division the design already draws: the catalog
-                // says what EXISTS — every kernel operation, for a caller with the
-                // inspect authority this arm demanded — while `urn:kernel:actions`
-                // says what you MAY DO and filters by capability.
                 let space = self.described();
-                for entry in space.entries().unwrap_or_default() {
-                    let Ok(iri) = Iri::parse(&entry.pattern) else {
-                        templates.push(entry);
+                let walk = crate::select::walk(&space);
+                let caching = walk.caching;
+                // Preserve catalog order (exact doors before templates). Only a
+                // confirmed contract participates in deduplication and shared IDs.
+                let mut templates = Vec::new();
+                for (entry, outcome) in walk.rows {
+                    let crate::EntryOutcome::Described(row) = outcome else {
                         continue;
                     };
-                    // Through the shared probe: a hit on ⊥ is dropped, so a name a
-                    // limiter carved out is listed by no catalog (the subtraction
-                    // of the reachability algebra, at the face that computes reach).
-                    let delegations = self.delegations_at(&space, &iri);
-                    if let Some(resolved) = crate::select::probe(&space, iri) {
-                        let description = resolved.endpoint.describe();
-                        caching = caching.most_restrictive(description.contract_caching);
-                        // The endpoint's fixed grants (ledger #4163), kept beside its
-                        // contract rather than in it, so an endpoint given one at each of
-                        // two doors is still one contract, listing both.
-                        let at = match described.iter().position(|d| *d == description) {
-                            Some(at) => at,
-                            None => {
-                                described.push(description);
-                                granted.push(Vec::new());
-                                described.len() - 1
-                            }
-                        };
-                        for delegation in delegations {
-                            if !granted[at].contains(&delegation) {
-                                granted[at].push(delegation);
-                            }
+                    let description = row.description;
+                    if row.template_vars.is_some() {
+                        templates.push(description);
+                        continue;
+                    }
+                    let iri = Iri::parse(&entry.pattern).expect("exact walk entry");
+                    let at = match described.iter().position(|d| *d == description) {
+                        Some(at) => at,
+                        None => {
+                            described.push(description);
+                            granted.push(Vec::new());
+                            described.len() - 1
+                        }
+                    };
+                    for delegation in self.delegations_at(&space, &iri) {
+                        if !granted[at].contains(&delegation) {
+                            granted[at].push(delegation);
                         }
                     }
                 }
-                for entry in templates {
-                    let Some(entry) = crate::select::describe_entry(&space, &entry) else {
-                        continue;
-                    };
-                    caching = caching.most_restrictive(entry.description.contract_caching);
-                    if !described.contains(&entry.description) {
-                        described.push(entry.description);
+                for description in templates {
+                    if !described.contains(&description) {
+                        described.push(description);
                         granted.push(Vec::new());
                     }
                 }
@@ -9142,7 +9117,9 @@ impl Kernel {
                     capability: Some(capability),
                 };
                 // Kept no longer than the tightest contract the walk read (ledger #1579).
-                let (matches, caching) = self.select_actions_bounded(&query);
+                let crate::ActionWalk {
+                    matches, caching, ..
+                } = self.select_actions_walk(&query);
                 let expiry = caching.expiry_at(self.now_stamp());
                 if turtle {
                     // The auditable face: each match an ik:ActionMatch node of its OWN,
@@ -10325,6 +10302,10 @@ impl Endpoint for Revalidate {
 
     fn describe(&self) -> Description {
         self.inner.describe()
+    }
+
+    fn describe_outcome(&self) -> crate::DescribeOutcome {
+        self.inner.describe_outcome()
     }
 
     fn confinement(&self) -> Option<crate::topology::Topology> {

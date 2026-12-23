@@ -1310,6 +1310,14 @@ impl Alias {
     pub fn table(&self) -> &Arc<AliasTable> {
         &self.table
     }
+
+    fn append_root_rules(&self, entries: &mut Vec<SpaceEntry>) {
+        for rule in &self.table.rules {
+            if rule.at == ResolveAt::Root && rule.match_kind() != MatchKind::Prefix {
+                entries.push(SpaceEntry::new(rule.from.clone(), "alias-view"));
+            }
+        }
+    }
 }
 
 impl Space for Alias {
@@ -1326,12 +1334,14 @@ impl Space for Alias {
         // (ledger #2513), and a walk describes it by its target's contract. A root PREFIX
         // rule names a family no pattern lists, so it is not.
         let mut entries = self.inner.entries()?;
-        for rule in &self.table.rules {
-            if rule.at == ResolveAt::Root && rule.match_kind() != MatchKind::Prefix {
-                entries.push(SpaceEntry::new(rule.from.clone(), "alias-view"));
-            }
-        }
+        self.append_root_rules(&mut entries);
         Some(entries)
+    }
+
+    fn enumerate(&self) -> crate::Enumeration {
+        let mut listing = self.inner.enumerate();
+        self.append_root_rules(&mut listing.entries);
+        listing
     }
 
     fn id(&self) -> Option<Iri> {
