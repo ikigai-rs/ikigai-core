@@ -33,13 +33,23 @@
 //! Registering is a capability, [`CAP_LISTEN`]. And a listener hears a cut only when
 //! its authority has **already been told the thread's name**: the root authority hears
 //! every cut its spec matches, and any other authority hears a cut of thread `T` only
-//! when some entry in the cache **computed under that same authority** (its capability
-//! fingerprint, the cache key's own partition) depends on `T`. A reader that read such
-//! an entry received `T` on its representation's threads, so the event discloses no
-//! name it did not have — and its `invalidated` list names only entries computed under
-//! that authority, never what anyone else has read. A thread nothing of the listener's
-//! own rests on is simply not heard, which is conservative in the only safe direction:
-//! a listener that wants to hear about a name reads it first.
+//! when some entry in the cache **in one of its two partitions** depends on `T`:
+//!
+//! - its own partition, entries computed under that same capability (its capability
+//!   fingerprint, the cache key's own partition); and
+//! - for an action shared by scope set ([`Sharing::ScopeSet`](crate::Sharing::ScopeSet),
+//!   ledger #5016), its scope set's shared partition: entries computed for ANY caller
+//!   whose capability is the listener's own once the principal scope is removed, so a
+//!   listener hears the cut of an entry another principal on the same scope set read.
+//!
+//! Every entry in either partition is one its own capability could read: a shared action
+//! may not name a principal scope in its floor (`Description::validate` refuses it), so a
+//! caller with the listener's scopes, whatever its principal, passes the same floor. A
+//! reader served such an entry received `T` on its representation's threads, so the event
+//! discloses no name it could not have had, and its `invalidated` list names only entries
+//! in those two partitions. A thread nothing in them rests on is simply not heard, which
+//! is conservative in the only safe direction: a listener that wants to hear about a name
+//! reads it first.
 //!
 //! # Bounded, and a drop is reported
 //!
@@ -223,8 +233,11 @@ impl CutBatch {
 pub(crate) enum Hearing {
     /// Root authority: every cut its spec matches, every invalidated target.
     Everything,
-    /// Only threads some entry computed under this capability fingerprint depends
-    /// on, and only those entries' targets.
+    /// Only threads some entry in one of these two partitions depends on, and only those
+    /// entries' targets: the listener's own capability fingerprint, and the shared
+    /// partition of its scope set without the principal (ledger #5016), whose entries a
+    /// declared action computed for any caller with the listener's scopes. Every one of
+    /// them is an entry the listener's own capability could read.
     OwnReads(u64, u64),
 }
 
@@ -387,11 +400,11 @@ impl Listeners {
     ) -> Vec<Waker> {
         let list = self.list.read().expect("listeners lock");
         let mut wakers = Vec::new();
-        for shared in list.iter().filter_map(Weak::upgrade) {
-            if !shared.spec.matches(thread.as_str()) {
+        for listener in list.iter().filter_map(Weak::upgrade) {
+            if !listener.spec.matches(thread.as_str()) {
                 continue;
             }
-            let (heard, invalidated): (bool, Vec<&str>) = match shared.hearing {
+            let (heard, invalidated): (bool, Vec<&str>) = match listener.hearing {
                 Hearing::Everything => (
                     true,
                     dependents
@@ -400,11 +413,11 @@ impl Listeners {
                         .map(|d| d.target)
                         .collect(),
                 ),
-                Hearing::OwnReads(own, shared) => {
+                Hearing::OwnReads(own, scope_set) => {
                     let mine = || {
                         dependents
                             .iter()
-                            .filter(|d| d.capability == own || d.capability == shared)
+                            .filter(|d| d.capability == own || d.capability == scope_set)
                     };
                     (
                         mine().next().is_some(),
@@ -415,8 +428,8 @@ impl Listeners {
             if !heard {
                 continue;
             }
-            let mut queue = shared.queue.lock().expect("listener queue");
-            if queue.events.len() >= shared.spec.capacity {
+            let mut queue = listener.queue.lock().expect("listener queue");
+            if queue.events.len() >= listener.spec.capacity {
                 // Full: counted, and none of the naming work below is done for it.
                 queue.dropped += 1;
             } else {

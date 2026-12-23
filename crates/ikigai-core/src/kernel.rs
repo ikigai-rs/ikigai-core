@@ -8411,13 +8411,17 @@ impl Kernel {
     ///
     /// **Authority.** Requires [`CAP_LISTEN`] (`urn:cap:kernel:listen`), refused with
     /// [`Error::Denied`] otherwise. The root authority hears every matching cut. Any
-    /// other hears a cut only when some entry computed under **that same capability**
-    /// depends on the thread — a name its own reads were already handed — and its
-    /// events list only those entries; so a listener learns only names it could read.
-    /// "The same capability" is the cache key's partition, the fingerprint of the
-    /// whole scope set: register with the capability the host's reads are issued
-    /// under (holding `urn:cap:kernel:listen` too), or the listener and the reads it
-    /// cares about sit in different partitions and it hears nothing.
+    /// other hears a cut only when some entry in its own partition depends on the
+    /// thread, or, for an action shared by scope set
+    /// ([`Sharing::ScopeSet`](crate::Sharing::ScopeSet), ledger #5016), some entry in its
+    /// scope set's shared partition does — entries another principal with the same scopes
+    /// read included — and its events list only those entries. Every one of them is an
+    /// entry its own capability could read (a shared action's floor names no principal
+    /// scope), so a listener learns only names it could read. "Its own partition" is the
+    /// cache key's partition, the fingerprint of the whole scope set; the shared one is
+    /// that scope set without the principal: register with the capability the host's
+    /// reads are issued under (holding `urn:cap:kernel:listen` too), or the listener and
+    /// the reads it cares about sit in different partitions and it hears nothing.
     ///
     /// **What the host does with it** is its own decision: re-issue an invalidated
     /// read under the registrant's capability, so the next reader is served from the
