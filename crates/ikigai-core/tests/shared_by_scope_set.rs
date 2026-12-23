@@ -338,6 +338,7 @@ fn the_kernel_lists_the_endpoints_that_declare() {
     let (kernel, _) = kernel();
     let mut declared: Vec<String> = kernel
         .shared_actions()
+        .expect("an EndpointSpace enumerates")
         .into_iter()
         .map(|(pattern, _, verb, level)| {
             assert_eq!(verb, Verb::Source);
@@ -468,4 +469,26 @@ fn trace_events_of_a_shared_read_carry_the_callers_own_principal() {
 
     // The endpoint's own invocation saw no principal, and ran once.
     assert_eq!(*seen.lock().unwrap(), [None]);
+}
+
+/// A root that resolves but cannot enumerate (`entries` is the default `None`).
+struct Opaque;
+impl ikigai_core::Space for Opaque {
+    fn resolve(&self, _: &Request, _: &ikigai_core::Scope) -> ikigai_core::Resolution {
+        ikigai_core::Resolution::Miss
+    }
+}
+
+#[test]
+fn the_list_of_shared_actions_is_none_when_the_root_cannot_enumerate() {
+    assert!(Kernel::new(Arc::new(Opaque)).shared_actions().is_none());
+    // An enumerable root with nothing declared answers an empty list, not `None`.
+    let plain = EndpointSpace::new().bind(
+        Exact::new("urn:t:plain"),
+        FnEndpoint::new("plain", |_| Ok(text("plain"))),
+    );
+    assert_eq!(
+        Kernel::new(Arc::new(plain)).shared_actions(),
+        Some(Vec::new())
+    );
 }

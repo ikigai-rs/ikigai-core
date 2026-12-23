@@ -3347,10 +3347,17 @@ impl Kernel {
     /// its answer is the one that does, and that nothing else does. Only `Source` is
     /// listed, the one verb the kernel honors a level on. Reads descriptions as the catalog
     /// does; it grants nothing and enters no endpoint.
-    pub fn shared_actions(&self) -> Vec<(String, String, Verb, crate::Sharing)> {
+    ///
+    /// `None` when the root space cannot enumerate its bindings, as [`entries`](Self::entries)
+    /// answers: a partial list would read as "nothing else declares", which this kernel
+    /// cannot say.
+    pub fn shared_actions(&self) -> Option<Vec<(String, String, Verb, crate::Sharing)>> {
+        // The root decides, as `entries` does: the composed space below adds the kernel's
+        // own operations and could answer a list for a root that cannot.
+        self.root.entries()?;
         let space = self.described();
         let mut found = Vec::new();
-        for entry in space.entries().unwrap_or_default() {
+        for entry in space.entries()? {
             let Some(described) = crate::select::describe_entry(&space, &entry) else {
                 continue;
             };
@@ -3365,7 +3372,7 @@ impl Kernel {
                 }
             }
         }
-        found
+        Some(found)
     }
 
     /// Every bound door whose endpoint's `Description::id` is `id`, with its pattern and
