@@ -6456,14 +6456,15 @@ impl Kernel {
 
         // ★ AN ACTION SHARED BY SCOPE SET IS KEYED AND INVOKED WITHOUT THE PRINCIPAL
         // (ledger #5016, `docs/design/shared-answers-by-scope.md`). The floor above has
-        // already judged the caller's FULL capability. From here the capability is the same
-        // scope set with every principal scope removed: it keys the entry (tagged, so it
-        // never collides with a capability's own partition) and it is what the endpoint and
-        // everything below it run under, so none of them can read who asked. Every other
-        // scope stays, in the key and in the capability; equality of the whole key is the
-        // only guard on a hit.
+        // already judged the caller's FULL capability. The entry is keyed by the same scope
+        // set with every principal scope removed (under a tag of its own: see `shared_key`),
+        // and the endpoint and everything below it run under that principal-free
+        // capability, `invoked_as`, so none of them can read who asked. Every other scope
+        // stays, in the key and in the capability; equality of the whole key is the only
+        // guard on a hit. Everything the kernel itself records or charges for THIS request
+        // (its trace events, a hit's budget) stays under `capability`, the caller's own.
         let stripped;
-        let (capability, partition) = if shared {
+        let (invoked_as, partition) = if shared {
             stripped = capability.without_principal();
             (&stripped, shared_key(&stripped))
         } else {
@@ -6622,7 +6623,7 @@ impl Kernel {
             let invocation = self.invocation_for(
                 &request,
                 bindings,
-                capability,
+                invoked_as,
                 run,
                 (span, &trace, &scope, levels, depth),
                 (confined_hit, probed_as.as_ref(), answering.as_ref()),

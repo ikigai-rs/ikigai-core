@@ -391,3 +391,81 @@ fn a_shared_source_whose_floor_names_a_principal_scope_is_refused_naming_the_end
         .validate()
         .unwrap();
 }
+
+#[derive(Default)]
+struct Collector(std::sync::Mutex<Vec<ikigai_core::TraceEvent>>);
+
+impl ikigai_core::Tracer for Collector {
+    fn record(&self, event: ikigai_core::TraceEvent) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+#[test]
+fn trace_events_of_a_shared_read_carry_the_callers_own_principal() {
+    // A declared read that records the principal its invocation sees, and asks a child.
+    let seen: Arc<std::sync::Mutex<Vec<Option<String>>>> = Arc::default();
+    let spy = {
+        let seen = Arc::clone(&seen);
+        AsyncFnEndpoint::new("spy", move |inv| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                seen.lock()
+                    .unwrap()
+                    .push(inv.capability.principal().map(str::to_string));
+                let child = inv.source(&iri("urn:t:child")).await?;
+                Ok(text(&String::from_utf8_lossy(&child.bytes)))
+            })
+        })
+        .with_description(
+            Description::new("spy")
+                .verb(Verb::Source)
+                .action(ActionSpec::new(Verb::Source).shared_by_scope_set()),
+        )
+    };
+    let space = EndpointSpace::new()
+        .bind(Exact::new("urn:t:spy"), spy)
+        .bind(
+            Exact::new("urn:t:child"),
+            FnEndpoint::new("child", |_| Ok(text("child"))),
+        );
+    let kernel = Kernel::new(Arc::new(space)).with_clock(Arc::new(Fixed));
+    let traced = |who: &Capability| {
+        let tracer = Arc::new(Collector::default());
+        block_on(kernel.issue_traced(
+            source("urn:t:spy"),
+            who,
+            Arc::clone(&tracer) as Arc<dyn ikigai_core::Tracer>,
+        ))
+        .unwrap();
+        let events = tracer.0.lock().unwrap().clone();
+        events
+    };
+    let names = |event: &ikigai_core::TraceEvent| {
+        event
+            .capability
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.starts_with("urn:cap:principal:"))
+            .collect::<Vec<_>>()
+    };
+    let principal_scope = |who: &str| vec![format!("urn:cap:principal:{who}")];
+
+    let alice = traced(&person(ALICE, &[READ_A]));
+    let top = alice.iter().find(|e| e.target == "urn:t:spy").unwrap();
+    assert!(!top.cache_hit);
+    assert_eq!(names(top), principal_scope(ALICE), "{top:?}");
+    // The sub-request the declaring endpoint issued runs under the principal-free capability.
+    let child = alice.iter().find(|e| e.target == "urn:t:child").unwrap();
+    assert!(names(child).is_empty(), "{child:?}");
+    assert_eq!(child.capability.as_deref(), Some(&[READ_A.to_string()][..]));
+
+    let bob = traced(&person(BOB, &[READ_A]));
+    assert_eq!(bob.len(), 1, "{bob:?}");
+    assert!(bob[0].cache_hit, "bob is served alice's entry");
+    assert_eq!(names(&bob[0]), principal_scope(BOB), "{:?}", bob[0]);
+
+    // The endpoint's own invocation saw no principal, and ran once.
+    assert_eq!(*seen.lock().unwrap(), [None]);
+}

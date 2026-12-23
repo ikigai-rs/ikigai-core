@@ -15,7 +15,9 @@
   `acts_as` fails for every name. The declared `requires` are still judged against the caller's
   full capability before any lookup, and `Description::validate` refuses a shared `Source` whose
   `requires` names a scope under `urn:cap:principal:`, so two callers with one key have one floor.
-  A failure of a declared action is never stored under that
+  The kernel's own trace events for the request (a cache hit included) and a hit's budget charge
+  stay under the caller's own capability; only the endpoint's invocation and its sub-requests run
+  without the principal. A failure of a declared action is never stored under that
   key. `Kernel::listen` under a non-root capability also hears the cuts of the shared entries of
   its own scope set. `Kernel::shared_actions()` lists the declaring actions and their levels, for
   a conformance check. A root caller is not narrowed and shares with no one. The cache-status
