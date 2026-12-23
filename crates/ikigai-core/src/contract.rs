@@ -122,7 +122,7 @@ fn uses_v2(spec: &ActionSpec) -> bool {
         || spec.existence_sensitive
         || spec.resend.is_some()
         || spec.resend_window_secs.is_some()
-        || spec.sharing.is_some()
+        || (spec.verb == Verb::Source && spec.sharing.is_some())
         || !spec.groups.is_empty()
         || !spec.arguments.is_closed()
         || spec.output_from.is_some()

@@ -492,3 +492,30 @@ fn the_list_of_shared_actions_is_none_when_the_root_cannot_enumerate() {
         Some(Vec::new())
     );
 }
+
+#[test]
+fn a_declared_level_changes_the_contract_iri_and_is_said_in_the_json_description() {
+    let plain = ActionSpec::new(Verb::Source).requires(READ_A);
+    let shared = plain.clone().shared_by_scope_set();
+    assert_ne!(
+        plain.contract_iri("ledger-a"),
+        shared.contract_iri("ledger-a")
+    );
+    assert_eq!(
+        serde_json::to_value(&shared).unwrap()["sharing"],
+        serde_json::json!("scope-set")
+    );
+    assert!(serde_json::to_value(&plain)
+        .unwrap()
+        .get("sharing")
+        .is_none());
+    // Read back from JSON, the level is the same one.
+    let back: ActionSpec = serde_json::from_value(serde_json::to_value(&shared).unwrap()).unwrap();
+    assert_eq!(back.sharing, Some(Sharing::ScopeSet));
+    // On a verb the kernel does not honor it on, the contract IRI is unchanged.
+    let sink = ActionSpec::new(Verb::Sink);
+    assert_eq!(
+        sink.contract_iri("ledger-a"),
+        sink.clone().shared_by_scope_set().contract_iri("ledger-a")
+    );
+}
