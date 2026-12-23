@@ -81,8 +81,10 @@ fn kernel() -> (Kernel, Counters) {
         FnEndpoint::new(id.to_string(), move |inv| match inv.request.verb {
             Verb::Sink => Ok(text("ok")),
             _ => {
-                runs.fetch_add(1, Ordering::SeqCst);
-                Ok(text(body))
+                // Each evaluation answers different bytes, so byte-equal answers were served
+                // from one entry.
+                let run = runs.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(text(&format!("{body} #{run}")))
             }
         })
         .with_description(declared(id, scope))
@@ -178,15 +180,38 @@ fn two_principals_with_equal_scopes_share_one_evaluation() {
     assert_eq!(counters.reads_a.load(Ordering::SeqCst), 1);
 }
 
+// The partition (the scope set without the principal) and the floor coincide because a shared
+// `Source` may not name a principal scope in `requires` (`Description::validate` refuses it):
+// two callers with one partition key hold the same non-principal scopes, so they pass or fail
+// the same floor. The two tests below pin each side of that.
+
 #[test]
-fn a_caller_the_floor_refuses_is_refused_before_any_shared_entry_is_served() {
-    let (kernel, _) = kernel();
+fn the_floor_is_judged_on_the_full_capability_before_any_shared_entry_is_looked_up() {
+    let (kernel, counters) = kernel();
     read(&kernel, "urn:t:ledger:a", &person(ALICE, &[READ_A])).unwrap();
+    assert_eq!(counters.reads_a.load(Ordering::SeqCst), 1);
+    // The entry for the same target sits warm under Alice's partition; Bob lacks READ_A.
     let without = person(BOB, &[READ_B]);
     assert!(matches!(
         read(&kernel, "urn:t:ledger:a", &without),
         Err(Error::Denied(_))
     ));
+    assert_eq!(
+        counters.reads_a.load(Ordering::SeqCst),
+        1,
+        "a refused caller never reaches the endpoint"
+    );
+}
+
+#[test]
+fn a_caller_with_no_principal_and_the_same_scopes_is_served_the_warm_entry() {
+    let (kernel, counters) = kernel();
+    let warmed = read(&kernel, "urn:t:ledger:a", &person(ALICE, &[READ_A])).unwrap();
+    let nobody = Capability::scoped([READ_A]);
+    assert_eq!(nobody.principal(), None);
+    let served = read(&kernel, "urn:t:ledger:a", &nobody).unwrap();
+    assert_eq!(served, warmed);
+    assert_eq!(counters.reads_a.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -212,7 +237,11 @@ fn different_scope_sets_never_share_in_either_order() {
         );
         // A third principal holding exactly the first's scopes is a hit on the first's entry.
         let third = person("urn:example:person:carol", &[READ_A]);
-        read(&kernel, "urn:t:ledger:a", &third).unwrap();
+        assert_eq!(
+            read(&kernel, "urn:t:ledger:a", &third).unwrap(),
+            read(&kernel, "urn:t:ledger:a", &narrow).unwrap(),
+            "the third principal is served the narrow set's bytes"
+        );
         assert_eq!(counters.reads_a.load(Ordering::SeqCst), 2);
     }
 }
