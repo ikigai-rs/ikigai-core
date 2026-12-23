@@ -1312,9 +1312,16 @@ impl ActionSpec {
     /// same remaining scopes share one entry; every other scope stays in the key, which is
     /// the whole remaining set, never a chosen subset. A refusal is never stored under
     /// that key. The declared `requires` are still checked against the caller's FULL
-    /// capability, before any lookup, and may not name a scope under
-    /// `urn:cap:principal:` ([`Description::validate`] refuses it): then two callers with
-    /// one key have one floor.
+    /// capability, before any lookup.
+    ///
+    /// **Honored per request.** The kernel shares a request only when the principal-free
+    /// capability ITSELF passes the floor for it, with the same given inputs (the action's
+    /// `requires` and a given input's). Otherwise the request keeps the per-capability key
+    /// and runs under the caller's own capability, as an undeclared action does. So every
+    /// holder of a shared entry's scope set, with any principal or none, passes the floor
+    /// for that request, and a listener that hears a cut can read what was cut.
+    /// [`Description::validate`] refuses a principal scope in the action's or an Argument
+    /// input's `requires` as an early warning that the level would never take effect.
     ///
     /// **Two warnings.** The declaration has NO effect on a verb other than `Source`. And a
     /// per-verb `ActionSpec` REPLACES the description's flat `requires` and inputs for that
@@ -2747,19 +2754,42 @@ fn validate_relations(id: &str, verb: Option<Verb>, spec: &ActionSpec) -> crate:
         }
     }
     // A Source shared by scope set (ledger #5016) is keyed by the caller's scopes WITHOUT the
-    // principal. A floor that names a principal scope would be finer than that key: a caller
-    // with the same scopes and no principal (a listener, say) would share the partition of an
-    // entry its own read is denied, and hear its cut and target.
+    // principal. The kernel honors the level per request, only when that principal-free
+    // capability itself passes the floor, so a floor that names a principal scope is never
+    // shared and cannot leak. This refusal is the author's early warning that such a
+    // declaration would never take effect: it reads the action's `requires` and an
+    // Argument input's (which joins the floor when the input is given). It does not try to
+    // catch every spelling (a family form such as `urn:cap:principal*`): the kernel's rule
+    // covers those.
     if spec.verb == Verb::Source && spec.sharing.is_some() {
-        if let Some(scope) = spec
+        let principal = |s: &&String| s.starts_with(crate::capability::PRINCIPAL_SCOPE_PREFIX);
+        let own = spec
             .requires
             .iter()
-            .find(|s| s.starts_with(crate::capability::PRINCIPAL_SCOPE_PREFIX))
-        {
+            .find(principal)
+            .map(|scope| (scope, None));
+        let found = own.or_else(|| {
+            spec.inputs
+                .iter()
+                .filter(|arg| arg.source == InputSource::Argument)
+                .find_map(|arg| arg.requires.iter().find(principal).map(|s| (s, Some(arg))))
+        });
+        if let Some((scope, arg)) = found {
+            let whose = match arg {
+                None => "its floor cannot require".to_string(),
+                Some(arg) => format!("its input `{}` cannot require", arg.name.escape_debug()),
+            };
+            let remove = match arg {
+                None => "remove the scope from `requires`".to_string(),
+                Some(arg) => format!(
+                    "remove the scope from the input `{}`'s `requires`",
+                    arg.name.escape_debug()
+                ),
+            };
             return refuse(
                 "sharing",
                 format!(
-                    "its Source shares one answer among callers with the same scopes whatever their principal, so its floor cannot require the principal scope `{}`: remove the scope from `requires`, or the sharing",
+                    "its Source shares one answer among callers with the same scopes whatever their principal, so {whose} the principal scope `{}` (the kernel would never share it): {remove}, or the sharing",
                     scope.escape_debug()
                 ),
             );

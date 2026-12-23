@@ -42,9 +42,13 @@
 //!   whose capability is the listener's own once the principal scope is removed, so a
 //!   listener hears the cut of an entry another principal on the same scope set read.
 //!
-//! Every entry in either partition is one its own capability could read: a shared action
-//! may not name a principal scope in its floor (`Description::validate` refuses it), so a
-//! caller with the listener's scopes, whatever its principal, passes the same floor. A
+//! Every entry in either partition is one its own capability could read, by the kernel's
+//! per-request rule: a request to a shared action is keyed in the shared partition only
+//! when the principal-free capability itself passes the action's floor for it, with the
+//! same given inputs. So every holder of that scope set, with any principal or none (the
+//! listener included), passes the floor for every entry there, whatever spelling a
+//! requirement takes. (`Description::validate` refusing a principal scope in a shared
+//! floor is the author's early warning, not the guard.) A
 //! reader served such an entry received `T` on its representation's threads, so the event
 //! discloses no name it could not have had, and its `invalidated` list names only entries
 //! in those two partitions. A thread nothing in them rests on is simply not heard, which
@@ -237,7 +241,9 @@ pub(crate) enum Hearing {
     /// entries' targets: the listener's own capability fingerprint, and the shared
     /// partition of its scope set without the principal (ledger #5016), whose entries a
     /// declared action computed for any caller with the listener's scopes. Every one of
-    /// them is an entry the listener's own capability could read.
+    /// them is an entry the listener's own capability could read: the kernel keys a request
+    /// there only when the principal-free capability passes its floor
+    /// (`FloorMemo::admit`).
     OwnReads(u64, u64),
 }
 

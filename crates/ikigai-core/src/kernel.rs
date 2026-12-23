@@ -1294,8 +1294,10 @@ pub(crate) struct Floor {
     /// part of the description is: what [`conceals`](Self::conceals) reads.
     sensitive: Vec<Verb>,
     any_sensitive: bool,
-    /// The verbs declared [`Sharing::ScopeSet`](crate::Sharing::ScopeSet) (ledger #5016):
-    /// keyed and invoked without the principal scope. `Source` only.
+    /// The verbs that DECLARE [`Sharing::ScopeSet`](crate::Sharing::ScopeSet) (ledger
+    /// #5016), `Source` only. A declaration is honored per request, not here: see
+    /// [`FloorMemo::admit`], which shares a request only when the principal-free capability
+    /// itself passes this floor.
     shared: Vec<Verb>,
     /// Each declared verb's by-value inputs read as a body (ledger #2402): those declared
     /// [`reads_body`](crate::ArgSpec::reads_body), and an incremental transreptor's
@@ -1548,16 +1550,11 @@ impl Floor {
         let any_sensitive = !sensitive.is_empty() || description.hides_existence();
         let shared: Vec<Verb> = specs
             .iter()
+            // No textual filter on the floor's scopes here: whatever spelling a requirement
+            // takes (the action's, a given input's, a family form), the per-request rule in
+            // `FloorMemo::admit` is the guard.
             .filter(|spec| {
-                // A level over a floor that names a principal scope is malformed
-                // (`Description::validate` refuses it): never honored, so it keeps the
-                // per-capability key.
-                spec.sharing == Some(crate::Sharing::ScopeSet)
-                    && spec.verb == Verb::Source
-                    && !spec
-                        .requires
-                        .iter()
-                        .any(|s| s.starts_with(crate::capability::PRINCIPAL_SCOPE_PREFIX))
+                spec.sharing == Some(crate::Sharing::ScopeSet) && spec.verb == Verb::Source
             })
             .map(|spec| spec.verb)
             .collect();
@@ -1825,8 +1822,9 @@ impl Floor {
         }
     }
 
-    /// Whether `verb` is shared by scope set (ledger #5016): keyed and invoked without the
-    /// principal scope.
+    /// Whether `verb` DECLARES [`Sharing::ScopeSet`](crate::Sharing::ScopeSet) (ledger
+    /// #5016). Whether a given request is shared is decided per request in
+    /// [`FloorMemo::admit`].
     pub(crate) fn shared_by_scope_set(&self, verb: Verb) -> bool {
         self.shared.contains(&verb)
     }
@@ -2006,8 +2004,11 @@ struct Admission {
     /// The endpoint's constraint-totals row (ledger #4096), kept beside its floor;
     /// [`NO_ROW`](crate::constraint::NO_ROW) when the memo was not asked to assign one.
     row: u32,
-    /// Whether this verb is shared by scope set (ledger #5016).
-    shared: bool,
+    /// The principal-free capability this request is keyed and invoked under, when it is
+    /// shared by scope set (ledger #5016): the action declares the level AND that capability
+    /// itself passes the floor, with the same given inputs. `None` keeps the per-capability
+    /// key and the caller's own capability, as for an undeclared action.
+    shared: Option<Capability>,
 }
 
 /// How long a contract read from a description may be kept, from its
@@ -2171,13 +2172,25 @@ impl FloorMemo {
     ) -> Admission {
         let admission = |floor: &Floor, keep: Keep, row: u32| -> Admission {
             let (lacking, lacking_input) = floor.unsatisfied(request, capability);
+            // ★ SHARED ONLY WHEN THE PRINCIPAL-FREE CAPABILITY ITSELF PASSES THE FLOOR
+            // (ledger #5016). The shared partition is the caller's scope set without its
+            // principal scopes; it may hold an entry only when every holder of that scope
+            // set, with any principal or none, passes the floor for this request. So the
+            // floor is judged again on the stripped capability with the same given inputs,
+            // whatever spelling a requirement takes (the action's `requires`, a given
+            // input's, a family form such as `urn:cap:principal*`). Otherwise the request
+            // keeps the per-capability key and the caller's own capability. Computed only
+            // for an action that declares the level, so an undeclared one pays nothing.
+            let shared = (lacking.is_empty() && floor.shared_by_scope_set(request.verb))
+                .then(|| capability.without_principal())
+                .filter(|stripped| floor.unsatisfied(request, stripped).0.is_empty());
             Admission {
                 lacking_input,
                 malformed: floor
                     .malformed(request.verb)
                     .map(|(input, sentence)| (input.to_string(), sentence.to_string())),
                 row,
-                shared: floor.shared_by_scope_set(request.verb),
+                shared,
                 declared: floor.declared_defaults(request.verb).cloned(),
                 readers: floor.body_readers(request.verb),
                 references: floor.references(request.verb),
@@ -2614,8 +2627,9 @@ struct Prepared<'f> {
     /// The bindings with their declared defaults filled in, when any was; `None` reads
     /// the resolved ones as they are.
     filled: Option<Bindings>,
-    /// Whether the verb is shared by scope set (ledger #5016).
-    shared: bool,
+    /// The principal-free capability the request is keyed and invoked under when it is
+    /// shared by scope set ([`Admission::shared`], ledger #5016).
+    shared: Option<Capability>,
 }
 
 /// What [`Kernel::store_computed`] finishes: a computed answer and the facts of the
@@ -6470,12 +6484,11 @@ impl Kernel {
         // stays, in the key and in the capability; equality of the whole key is the only
         // guard on a hit. Everything the kernel itself records or charges for THIS request
         // (its trace events, a hit's budget) stays under `capability`, the caller's own.
-        let stripped;
-        let (invoked_as, partition) = if shared {
-            stripped = capability.without_principal();
-            (&stripped, shared_key(&stripped))
-        } else {
-            (capability, capability_key(capability))
+        // Shared only when the principal-free capability itself passed the floor
+        // (`FloorMemo::admit`): then every holder of this key passes it too.
+        let (invoked_as, partition) = match shared.as_ref() {
+            Some(stripped) => (stripped, shared_key(stripped)),
+            None => (capability, capability_key(capability)),
         };
 
         // ★ AN ATTACHED BODY REACHES ONLY A DECLARED BODY READER (ledger #2402). A body a
@@ -6702,7 +6715,7 @@ impl Kernel {
                         &resolved.endpoint,
                         &request,
                         capability,
-                        (key, id, row, cacheable_verb, shared),
+                        (key, id, row, cacheable_verb, shared.is_some()),
                         (taken, started, span, parent),
                         incoming.as_ref(),
                         failed,
@@ -8423,8 +8436,10 @@ impl Kernel {
     /// ([`Sharing::ScopeSet`](crate::Sharing::ScopeSet), ledger #5016), some entry in its
     /// scope set's shared partition does — entries another principal with the same scopes
     /// read included — and its events list only those entries. Every one of them is an
-    /// entry its own capability could read (a shared action's floor names no principal
-    /// scope), so a listener learns only names it could read. "Its own partition" is the
+    /// entry its own capability could read: the kernel keys a request in the shared
+    /// partition only when the principal-free capability itself passes the action's floor
+    /// for it, so every holder of that scope set passes it too, whatever spelling a
+    /// requirement takes. So a listener learns only names it could read. "Its own partition" is the
     /// cache key's partition, the fingerprint of the whole scope set; the shared one is
     /// that scope set without the principal: register with the capability the host's
     /// reads are issued under (holding `urn:cap:kernel:listen` too), or the listener and

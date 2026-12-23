@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use futures::executor::block_on;
 use ikigai_core::{
-    ActionSpec, AsyncFnEndpoint, Capability, Clock, Description, EndpointSpace, Error, Exact,
-    FnEndpoint, Iri, Kernel, ListenSpec, ReprType, Representation, Request, Sharing, Time, Verb,
-    CAP_LISTEN,
+    ActionSpec, ArgRef, ArgSpec, AsyncFnEndpoint, Capability, Clock, Description, EndpointSpace,
+    Error, Exact, FnEndpoint, Iri, Kernel, ListenSpec, ReprType, Representation, Request, Sharing,
+    Time, Verb, CAP_LISTEN,
 };
 
 const ALICE: &str = "urn:example:person:alice";
@@ -180,10 +180,11 @@ fn two_principals_with_equal_scopes_share_one_evaluation() {
     assert_eq!(counters.reads_a.load(Ordering::SeqCst), 1);
 }
 
-// The partition (the scope set without the principal) and the floor coincide because a shared
-// `Source` may not name a principal scope in `requires` (`Description::validate` refuses it):
-// two callers with one partition key hold the same non-principal scopes, so they pass or fail
-// the same floor. The two tests below pin each side of that.
+// The partition (the scope set without the principal) and the floor coincide by construction:
+// the kernel shares a request only when the principal-free capability itself passes the floor
+// for it (`FloorMemo::admit`), so every holder of a shared entry's scope set, with any
+// principal or none, passes the floor for that request. The two tests below pin each side of
+// that; the "per-request rule" tests further down pin the rule itself.
 
 #[test]
 fn the_floor_is_judged_on_the_full_capability_before_any_shared_entry_is_looked_up() {
@@ -563,4 +564,164 @@ fn exists_on_a_declaring_endpoint_stays_per_caller() {
             (Verb::Source, None),
         ]
     );
+}
+
+// ---- The per-request rule (rework 2, point 1) --------------------------------------------
+//
+// Each endpoint below is bound WITHOUT validating its description, as a host that skips
+// `Description::validate` would: the kernel's own rule is what is under test.
+
+/// A kernel with one declared `Source` at `urn:t:rule` whose action is `spec`, answering the
+/// principal its invocation sees and the evaluation count.
+fn rule_kernel(spec: ActionSpec) -> (Kernel, Arc<AtomicU32>) {
+    let runs: Arc<AtomicU32> = Arc::default();
+    let counted = Arc::clone(&runs);
+    let endpoint = FnEndpoint::new("rule", move |inv| match inv.request.verb {
+        Verb::Sink => Ok(text("ok")),
+        _ => {
+            let run = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            let who = inv.capability.principal().unwrap_or("nobody");
+            Ok(text(&format!("{who} #{run}")))
+        }
+    })
+    .with_description(
+        Description::new("rule")
+            .verb(Verb::Source)
+            .verb(Verb::Sink)
+            .action(spec),
+    );
+    let space = EndpointSpace::new().bind(Exact::new("urn:t:rule"), endpoint);
+    (
+        Kernel::new(Arc::new(space)).with_clock(Arc::new(Fixed)),
+        runs,
+    )
+}
+
+fn cut(kernel: &Kernel, target: &str) {
+    block_on(kernel.issue(sink(target), &Capability::root())).unwrap();
+}
+
+#[test]
+fn per_request_rule_an_action_requiring_a_principal_scope_is_never_shared() {
+    let (kernel, runs) = rule_kernel(
+        ActionSpec::new(Verb::Source)
+            .requires(READ_A)
+            .requires("urn:cap:principal:*")
+            .shared_by_scope_set(),
+    );
+    assert!(
+        kernel
+            .describe(&iri("urn:t:rule"))
+            .unwrap()
+            .validate()
+            .is_err(),
+        "validate would refuse it; the kernel must not rely on that"
+    );
+    let scopes = [READ_A, CAP_LISTEN];
+    let nobody = Capability::scoped(scopes);
+    let heard = kernel
+        .listen(ListenSpec::new().prefix("urn:t:"), &nobody)
+        .unwrap();
+    let alice = read(&kernel, "urn:t:rule", &person(ALICE, &scopes)).unwrap();
+    let bob = read(&kernel, "urn:t:rule", &person(BOB, &scopes)).unwrap();
+    assert_eq!(alice, format!("{ALICE} #1").as_bytes());
+    assert_eq!(bob, format!("{BOB} #2").as_bytes());
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        2,
+        "two evaluations: not shared"
+    );
+    assert!(matches!(
+        read(&kernel, "urn:t:rule", &nobody),
+        Err(Error::Denied(_))
+    ));
+    cut(&kernel, "urn:t:rule");
+    assert!(
+        heard.drain().is_empty(),
+        "a principal-less listener hears nothing of Alice's entry"
+    );
+}
+
+#[test]
+fn per_request_rule_a_given_input_requiring_a_principal_scope_is_not_shared() {
+    let (kernel, runs) = rule_kernel(
+        ActionSpec::new(Verb::Source)
+            .requires(READ_A)
+            .input(ArgSpec::new("x").optional().requires("urn:cap:principal:*"))
+            .shared_by_scope_set(),
+    );
+    let alice = person(ALICE, &[READ_A]);
+    let bob = person(BOB, &[READ_A]);
+    let giving = || source("urn:t:rule").with_arg("x", ArgRef::Inline(b"1".to_vec()));
+    let with_x = |who: &Capability| {
+        block_on(kernel.issue(giving(), who))
+            .map(|r| r.bytes.to_vec())
+            .unwrap()
+    };
+    assert_eq!(with_x(&alice), format!("{ALICE} #1").as_bytes());
+    assert_eq!(with_x(&bob), format!("{BOB} #2").as_bytes());
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "giving x: not shared");
+    // Omitting x, the floor is READ_A alone, which the principal-free capability passes.
+    let first = read(&kernel, "urn:t:rule", &alice).unwrap();
+    let second = read(&kernel, "urn:t:rule", &bob).unwrap();
+    assert_eq!(first, b"nobody #3");
+    assert_eq!(second, first);
+    assert_eq!(runs.load(Ordering::SeqCst), 3, "omitting x: shared");
+}
+
+#[test]
+fn per_request_rule_a_family_spelling_of_the_principal_scope_is_not_shared() {
+    let (kernel, runs) = rule_kernel(
+        ActionSpec::new(Verb::Source)
+            .requires(READ_A)
+            .requires("urn:cap:principal*")
+            .shared_by_scope_set(),
+    );
+    let alice = read(&kernel, "urn:t:rule", &person(ALICE, &[READ_A])).unwrap();
+    let bob = read(&kernel, "urn:t:rule", &person(BOB, &[READ_A])).unwrap();
+    assert_eq!(alice, format!("{ALICE} #1").as_bytes());
+    assert_eq!(bob, format!("{BOB} #2").as_bytes());
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn per_request_rule_a_well_formed_shared_action_is_shared_and_its_listener_can_read_the_cut() {
+    let (kernel, runs) = rule_kernel(
+        ActionSpec::new(Verb::Source)
+            .requires(READ_A)
+            .shared_by_scope_set(),
+    );
+    let scopes = [READ_A, CAP_LISTEN];
+    let nobody = Capability::scoped(scopes);
+    let heard = kernel
+        .listen(ListenSpec::new().prefix("urn:t:"), &nobody)
+        .unwrap();
+    let alice = read(&kernel, "urn:t:rule", &person(ALICE, &scopes)).unwrap();
+    let bob = read(&kernel, "urn:t:rule", &person(BOB, &scopes)).unwrap();
+    assert_eq!(alice, b"nobody #1");
+    assert_eq!(bob, alice);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    // The listener reads what it would hear cut: served from the same entry.
+    assert_eq!(read(&kernel, "urn:t:rule", &nobody).unwrap(), alice);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    cut(&kernel, "urn:t:rule");
+    let batch = heard.drain();
+    assert_eq!(batch.events.len(), 1, "{batch:?}");
+    assert_eq!(batch.events[0].invalidated, ["urn:t:rule"]);
+    // And it can read what was cut.
+    assert_eq!(read(&kernel, "urn:t:rule", &nobody).unwrap(), b"nobody #2");
+}
+
+#[test]
+fn validate_refuses_an_argument_input_that_requires_a_principal_scope_naming_it() {
+    let malformed = Description::new("ledger-shared").action(
+        ActionSpec::new(Verb::Source)
+            .requires(READ_A)
+            .input(ArgSpec::new("x").optional().requires("urn:cap:principal:*"))
+            .shared_by_scope_set(),
+    );
+    let err = malformed.validate().unwrap_err().to_string();
+    assert!(err.contains("ledger-shared"), "{err}");
+    assert!(err.contains("urn:cap:principal:*"), "{err}");
+    assert!(err.contains("input `x`"), "{err}");
 }
