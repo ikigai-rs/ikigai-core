@@ -524,7 +524,8 @@ fn a_declared_level_changes_the_contract_iri_and_is_said_in_the_json_description
 fn exists_on_a_declaring_endpoint_stays_per_caller() {
     // The level is honored on `Source` only: an `Exists` on the same endpoint keeps the
     // per-capability key and sees who asked.
-    let seen: Arc<std::sync::Mutex<Vec<(Verb, Option<String>)>>> = Arc::default();
+    type Seen = Vec<(Verb, Option<String>)>;
+    let seen: Arc<std::sync::Mutex<Seen>> = Arc::default();
     let endpoint = {
         let seen = Arc::clone(&seen);
         FnEndpoint::new("both", move |inv| {

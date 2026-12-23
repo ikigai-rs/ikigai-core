@@ -9903,9 +9903,12 @@ fn grant_keyed(capability: u64, grant: Option<&crate::grant::Grant>) -> u64 {
 }
 
 /// The cache partition of an answer shared by scope set (ledger #5016): the fingerprint of
-/// `stripped`, a capability already without its principal scopes, under a tag of its own, so
-/// it can never equal the partition of a capability that holds the same scopes and asks an
-/// undeclared endpoint.
+/// `stripped`, a capability already without its principal scopes, under a tag of its own.
+/// The tag separates it from the partition of a capability that holds the same scopes and
+/// asks an undeclared endpoint as well as any two 64-bit BLAKE3 truncations are separated:
+/// two different inputs share a value with probability 2^-64, and among `n` partitions in
+/// one cache the chance of any collision is at most about n^2 / 2^65 (the birthday bound),
+/// the same bound every `capability_key` partition already rests on.
 pub(crate) fn shared_key(stripped: &Capability) -> u64 {
     let mut hasher = blake3::Hasher::new();
     crate::hashing::feed_str(&mut hasher, "urn:kernel:sharing:scope-set");
