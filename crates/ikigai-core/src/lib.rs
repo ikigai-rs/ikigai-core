@@ -193,7 +193,7 @@ pub use declare::{
 pub use describe::{
     ActionSpec, ArgSpec, Arguments, ContractCaching, DefaultValue, Delegation, Description,
     EndpointKind, Failures, GroupKind, InputGroup, InputSource, ListSeparator, OutputFrom, Resend,
-    Transreption, ValueNote,
+    Sharing, Transreption, ValueNote,
 };
 pub use dynamic::{
     DynamicRefusal, DynamicSpace, DynamicStatus, SpaceCheck, SwapEvent, SwapObserver, SwapStatus,

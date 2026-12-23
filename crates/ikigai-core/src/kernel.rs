@@ -1294,6 +1294,11 @@ pub(crate) struct Floor {
     /// part of the description is: what [`conceals`](Self::conceals) reads.
     sensitive: Vec<Verb>,
     any_sensitive: bool,
+    /// The verbs that DECLARE [`Sharing::ScopeSet`](crate::Sharing::ScopeSet) (ledger
+    /// #5016), `Source` only. A declaration is honored per request, not here: see
+    /// [`FloorMemo::admit`], which shares a request only when the principal-free capability
+    /// itself passes this floor.
+    shared: Vec<Verb>,
     /// Each declared verb's by-value inputs read as a body (ledger #2402): those declared
     /// [`reads_body`](crate::ArgSpec::reads_body), and an incremental transreptor's
     /// `content` on `Source` (ledger #2239). An attached body reaches one of these as it
@@ -1543,6 +1548,16 @@ impl Floor {
             .map(|spec| spec.verb)
             .collect();
         let any_sensitive = !sensitive.is_empty() || description.hides_existence();
+        let shared: Vec<Verb> = specs
+            .iter()
+            // No textual filter on the floor's scopes here: whatever spelling a requirement
+            // takes (the action's, a given input's, a family form), the per-request rule in
+            // `FloorMemo::admit` is the guard.
+            .filter(|spec| {
+                spec.sharing == Some(crate::Sharing::ScopeSet) && spec.verb == Verb::Source
+            })
+            .map(|spec| spec.verb)
+            .collect();
         let incremental = description
             .transreption()
             .is_some_and(crate::describe::Transreption::is_incremental);
@@ -1671,6 +1686,7 @@ impl Floor {
             binding_defaults,
             sensitive,
             any_sensitive,
+            shared,
             body_readers,
             name_inputs,
             value_inputs,
@@ -1804,6 +1820,13 @@ impl Floor {
             (Verb::Exists, None) => own(Verb::Source).unwrap_or_else(|| Readers::from(Vec::new())),
             _ => Readers::from(Vec::new()),
         }
+    }
+
+    /// Whether `verb` DECLARES [`Sharing::ScopeSet`](crate::Sharing::ScopeSet) (ledger
+    /// #5016). Whether a given request is shared is decided per request in
+    /// [`FloorMemo::admit`].
+    pub(crate) fn shared_by_scope_set(&self, verb: Verb) -> bool {
+        self.shared.contains(&verb)
     }
 
     /// Whether `capability` is refused `verb` here in a way that must answer as a name
@@ -1981,6 +2004,11 @@ struct Admission {
     /// The endpoint's constraint-totals row (ledger #4096), kept beside its floor;
     /// [`NO_ROW`](crate::constraint::NO_ROW) when the memo was not asked to assign one.
     row: u32,
+    /// The principal-free capability this request is keyed and invoked under, when it is
+    /// shared by scope set (ledger #5016): the action declares the level AND that capability
+    /// itself passes the floor, with the same given inputs. `None` keeps the per-capability
+    /// key and the caller's own capability, as for an undeclared action.
+    shared: Option<Capability>,
 }
 
 /// How long a contract read from a description may be kept, from its
@@ -2144,12 +2172,25 @@ impl FloorMemo {
     ) -> Admission {
         let admission = |floor: &Floor, keep: Keep, row: u32| -> Admission {
             let (lacking, lacking_input) = floor.unsatisfied(request, capability);
+            // ★ SHARED ONLY WHEN THE PRINCIPAL-FREE CAPABILITY ITSELF PASSES THE FLOOR
+            // (ledger #5016). The shared partition is the caller's scope set without its
+            // principal scopes; it may hold an entry only when every holder of that scope
+            // set, with any principal or none, passes the floor for this request. So the
+            // floor is judged again on the stripped capability with the same given inputs,
+            // whatever spelling a requirement takes (the action's `requires`, a given
+            // input's, a family form such as `urn:cap:principal*`). Otherwise the request
+            // keeps the per-capability key and the caller's own capability. Computed only
+            // for an action that declares the level, so an undeclared one pays nothing.
+            let shared = (lacking.is_empty() && floor.shared_by_scope_set(request.verb))
+                .then(|| capability.without_principal())
+                .filter(|stripped| floor.unsatisfied(request, stripped).0.is_empty());
             Admission {
                 lacking_input,
                 malformed: floor
                     .malformed(request.verb)
                     .map(|(input, sentence)| (input.to_string(), sentence.to_string())),
                 row,
+                shared,
                 declared: floor.declared_defaults(request.verb).cloned(),
                 readers: floor.body_readers(request.verb),
                 references: floor.references(request.verb),
@@ -2586,6 +2627,9 @@ struct Prepared<'f> {
     /// The bindings with their declared defaults filled in, when any was; `None` reads
     /// the resolved ones as they are.
     filled: Option<Bindings>,
+    /// The principal-free capability the request is keyed and invoked under when it is
+    /// shared by scope set ([`Admission::shared`], ledger #5016).
+    shared: Option<Capability>,
 }
 
 /// What [`Kernel::store_computed`] finishes: a computed answer and the facts of the
@@ -3309,6 +3353,59 @@ impl Kernel {
         // unresolved on the issue path: describing a hole would reveal it.
         crate::select::probe(&self.described(), iri.clone())
             .map(|resolved| resolved.endpoint.describe())
+    }
+
+    /// Every action this kernel's bindings declare a [`Sharing`](crate::Sharing) level on
+    /// (ledger #5016, R4), as `(pattern, endpoint id, verb, level)` in binding order: the
+    /// list a host's conformance check reads, to see that each endpoint it asserts shares
+    /// its answer is the one that does, and that nothing else does. Reads descriptions as
+    /// the catalog does; it grants nothing and enters no endpoint.
+    ///
+    /// The list is every `Source` declaration the kernel can honor for some request. The
+    /// kernel honors the level PER REQUEST: an action is shared only for the requests whose
+    /// principal-free capability passes its floor (with the inputs each gives), and keyed
+    /// per capability for the rest. So a listed action may be one
+    /// [`Description::validate`](crate::Description::validate) refuses for an input (it is
+    /// shared for the requests that omit that input), and may be one whose floor no
+    /// principal-free capability passes (a family spelling such as `urn:cap:principal*`),
+    /// which then shares nothing. Never the reverse: no action shares that is not listed.
+    /// Left out are a declaration on another verb (the kernel honors the level only on
+    /// `Source`) and one whose own `requires` names a scope under `urn:cap:principal:`,
+    /// whose floor no principal-free capability can pass.
+    ///
+    /// `None` when the root space cannot enumerate its bindings, as [`entries`](Self::entries)
+    /// answers: a partial list would read as "nothing else declares", which this kernel
+    /// cannot say.
+    pub fn shared_actions(&self) -> Option<Vec<(String, String, Verb, crate::Sharing)>> {
+        // The root decides, as `entries` does: the composed space below adds the kernel's
+        // own operations and could answer a list for a root that cannot.
+        self.root.entries()?;
+        let space = self.described();
+        let mut found = Vec::new();
+        for entry in space.entries()? {
+            let Some(described) = crate::select::describe_entry(&space, &entry) else {
+                continue;
+            };
+            for spec in described.description.action_specs() {
+                // Leave out only an action whose own `requires` names a principal scope: no
+                // principal-free capability passes that floor, so none of its requests is
+                // shared. One `validate` refuses for an input is shared for the requests that
+                // omit the input, so it is listed: leaving out an action that shares would
+                // understate, and listing one that never shares is the safe direction.
+                if let (Some(level), Verb::Source) = (spec.sharing, spec.verb) {
+                    if crate::describe::sharing_own_principal_scope(&spec).is_some() {
+                        continue;
+                    }
+                    found.push((
+                        entry.pattern.clone(),
+                        described.description.id.clone(),
+                        spec.verb,
+                        level,
+                    ));
+                }
+            }
+        }
+        Some(found)
     }
 
     /// Every bound door whose endpoint's `Description::id` is `id`, with its pattern and
@@ -6378,6 +6475,7 @@ impl Kernel {
             row,
             defaulted,
             filled,
+            shared,
         } = {
             let mut prepared = None;
             let mut listener = None;
@@ -6395,6 +6493,22 @@ impl Kernel {
         let answered = resolved.answered_by.as_ref();
         let levels = resolved.levels();
         let bindings = filled.as_ref().unwrap_or(&resolved.bindings);
+
+        // ★ AN ACTION SHARED BY SCOPE SET IS KEYED AND INVOKED WITHOUT THE PRINCIPAL
+        // (ledger #5016; `docs/design/shared-answers-by-scope.md` in the `ikigai-gonk`
+        // repository). The floor above has already judged the caller's FULL capability.
+        // The entry is keyed by the same scope set with every principal scope removed
+        // (under a tag of its own: see `shared_key`), and the endpoint and everything below
+        // it run under that principal-free capability, `invoked_as`, so none of them can
+        // read who asked. Every other scope stays, in the key and in the capability;
+        // equality of the whole key is the only guard on a hit. Everything the kernel itself records or charges for THIS request
+        // (its trace events, a hit's budget) stays under `capability`, the caller's own.
+        // Shared only when the principal-free capability itself passed the floor
+        // (`FloorMemo::admit`): then every holder of this key passes it too.
+        let (invoked_as, partition) = match shared.as_ref() {
+            Some(stripped) => (stripped, shared_key(stripped)),
+            None => (capability, capability_key(capability)),
+        };
 
         // ★ AN ATTACHED BODY REACHES ONLY A DECLARED BODY READER (ledger #2402). A body a
         // host attached to an argument this endpoint does not declare `reads_body` is
@@ -6426,7 +6540,7 @@ impl Kernel {
         // boundary only when the corridors consulted are the same on both sides.
         // The whole chain's fingerprint guarantees that (over-partitioned, sound);
         // the empty chain's is 0, so this key is unchanged for plain `issue`.
-        let key = CacheKey::new(id, capability_key(capability)).in_scope(scope.fingerprint());
+        let key = CacheKey::new(id, partition).in_scope(scope.fingerprint());
         // ★ THE LEAF KEY, opt-in (ledger #4844): a `Source` answer computed without a
         // sub-request is keyed by its endpoint instance instead of the chain, with the
         // route's threads attached to each delivery rather than stored (`crate::leaf`).
@@ -6548,7 +6662,7 @@ impl Kernel {
             let invocation = self.invocation_for(
                 &request,
                 bindings,
-                capability,
+                invoked_as,
                 run,
                 (span, &trace, &scope, levels, depth),
                 (confined_hit, probed_as.as_ref(), answering.as_ref()),
@@ -6620,7 +6734,7 @@ impl Kernel {
                         &resolved.endpoint,
                         &request,
                         capability,
-                        (key, id, row, cacheable_verb),
+                        (key, id, row, cacheable_verb, shared.is_some()),
                         (taken, started, span, parent),
                         incoming.as_ref(),
                         failed,
@@ -7134,6 +7248,7 @@ impl Kernel {
             readers,
             references,
             row,
+            shared,
         } = self.floors.admit(
             &resolved.endpoint,
             &request,
@@ -7298,6 +7413,7 @@ impl Kernel {
             row,
             defaulted,
             filled,
+            shared,
         });
         Ok(None)
     }
@@ -7672,7 +7788,13 @@ impl Kernel {
         endpoint: &Arc<dyn Endpoint>,
         request: &Request,
         capability: &Capability,
-        (key, id, row, cacheable_verb): (CacheKey, crate::request::RequestId, u32, bool),
+        (key, id, row, cacheable_verb, shared): (
+            CacheKey,
+            crate::request::RequestId,
+            u32,
+            bool,
+            bool,
+        ),
         (taken, started, span, parent): (
             crate::cache::CutSnapshot,
             Option<Time>,
@@ -7694,7 +7816,9 @@ impl Kernel {
     ) -> Error {
         let (depended, stored_threads) = self.failed_dependencies(
             invocation,
-            cacheable_verb.then_some((key, row)),
+            // ★ A REFUSAL IS NEVER STORED UNDER THE PRINCIPAL-FREE KEY (ledger #5016, R3): an
+            // answer cached there is served to every caller of the scope set.
+            (cacheable_verb && !shared).then_some((key, row)),
             &error,
             taken,
             incoming,
@@ -8326,13 +8450,19 @@ impl Kernel {
     ///
     /// **Authority.** Requires [`CAP_LISTEN`] (`urn:cap:kernel:listen`), refused with
     /// [`Error::Denied`] otherwise. The root authority hears every matching cut. Any
-    /// other hears a cut only when some entry computed under **that same capability**
-    /// depends on the thread — a name its own reads were already handed — and its
-    /// events list only those entries; so a listener learns only names it could read.
-    /// "The same capability" is the cache key's partition, the fingerprint of the
-    /// whole scope set: register with the capability the host's reads are issued
-    /// under (holding `urn:cap:kernel:listen` too), or the listener and the reads it
-    /// cares about sit in different partitions and it hears nothing.
+    /// other hears a cut only when some entry in its own partition depends on the
+    /// thread, or, for an action shared by scope set
+    /// ([`Sharing::ScopeSet`](crate::Sharing::ScopeSet), ledger #5016), some entry in its
+    /// scope set's shared partition does — entries another principal with the same scopes
+    /// read included — and its events list only those entries. Every one of them is an
+    /// entry its own capability could read: the kernel keys a request in the shared
+    /// partition only when the principal-free capability itself passes the action's floor
+    /// for it, so every holder of that scope set passes it too, whatever spelling a
+    /// requirement takes. So a listener learns only names it could read. "Its own partition" is the
+    /// cache key's partition, the fingerprint of the whole scope set; the shared one is
+    /// that scope set without the principal: register with the capability the host's
+    /// reads are issued under (holding `urn:cap:kernel:listen` too), or the listener and
+    /// the reads it cares about sit in different partitions and it hears nothing.
     ///
     /// **What the host does with it** is its own decision: re-issue an invalidated
     /// read under the registrant's capability, so the next reader is served from the
@@ -8346,7 +8476,12 @@ impl Kernel {
         let hearing = if capability.is_root() {
             Hearing::Everything
         } else {
-            Hearing::OwnReads(capability_key(capability))
+            // Its own partition, and the principal-free one a declared read of its scope set
+            // is served from (ledger #5016): the same scopes without the principal.
+            Hearing::OwnReads(
+                capability_key(capability),
+                shared_key(&capability.without_principal()),
+            )
         };
         Ok(self.listeners.register(spec, hearing))
     }
@@ -9797,6 +9932,21 @@ fn grant_keyed(capability: u64, grant: Option<&crate::grant::Grant>) -> u64 {
             hasher.update(&grant.fingerprint().to_le_bytes());
         }
     }
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8-byte prefix"))
+}
+
+/// The cache partition of an answer shared by scope set (ledger #5016): the fingerprint of
+/// `stripped`, a capability already without its principal scopes, under a tag of its own.
+/// The tag separates it from the partition of a capability that holds the same scopes and
+/// asks an undeclared endpoint as well as any two 64-bit BLAKE3 truncations are separated:
+/// two different inputs share a value with probability 2^-64, and among `n` partitions in
+/// one cache the chance of any collision is at most about n^2 / 2^65 (the birthday bound),
+/// the same bound every `capability_key` partition already rests on.
+pub(crate) fn shared_key(stripped: &Capability) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    crate::hashing::feed_str(&mut hasher, "urn:kernel:sharing:scope-set");
+    hasher.update(&capability_key(stripped).to_le_bytes());
     let digest = hasher.finalize();
     u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8-byte prefix"))
 }

@@ -195,6 +195,11 @@ pub(crate) fn project(
             continue;
         };
         spec.verb = verb;
+        // The forwarder does not declare the target's sharing level (ledger #5016): the
+        // kernel keys the forwarder itself per capability, and the target's own entry is
+        // the shared one. Saying it here would give the forwarder the shared contract IRI
+        // for a behavior it does not have.
+        spec.sharing = None;
         if verb != Verb::Source {
             spec.append_only = false;
         }
