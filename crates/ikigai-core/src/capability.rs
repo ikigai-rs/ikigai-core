@@ -629,6 +629,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn without_principal_keeps_root_and_drops_every_principal_scope_and_nothing_else() {
+        // Root holds every principal and is not narrowed.
+        let root = Capability::root().without_principal();
+        assert!(root.is_root());
+        let read = "urn:cap:ledger:read:a";
+        let expect = Capability::scoped([read]);
+        for principals in [
+            // None at all: unchanged.
+            &[][..],
+            // One.
+            &["urn:cap:principal:urn:example:person:alice"][..],
+            // Several (so `principal()` was already `None`).
+            &[
+                "urn:cap:principal:urn:example:person:alice",
+                "urn:cap:principal:urn:example:person:bob",
+            ][..],
+            // The wildcard.
+            &["urn:cap:principal:*"][..],
+            // A malformed principal scope (no IRI, and one with a space).
+            &["urn:cap:principal:", "urn:cap:principal:not an iri"][..],
+        ] {
+            let held = Capability::scoped(principals.iter().copied().chain([read]));
+            let stripped = held.without_principal();
+            assert_eq!(stripped, expect, "{principals:?}");
+            assert_eq!(stripped.principal(), None);
+            assert!(!stripped.acts_as("urn:example:person:alice"));
+            assert!(!stripped.allows("urn:cap:principal:*"));
+        }
+        // A scope that merely contains the prefix later is not a principal scope.
+        let near = Capability::scoped(["urn:cap:ledger:urn:cap:principal:x"]);
+        assert_eq!(near.without_principal(), near);
+    }
+
+    #[test]
     fn root_is_root_and_allows_everything() {
         let cap = Capability::root();
         assert!(cap.is_root());

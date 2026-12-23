@@ -519,3 +519,47 @@ fn a_declared_level_changes_the_contract_iri_and_is_said_in_the_json_description
         sink.clone().shared_by_scope_set().contract_iri("ledger-a")
     );
 }
+
+#[test]
+fn exists_on_a_declaring_endpoint_stays_per_caller() {
+    // The level is honored on `Source` only: an `Exists` on the same endpoint keeps the
+    // per-capability key and sees who asked.
+    let seen: Arc<std::sync::Mutex<Vec<(Verb, Option<String>)>>> = Arc::default();
+    let endpoint = {
+        let seen = Arc::clone(&seen);
+        FnEndpoint::new("both", move |inv| {
+            seen.lock().unwrap().push((
+                inv.request.verb,
+                inv.capability.principal().map(str::to_string),
+            ));
+            Ok(text("here"))
+        })
+        .with_description(
+            Description::new("both")
+                .verb(Verb::Source)
+                .verb(Verb::Exists)
+                .action(ActionSpec::new(Verb::Source).shared_by_scope_set()),
+        )
+    };
+    let space = EndpointSpace::new().bind(Exact::new("urn:t:both"), endpoint);
+    let kernel = Kernel::new(Arc::new(space)).with_clock(Arc::new(Fixed));
+    let alice = person(ALICE, &[READ_A]);
+    let bob = person(BOB, &[READ_A]);
+    let exists = || Request::new(Verb::Exists, iri("urn:t:both"));
+    for who in [&alice, &bob, &alice] {
+        block_on(kernel.issue(exists(), who)).unwrap();
+    }
+    for who in [&alice, &bob] {
+        read(&kernel, "urn:t:both", who).unwrap();
+    }
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            // Each principal's Exists ran under its own principal; Alice's second was a hit.
+            (Verb::Exists, Some(ALICE.to_string())),
+            (Verb::Exists, Some(BOB.to_string())),
+            // The Source ran once, without the principal, and Bob shared it.
+            (Verb::Source, None),
+        ]
+    );
+}
