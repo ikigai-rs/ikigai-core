@@ -327,3 +327,38 @@ fn the_kernel_lists_the_endpoints_that_declare() {
         ]
     );
 }
+
+#[test]
+fn a_shared_source_whose_floor_names_a_principal_scope_is_refused_naming_the_endpoint() {
+    for principal in [
+        "urn:cap:principal:*",
+        "urn:cap:principal:urn:example:person:alice",
+    ] {
+        let malformed = Description::new("ledger-shared").action(
+            ActionSpec::new(Verb::Source)
+                .requires(READ_A)
+                .requires(principal)
+                .shared_by_scope_set(),
+        );
+        let err = malformed.validate().unwrap_err().to_string();
+        assert!(err.contains("ledger-shared"), "{err}");
+        assert!(err.contains(principal), "{err}");
+        assert!(err.contains("whatever their principal"), "{err}");
+    }
+    // The same description without the principal scope is accepted.
+    let fine = Description::new("ledger-shared").action(
+        ActionSpec::new(Verb::Source)
+            .requires(READ_A)
+            .shared_by_scope_set(),
+    );
+    fine.validate().unwrap();
+    // A principal floor with no sharing declared is not this rule's business.
+    Description::new("ledger-own")
+        .action(
+            ActionSpec::new(Verb::Source)
+                .requires("urn:cap:principal:*")
+                .requires(READ_A),
+        )
+        .validate()
+        .unwrap();
+}

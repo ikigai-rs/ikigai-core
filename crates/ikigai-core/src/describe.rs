@@ -2746,6 +2746,25 @@ fn validate_relations(id: &str, verb: Option<Verb>, spec: &ActionSpec) -> crate:
             }
         }
     }
+    // A Source shared by scope set (ledger #5016) is keyed by the caller's scopes WITHOUT the
+    // principal. A floor that names a principal scope would be finer than that key: a caller
+    // with the same scopes and no principal (a listener, say) would share the partition of an
+    // entry its own read is denied, and hear its cut and target.
+    if spec.verb == Verb::Source && spec.sharing.is_some() {
+        if let Some(scope) = spec
+            .requires
+            .iter()
+            .find(|s| s.starts_with(crate::capability::PRINCIPAL_SCOPE_PREFIX))
+        {
+            return refuse(
+                "sharing",
+                format!(
+                    "its Source shares one answer among callers with the same scopes whatever their principal, so its floor cannot require the principal scope `{}`: remove the scope from `requires`, or the sharing",
+                    scope.escape_debug()
+                ),
+            );
+        }
+    }
     if spec.resend == Some(Resend::Unsafe) && !spec.verb.is_mutating() {
         return refuse(
             "resend",

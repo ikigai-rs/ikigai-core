@@ -1549,7 +1549,15 @@ impl Floor {
         let shared: Vec<Verb> = specs
             .iter()
             .filter(|spec| {
-                spec.sharing == Some(crate::Sharing::ScopeSet) && spec.verb == Verb::Source
+                // A level over a floor that names a principal scope is malformed
+                // (`Description::validate` refuses it): never honored, so it keeps the
+                // per-capability key.
+                spec.sharing == Some(crate::Sharing::ScopeSet)
+                    && spec.verb == Verb::Source
+                    && !spec
+                        .requires
+                        .iter()
+                        .any(|s| s.starts_with(crate::capability::PRINCIPAL_SCOPE_PREFIX))
             })
             .map(|spec| spec.verb)
             .collect();
