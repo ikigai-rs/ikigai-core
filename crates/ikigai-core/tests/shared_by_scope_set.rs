@@ -1,5 +1,5 @@
 //! **Shared answers by scope set** (ledger #5016, `docs/design/shared-answers-by-scope.md`):
-//! an action declared `principal_independent` is keyed by its caller's WHOLE remaining scope
+//! an action declared `Sharing::ScopeSet` (`shared_by_scope_set`) is keyed by its caller's WHOLE remaining scope
 //! set, without the principal, and invoked under that capability, so nothing below it can
 //! read who asked. The claim every test serves: no caller receives bytes computed under a
 //! grant wider than their own, and equality of the whole key is the only guard on a hit.
@@ -11,7 +11,8 @@ use std::time::Duration;
 use futures::executor::block_on;
 use ikigai_core::{
     ActionSpec, AsyncFnEndpoint, Capability, Clock, Description, EndpointSpace, Error, Exact,
-    FnEndpoint, Iri, Kernel, ListenSpec, ReprType, Representation, Request, Time, Verb, CAP_LISTEN,
+    FnEndpoint, Iri, Kernel, ListenSpec, ReprType, Representation, Request, Sharing, Time, Verb,
+    CAP_LISTEN,
 };
 
 const ALICE: &str = "urn:example:person:alice";
@@ -73,7 +74,7 @@ fn kernel() -> (Kernel, Counters) {
             .action(
                 ActionSpec::new(Verb::Source)
                     .requires(scope)
-                    .principal_independent(),
+                    .shared_by_scope_set(),
             )
     };
     let ledger = |runs: Arc<AtomicU32>, body: &'static str, id: &str, scope: &str| {
@@ -98,12 +99,12 @@ fn kernel() -> (Kernel, Counters) {
     .with_description(
         Description::new("composite")
             .verb(Verb::Source)
-            .action(ActionSpec::new(Verb::Source).principal_independent()),
+            .action(ActionSpec::new(Verb::Source).shared_by_scope_set()),
     );
     let refusing = |runs: Arc<AtomicU32>, shared: bool, id: &'static str| {
         let spec = ActionSpec::new(Verb::Source);
         let spec = if shared {
-            spec.principal_independent()
+            spec.shared_by_scope_set()
         } else {
             spec
         };
@@ -307,10 +308,11 @@ fn a_refusal_from_a_declared_endpoint_is_not_served_to_another_principal() {
 fn the_kernel_lists_the_endpoints_that_declare() {
     let (kernel, _) = kernel();
     let mut declared: Vec<String> = kernel
-        .principal_independent_actions()
+        .shared_actions()
         .into_iter()
-        .map(|(pattern, _, verb)| {
+        .map(|(pattern, _, verb, level)| {
             assert_eq!(verb, Verb::Source);
+            assert_eq!(level, Sharing::ScopeSet);
             pattern
         })
         .collect();

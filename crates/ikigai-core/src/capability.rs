@@ -514,7 +514,7 @@ impl Capability {
     /// The same authority with every scope under [`PRINCIPAL_SCOPE_PREFIX`] (and the
     /// wildcard `urn:cap:principal:*`) removed: [`principal`](Self::principal) is `None`
     /// and [`acts_as`](Self::acts_as) is false for every name. This is what a
-    /// principal-independent action is keyed and invoked under (ledger #5016). Root is
+    /// action shared by scope set ([`Sharing::ScopeSet`](crate::Sharing::ScopeSet)) is keyed and invoked under (ledger #5016). Root is
     /// returned as it is: it holds every principal and cannot be narrowed to none, so a
     /// root caller is never keyed with anyone else.
     pub(crate) fn without_principal(&self) -> Capability {

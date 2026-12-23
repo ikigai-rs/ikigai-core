@@ -443,6 +443,37 @@ pub enum OutputFrom {
     Origin,
 }
 
+/// How widely an action's cached answer may be shared between callers (shared answers,
+/// ledger #5016; `docs/design/shared-answers-by-scope.md` in `ikigai-gonk`): a per-action
+/// declaration, honored on [`Source`](crate::Verb::Source) only. [`ActionSpec::sharing`]
+/// `None`, the default, is one cache entry per capability, the key every action had before.
+///
+/// This is a family of levels. Today it has one, [`ScopeSet`](Sharing::ScopeSet). The
+/// family's later, wider level, an answer that depends on NO capability
+/// (`docs/design/capability-independent-cache.md`), is not built and has no variant.
+///
+/// ```
+/// use ikigai_core::{ActionSpec, Sharing, Verb};
+///
+/// let read = ActionSpec::new(Verb::Source).shared_by_scope_set();
+/// assert_eq!(read.sharing, Some(Sharing::ScopeSet));
+/// assert_eq!(serde_json::to_value(&read).unwrap()["sharing"], serde_json::json!("scope-set"));
+/// let plain = ActionSpec::new(Verb::Source);
+/// assert!(serde_json::to_value(&plain).unwrap().get("sharing").is_none());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum Sharing {
+    /// The answer is shared among callers whose capability is the same scope set once the
+    /// principal scope (`urn:cap:principal:…`) is removed: it does not depend on WHO asks.
+    /// ENFORCED by the kernel, which keys the entry by that principal-free scope set and
+    /// invokes the endpoint under it, so below it
+    /// [`principal`](crate::Capability::principal) is `None`. Every other scope stays in
+    /// the key and in the capability. Serialized `"scope-set"`.
+    ScopeSet,
+}
+
 /// Whether a RESEND of an action is safe (ledger #3381): what a client may do when it sent
 /// a request and does not know whether it landed (a timeout, a dropped connection). A
 /// [`Source`](crate::Verb::Source) is a read and always safe; for a write the contract has
@@ -1239,13 +1270,12 @@ pub struct ActionSpec {
         skip_serializing_if = "Option::is_none"
     )]
     pub resend_window_secs: Option<u64>,
-    /// Whether this verb's answer does NOT depend on WHO asks (shared answers, ledger
-    /// #5016; `docs/design/shared-answers-by-scope.md`): see
-    /// [`principal_independent`](Self::principal_independent). Default off. Omitted from
-    /// serialized output when false, and an action that declares nothing keeps its
-    /// contract IRI.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub principal_independent: bool,
+    /// How widely this verb's cached answer may be shared between callers (ledger #5016):
+    /// see [`Sharing`] and [`shared_by_scope_set`](Self::shared_by_scope_set). `None`, the
+    /// default, is one entry per capability. Omitted from serialized output when `None`,
+    /// and an action that declares nothing keeps its contract IRI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharing: Option<Sharing>,
 }
 
 impl ActionSpec {
@@ -1265,34 +1295,42 @@ impl ActionSpec {
             existence_sensitive: false,
             resend: None,
             resend_window_secs: None,
-            principal_independent: false,
+            sharing: None,
         }
     }
 
-    /// Declare that this verb's answer does not depend on WHO asks (builder), the
-    /// first level of a per-action family of sharing declarations (`Source` only, today):
-    /// **principal-independent**. The other level, capability-independent
-    /// (`docs/design/capability-independent-cache.md`), is not built.
+    /// Declare that this verb's answer does not depend on WHO asks (builder):
+    /// [`Sharing::ScopeSet`], the first level of the per-action [`Sharing`] family. The
+    /// wider, capability-independent level (`docs/design/capability-independent-cache.md`)
+    /// is not built.
     ///
     /// A security assertion by the endpoint's author, ENFORCED by the kernel: a declaring
-    /// action is keyed by its capability's scope set WITHOUT the principal scope
+    /// `Source` is keyed by its caller's scope set WITHOUT the principal scope
     /// (`urn:cap:principal:…`) and invoked under that capability, so below it
     /// [`principal`](crate::Capability::principal) is `None` and
     /// [`acts_as`](crate::Capability::acts_as) is false for everyone. Two callers with the
     /// same remaining scopes share one entry; every other scope stays in the key, which is
     /// the whole remaining set, never a chosen subset. A refusal is never stored under
     /// that key. The declared `requires` are still checked against the caller's FULL
-    /// capability, before any lookup.
+    /// capability, before any lookup, and may not name a scope under
+    /// `urn:cap:principal:` ([`Description::validate`] refuses it): then two callers with
+    /// one key have one floor.
+    ///
+    /// **Two warnings.** The declaration has NO effect on a verb other than `Source`. And a
+    /// per-verb `ActionSpec` REPLACES the description's flat `requires` and inputs for that
+    /// verb: adding `ActionSpec::new(Verb::Source).shared_by_scope_set()` to a description
+    /// that declared its floor flat drops the `Source` floor unless you restate it on the
+    /// action with [`requires`](Self::requires).
     ///
     /// ```
-    /// use ikigai_core::{ActionSpec, Verb};
+    /// use ikigai_core::{ActionSpec, Sharing, Verb};
     ///
-    /// let read = ActionSpec::new(Verb::Source).principal_independent();
-    /// assert!(read.principal_independent);
-    /// assert!(!ActionSpec::new(Verb::Source).principal_independent);
+    /// let read = ActionSpec::new(Verb::Source).shared_by_scope_set();
+    /// assert_eq!(read.sharing, Some(Sharing::ScopeSet));
+    /// assert_eq!(ActionSpec::new(Verb::Source).sharing, None);
     /// ```
-    pub fn principal_independent(mut self) -> Self {
-        self.principal_independent = true;
+    pub fn shared_by_scope_set(mut self) -> Self {
+        self.sharing = Some(Sharing::ScopeSet);
         self
     }
 
@@ -2230,7 +2268,7 @@ impl Description {
                         existence_sensitive: self.existence_sensitive,
                         resend: None,
                         resend_window_secs: None,
-                        principal_independent: false,
+                        sharing: None,
                     })
             })
             .collect()

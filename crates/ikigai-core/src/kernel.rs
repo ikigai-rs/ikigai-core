@@ -1294,8 +1294,8 @@ pub(crate) struct Floor {
     /// part of the description is: what [`conceals`](Self::conceals) reads.
     sensitive: Vec<Verb>,
     any_sensitive: bool,
-    /// The verbs declared [`principal_independent`](crate::ActionSpec::principal_independent)
-    /// (ledger #5016): keyed and invoked without the principal scope.
+    /// The verbs declared [`Sharing::ScopeSet`](crate::Sharing::ScopeSet) (ledger #5016):
+    /// keyed and invoked without the principal scope. `Source` only.
     shared: Vec<Verb>,
     /// Each declared verb's by-value inputs read as a body (ledger #2402): those declared
     /// [`reads_body`](crate::ArgSpec::reads_body), and an incremental transreptor's
@@ -1548,7 +1548,9 @@ impl Floor {
         let any_sensitive = !sensitive.is_empty() || description.hides_existence();
         let shared: Vec<Verb> = specs
             .iter()
-            .filter(|spec| spec.principal_independent && spec.verb == Verb::Source)
+            .filter(|spec| {
+                spec.sharing == Some(crate::Sharing::ScopeSet) && spec.verb == Verb::Source
+            })
             .map(|spec| spec.verb)
             .collect();
         let incremental = description
@@ -1815,6 +1817,12 @@ impl Floor {
         }
     }
 
+    /// Whether `verb` is shared by scope set (ledger #5016): keyed and invoked without the
+    /// principal scope.
+    pub(crate) fn shared_by_scope_set(&self, verb: Verb) -> bool {
+        self.shared.contains(&verb)
+    }
+
     /// Whether `capability` is refused `verb` here in a way that must answer as a name
     /// bound nowhere (ledger #2176): the description marks the verb's existence sensitive
     /// and the floor refuses it. A declared verb reads its own flag; an undeclared one
@@ -1822,11 +1830,6 @@ impl Floor {
     /// the description is sensitive. `Meta`, which the floor never gates, conceals when
     /// the description is sensitive anywhere and `capability` passes the floor of no
     /// declared verb: the description would tell it what every verb hides.
-    /// Whether `verb` is declared principal-independent (ledger #5016).
-    pub(crate) fn principal_independent(&self, verb: Verb) -> bool {
-        self.shared.contains(&verb)
-    }
-
     pub(crate) fn conceals(&self, verb: Verb, capability: &Capability) -> bool {
         if !self.any_sensitive {
             return false;
@@ -1995,7 +1998,7 @@ struct Admission {
     /// The endpoint's constraint-totals row (ledger #4096), kept beside its floor;
     /// [`NO_ROW`](crate::constraint::NO_ROW) when the memo was not asked to assign one.
     row: u32,
-    /// Whether this verb is declared principal-independent (ledger #5016).
+    /// Whether this verb is shared by scope set (ledger #5016).
     shared: bool,
 }
 
@@ -2166,7 +2169,7 @@ impl FloorMemo {
                     .malformed(request.verb)
                     .map(|(input, sentence)| (input.to_string(), sentence.to_string())),
                 row,
-                shared: floor.principal_independent(request.verb),
+                shared: floor.shared_by_scope_set(request.verb),
                 declared: floor.declared_defaults(request.verb).cloned(),
                 readers: floor.body_readers(request.verb),
                 references: floor.references(request.verb),
@@ -2603,7 +2606,7 @@ struct Prepared<'f> {
     /// The bindings with their declared defaults filled in, when any was; `None` reads
     /// the resolved ones as they are.
     filled: Option<Bindings>,
-    /// Whether the verb is declared principal-independent (ledger #5016).
+    /// Whether the verb is shared by scope set (ledger #5016).
     shared: bool,
 }
 
@@ -3330,13 +3333,13 @@ impl Kernel {
             .map(|resolved| resolved.endpoint.describe())
     }
 
-    /// Every action this kernel's bindings declare
-    /// [`principal_independent`](crate::ActionSpec::principal_independent) (ledger #5016,
-    /// R4), as `(pattern, endpoint id, verb)` in binding order: the list a host's
-    /// conformance check reads, to see that each endpoint it asserts independent of who
-    /// asks is the one that does, and that nothing else does. Reads descriptions as
-    /// the catalog does; it grants nothing and enters no endpoint.
-    pub fn principal_independent_actions(&self) -> Vec<(String, String, Verb)> {
+    /// Every action this kernel's bindings declare a [`Sharing`](crate::Sharing) level on
+    /// (ledger #5016, R4), as `(pattern, endpoint id, verb, level)` in binding order: the
+    /// list a host's conformance check reads, to see that each endpoint it asserts shares
+    /// its answer is the one that does, and that nothing else does. Only `Source` is
+    /// listed, the one verb the kernel honors a level on. Reads descriptions as the catalog
+    /// does; it grants nothing and enters no endpoint.
+    pub fn shared_actions(&self) -> Vec<(String, String, Verb, crate::Sharing)> {
         let space = self.described();
         let mut found = Vec::new();
         for entry in space.entries().unwrap_or_default() {
@@ -3344,11 +3347,12 @@ impl Kernel {
                 continue;
             };
             for spec in described.description.action_specs() {
-                if spec.principal_independent && spec.verb == Verb::Source {
+                if let (Some(level), Verb::Source) = (spec.sharing, spec.verb) {
                     found.push((
                         entry.pattern.clone(),
                         described.description.id.clone(),
                         spec.verb,
+                        level,
                     ));
                 }
             }
@@ -6442,7 +6446,7 @@ impl Kernel {
         let levels = resolved.levels();
         let bindings = filled.as_ref().unwrap_or(&resolved.bindings);
 
-        // ★ A PRINCIPAL-INDEPENDENT ACTION IS KEYED AND INVOKED WITHOUT THE PRINCIPAL
+        // ★ AN ACTION SHARED BY SCOPE SET IS KEYED AND INVOKED WITHOUT THE PRINCIPAL
         // (ledger #5016, `docs/design/shared-answers-by-scope.md`). The floor above has
         // already judged the caller's FULL capability. From here the capability is the same
         // scope set with every principal scope removed: it keys the entry (tagged, so it
@@ -9878,13 +9882,13 @@ fn grant_keyed(capability: u64, grant: Option<&crate::grant::Grant>) -> u64 {
     u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8-byte prefix"))
 }
 
-/// The cache partition of a principal-independent answer (ledger #5016): the fingerprint of
+/// The cache partition of an answer shared by scope set (ledger #5016): the fingerprint of
 /// `stripped`, a capability already without its principal scopes, under a tag of its own, so
 /// it can never equal the partition of a capability that holds the same scopes and asks an
 /// undeclared endpoint.
 pub(crate) fn shared_key(stripped: &Capability) -> u64 {
     let mut hasher = blake3::Hasher::new();
-    crate::hashing::feed_str(&mut hasher, "urn:kernel:principal-independent");
+    crate::hashing::feed_str(&mut hasher, "urn:kernel:sharing:scope-set");
     hasher.update(&capability_key(stripped).to_le_bytes());
     let digest = hasher.finalize();
     u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8-byte prefix"))

@@ -4,22 +4,23 @@
 
 ### Added
 
-- **A principal-independent declaration, enforced** (ledger #5016, design
-  `docs/design/shared-answers-by-scope.md` in `ikigai-gonk`). `ActionSpec::principal_independent()`
-  declares, per action (`Source` today), that the answer does not depend on who asks. Off by
-  default; an undeclared endpoint keeps today's key. For a declaring action the kernel keys the
-  answer by the caller's WHOLE remaining scope set without the `urn:cap:principal:…` scopes, under
-  a tag of its own, and invokes the endpoint under that capability: below it `principal()` is
-  `None` and `acts_as` fails for every name. The declared `requires` are still judged against the
-  caller's full capability before any lookup. A failure of a declared action is never stored under
-  that key. `Kernel::listen` under a non-root capability also hears the cuts of the principal-free
-  entries of its own scope set. `Kernel::principal_independent_actions()` lists the declaring
-  actions, for a conformance check. A root caller is not narrowed and shares with no one. The
-  cache-status probe does not yet report a declared answer. It is the first level of a per-action
-  sharing family; the capability-independent level in
-  `docs/design/capability-independent-cache.md` is not built. The contract IRI of an action that
-  sets it changes; one that does not keeps its IRI. Nothing persisted changes: the cache is in
-  memory.
+- **An action may share its answer by scope set** (ledger #5016, design
+  `docs/design/shared-answers-by-scope.md` in `ikigai-gonk`). `ActionSpec::sharing:
+  Option<Sharing>` declares, per action, how widely a cached answer may be shared; today's one
+  level, `Sharing::ScopeSet` (builder `ActionSpec::shared_by_scope_set()`, JSON `"sharing":
+  "scope-set"`), says a `Source` answer does not depend on who asks. `None`, the default, keeps
+  today's key: one entry per capability. For a declaring action the kernel keys the answer by the
+  caller's WHOLE remaining scope set without the `urn:cap:principal:…` scopes, under a tag of its
+  own, and invokes the endpoint under that capability: below it `principal()` is `None` and
+  `acts_as` fails for every name. The declared `requires` are still judged against the caller's
+  full capability before any lookup. A failure of a declared action is never stored under that
+  key. `Kernel::listen` under a non-root capability also hears the cuts of the shared entries of
+  its own scope set. `Kernel::shared_actions()` lists the declaring actions and their levels, for
+  a conformance check. A root caller is not narrowed and shares with no one. The cache-status
+  probe does not yet report a declared answer. The family's wider, capability-independent level
+  in `docs/design/capability-independent-cache.md` is not built. The contract IRI of a `Source`
+  action that declares a level changes; one that does not keeps its IRI. Nothing persisted
+  changes: the cache is in memory.
 
 - **Fitted-only action selection** (ledger #4808). Pass `match=fitted` to
   `urn:kernel:actions` with at least one class in `types` to omit actions
