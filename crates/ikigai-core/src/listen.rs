@@ -48,12 +48,11 @@
 //! same given inputs. So every holder of that scope set, with any principal or none (the
 //! listener included), passes the floor for every entry there, whatever spelling a
 //! requirement takes. (`Description::validate` refusing a principal scope in a shared
-//! floor is the author's early warning, not the guard.) A
-//! reader served such an entry received `T` on its representation's threads, so the event
-//! discloses no name it could not have had, and its `invalidated` list names only entries
-//! in those two partitions. A thread nothing in them rests on is simply not heard, which
-//! is conservative in the only safe direction: a listener that wants to hear about a name
-//! reads it first.
+//! floor is the author's early warning, not the guard.) A reader served such an entry
+//! received `T` on its representation's threads, so the event discloses no name it could
+//! not have had, and its `invalidated` list names only entries in those two partitions. A
+//! thread nothing in them rests on is simply not heard, which is conservative in the only
+//! safe direction: a listener that wants to hear about a name reads it first.
 //!
 //! # Bounded, and a drop is reported
 //!

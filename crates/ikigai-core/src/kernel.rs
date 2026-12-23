@@ -3358,14 +3358,20 @@ impl Kernel {
     /// Every action this kernel's bindings declare a [`Sharing`](crate::Sharing) level on
     /// (ledger #5016, R4), as `(pattern, endpoint id, verb, level)` in binding order: the
     /// list a host's conformance check reads, to see that each endpoint it asserts shares
-    /// its answer is the one that does, and that nothing else does. Only `Source` is
-    /// listed, the one verb the kernel honors a level on, and only a declaration
-    /// [`Description::validate`](crate::Description::validate) accepts. Reads descriptions
-    /// as the catalog does; it grants nothing and enters no endpoint.
+    /// its answer is the one that does, and that nothing else does. Reads descriptions as
+    /// the catalog does; it grants nothing and enters no endpoint.
     ///
-    /// The kernel honors the level PER REQUEST: an action listed here is shared for the
-    /// requests whose principal-free capability passes its floor (with the inputs each
-    /// gives), and keyed per capability for the rest.
+    /// The list is every `Source` declaration the kernel can honor for some request. The
+    /// kernel honors the level PER REQUEST: an action is shared only for the requests whose
+    /// principal-free capability passes its floor (with the inputs each gives), and keyed
+    /// per capability for the rest. So a listed action may be one
+    /// [`Description::validate`](crate::Description::validate) refuses for an input (it is
+    /// shared for the requests that omit that input), and may be one whose floor no
+    /// principal-free capability passes (a family spelling such as `urn:cap:principal*`),
+    /// which then shares nothing. Never the reverse: no action shares that is not listed.
+    /// Left out are a declaration on another verb (the kernel honors the level only on
+    /// `Source`) and one whose own `requires` names a scope under `urn:cap:principal:`,
+    /// whose floor no principal-free capability can pass.
     ///
     /// `None` when the root space cannot enumerate its bindings, as [`entries`](Self::entries)
     /// answers: a partial list would read as "nothing else declares", which this kernel
@@ -3381,10 +3387,13 @@ impl Kernel {
                 continue;
             };
             for spec in described.description.action_specs() {
-                // Only a declaration `Description::validate` accepts: one it refuses is never
-                // honored, and listing it would overstate.
+                // Leave out only an action whose own `requires` names a principal scope: no
+                // principal-free capability passes that floor, so none of its requests is
+                // shared. One `validate` refuses for an input is shared for the requests that
+                // omit the input, so it is listed: leaving out an action that shares would
+                // understate, and listing one that never shares is the safe direction.
                 if let (Some(level), Verb::Source) = (spec.sharing, spec.verb) {
-                    if crate::describe::sharing_refusal(&spec).is_some() {
+                    if crate::describe::sharing_own_principal_scope(&spec).is_some() {
                         continue;
                     }
                     found.push((
@@ -6486,13 +6495,13 @@ impl Kernel {
         let bindings = filled.as_ref().unwrap_or(&resolved.bindings);
 
         // ★ AN ACTION SHARED BY SCOPE SET IS KEYED AND INVOKED WITHOUT THE PRINCIPAL
-        // (ledger #5016, `docs/design/shared-answers-by-scope.md`). The floor above has
-        // already judged the caller's FULL capability. The entry is keyed by the same scope
-        // set with every principal scope removed (under a tag of its own: see `shared_key`),
-        // and the endpoint and everything below it run under that principal-free
-        // capability, `invoked_as`, so none of them can read who asked. Every other scope
-        // stays, in the key and in the capability; equality of the whole key is the only
-        // guard on a hit. Everything the kernel itself records or charges for THIS request
+        // (ledger #5016; `docs/design/shared-answers-by-scope.md` in the `ikigai-gonk`
+        // repository). The floor above has already judged the caller's FULL capability.
+        // The entry is keyed by the same scope set with every principal scope removed
+        // (under a tag of its own: see `shared_key`), and the endpoint and everything below
+        // it run under that principal-free capability, `invoked_as`, so none of them can
+        // read who asked. Every other scope stays, in the key and in the capability;
+        // equality of the whole key is the only guard on a hit. Everything the kernel itself records or charges for THIS request
         // (its trace events, a hit's budget) stays under `capability`, the caller's own.
         // Shared only when the principal-free capability itself passed the floor
         // (`FloorMemo::admit`): then every holder of this key passes it too.

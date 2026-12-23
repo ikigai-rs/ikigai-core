@@ -1,8 +1,9 @@
-//! **Shared answers by scope set** (ledger #5016, `docs/design/shared-answers-by-scope.md`):
-//! an action declared `Sharing::ScopeSet` (`shared_by_scope_set`) is keyed by its caller's WHOLE remaining scope
-//! set, without the principal, and invoked under that capability, so nothing below it can
-//! read who asked. The claim every test serves: no caller receives bytes computed under a
-//! grant wider than their own, and equality of the whole key is the only guard on a hit.
+//! **Shared answers by scope set** (ledger #5016; `docs/design/shared-answers-by-scope.md`
+//! in the `ikigai-gonk` repository): an action declared `Sharing::ScopeSet`
+//! (`shared_by_scope_set`) is keyed by its caller's WHOLE remaining scope set, without the
+//! principal, and invoked under that capability, so nothing below it can read who asked.
+//! The claim every test serves: no caller receives bytes computed under a grant wider than
+//! their own, and equality of the whole key is the only guard on a hit.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -727,7 +728,7 @@ fn validate_refuses_an_argument_input_that_requires_a_principal_scope_naming_it(
 }
 
 #[test]
-fn shared_actions_leaves_out_a_declaration_validate_refuses() {
+fn shared_actions_lists_what_can_share_and_leaves_out_only_an_own_principal_floor() {
     let bound = |spec: ActionSpec, id: &str| {
         FnEndpoint::new(id.to_string(), |_| Ok(text("x")))
             .with_description(Description::new(id).verb(Verb::Source).action(spec))
@@ -751,14 +752,40 @@ fn shared_actions_leaves_out_a_declaration_validate_refuses() {
             ),
         );
     let kernel = Kernel::new(Arc::new(space));
+    // `validate` refuses both shapes, as the author's early warning.
     for refused in ["urn:t:own-principal", "urn:t:input-principal"] {
         assert!(kernel.describe(&iri(refused)).unwrap().validate().is_err());
     }
+    // The list may not understate: the input case shares the requests that omit `x`
+    // (`per_request_rule_a_given_input_requiring_a_principal_scope_is_not_shared`), so it
+    // is listed. Only an action whose OWN floor names a principal scope is left out: no
+    // principal-free capability passes it, so none of its requests is shared.
     let listed: Vec<String> = kernel
         .shared_actions()
         .unwrap()
         .into_iter()
         .map(|(pattern, ..)| pattern)
         .collect();
-    assert_eq!(listed, ["urn:t:fine"]);
+    assert_eq!(listed, ["urn:t:fine", "urn:t:input-principal"]);
+}
+
+#[test]
+fn an_action_shared_actions_leaves_out_is_two_evaluations_for_two_people() {
+    // The two halves agree: the declaration the list leaves out shares nothing.
+    let (kernel, runs) = rule_kernel(
+        ActionSpec::new(Verb::Source)
+            .requires(READ_A)
+            .requires("urn:cap:principal:*")
+            .shared_by_scope_set(),
+    );
+    assert_eq!(kernel.shared_actions().unwrap(), []);
+    let alice = read(&kernel, "urn:t:rule", &person(ALICE, &[READ_A])).unwrap();
+    let bob = read(&kernel, "urn:t:rule", &person(BOB, &[READ_A])).unwrap();
+    assert_eq!(alice, format!("{ALICE} #1").as_bytes());
+    assert_eq!(bob, format!("{BOB} #2").as_bytes());
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        2,
+        "left out of the list: not shared"
+    );
 }

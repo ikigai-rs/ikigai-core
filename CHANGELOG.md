@@ -20,13 +20,16 @@
   that request, and a listener that hears a cut can read what was cut. The declared `requires`
   are still judged against the caller's full capability before any lookup.
   `Description::validate` refuses a shared `Source` whose `requires`, or an Argument input's,
-  names a scope under `urn:cap:principal:`, as the author's early warning that the level would
-  never take effect. The kernel's own trace events for the request (a cache hit included) and a
-  hit's budget charge stay under the caller's own capability; only the endpoint's invocation and
-  its sub-requests run without the principal. A failure of a declared action is never stored
+  names a scope under `urn:cap:principal:`, as the author's early warning: the level takes no
+  effect for a request that gives such an input, and never for an action whose own `requires`
+  names the principal. The kernel's own trace events for the request (a cache hit included) and
+  a hit's budget charge stay under the caller's own capability; only the endpoint's invocation
+  and its sub-requests run without the principal. A failure of a declared action is never stored
   under that key. `Kernel::listen` under a non-root capability also hears the cuts of the shared
-  entries of its own scope set. `Kernel::shared_actions()` lists the declarations `validate`
-  accepts and their levels (`None` when the root cannot enumerate), for a conformance check. A
+  entries of its own scope set. `Kernel::shared_actions()` lists every `Source` declaration the
+  kernel can honor for some request, with its level (`None` when the root cannot enumerate), for
+  a conformance check: it may list an action that shares nothing, never leave out one that
+  shares. A
   forwarder (a view or a named request) over a shared target does not repeat the level in its
   own description: the forwarder is keyed per capability, and the target's entry is the shared
   one. A root caller is not narrowed and shares with no one. The cache-status probe does not yet

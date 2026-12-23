@@ -1321,7 +1321,8 @@ impl ActionSpec {
     /// holder of a shared entry's scope set, with any principal or none, passes the floor
     /// for that request, and a listener that hears a cut can read what was cut.
     /// [`Description::validate`] refuses a principal scope in the action's or an Argument
-    /// input's `requires` as an early warning that the level would never take effect.
+    /// input's `requires` as an early warning: the level takes no effect for a request that
+    /// gives such an input, and never for an action whose own `requires` names the principal.
     ///
     /// **Two warnings.** The declaration has NO effect on a verb other than `Source`. And a
     /// per-verb `ActionSpec` REPLACES the description's flat `requires` and inputs for that
@@ -2662,35 +2663,56 @@ impl Description {
     }
 }
 
-/// Why [`Description::validate`] refuses `spec`'s sharing level (ledger #5016), or `None`:
-/// a `Source` shared by scope set whose own `requires`, or an Argument input's, names a
-/// scope under `urn:cap:principal:`. The kernel would never share such a request (it shares
-/// only when the principal-free capability passes the floor), so this is the author's
-/// early warning, and [`Kernel::shared_actions`](crate::Kernel::shared_actions) leaves such
-/// a declaration out.
-pub(crate) fn sharing_refusal(spec: &ActionSpec) -> Option<String> {
+/// The scope under `urn:cap:principal:` that a `Source` shared by scope set names in its
+/// OWN `requires` (ledger #5016), or `None`. No principal-free capability passes that floor,
+/// so the kernel never shares any request of such an action, and
+/// [`Kernel::shared_actions`](crate::Kernel::shared_actions) leaves it out.
+pub(crate) fn sharing_own_principal_scope(spec: &ActionSpec) -> Option<&String> {
     if spec.verb != Verb::Source || spec.sharing.is_none() {
         return None;
     }
-    let principal = |s: &&String| s.starts_with(crate::capability::PRINCIPAL_SCOPE_PREFIX);
-    let own = spec
-        .requires
+    spec.requires
         .iter()
-        .find(principal)
-        .map(|scope| (scope, None));
-    let (scope, arg) = own.or_else(|| {
-        spec.inputs
-            .iter()
-            .filter(|arg| arg.source == InputSource::Argument)
-            .find_map(|arg| arg.requires.iter().find(principal).map(|s| (s, Some(arg))))
-    })?;
-    let (whose, remove) = match arg {
+        .find(|s| s.starts_with(crate::capability::PRINCIPAL_SCOPE_PREFIX))
+}
+
+/// The scope under `urn:cap:principal:` that an Argument input of a `Source` shared by
+/// scope set names in its `requires`, with that input (ledger #5016), or `None`. The kernel
+/// never shares a request that gives the input, but it does share one that omits it, so
+/// [`Kernel::shared_actions`](crate::Kernel::shared_actions) lists such an action.
+fn sharing_input_principal_scope(spec: &ActionSpec) -> Option<(&String, &ArgSpec)> {
+    if spec.verb != Verb::Source || spec.sharing.is_none() {
+        return None;
+    }
+    spec.inputs
+        .iter()
+        .filter(|arg| arg.source == InputSource::Argument)
+        .find_map(|arg| {
+            arg.requires
+                .iter()
+                .find(|s| s.starts_with(crate::capability::PRINCIPAL_SCOPE_PREFIX))
+                .map(|s| (s, arg))
+        })
+}
+
+/// Why [`Description::validate`] refuses `spec`'s sharing level (ledger #5016), or `None`:
+/// a `Source` shared by scope set whose own `requires` names a scope under
+/// `urn:cap:principal:` (the level never takes effect), or whose Argument input's does (the
+/// level takes no effect for a request that gives the input). The kernel shares only when
+/// the principal-free capability passes the floor, so this is the author's early warning.
+pub(crate) fn sharing_refusal(spec: &ActionSpec) -> Option<String> {
+    let (scope, arg) = sharing_own_principal_scope(spec)
+        .map(|scope| (scope, None))
+        .or_else(|| sharing_input_principal_scope(spec).map(|(s, arg)| (s, Some(arg))))?;
+    let (whose, never, remove) = match arg {
         None => (
             "its floor cannot require".to_string(),
+            "the kernel would never share it",
             "remove the scope from `requires`".to_string(),
         ),
         Some(arg) => (
             format!("its input `{}` cannot require", arg.name.escape_debug()),
+            "the kernel never shares a request that gives it",
             format!(
                 "remove the scope from the input `{}`'s `requires`",
                 arg.name.escape_debug()
@@ -2698,7 +2720,7 @@ pub(crate) fn sharing_refusal(spec: &ActionSpec) -> Option<String> {
         ),
     };
     Some(format!(
-        "its Source shares one answer among callers with the same scopes whatever their principal, so {whose} the principal scope `{}` (the kernel would never share it): {remove}, or the sharing",
+        "its Source shares one answer among callers with the same scopes whatever their principal, so {whose} the principal scope `{}` ({never}): {remove}, or the sharing",
         scope.escape_debug()
     ))
 }
@@ -2797,9 +2819,10 @@ fn validate_relations(id: &str, verb: Option<Verb>, spec: &ActionSpec) -> crate:
     // A Source shared by scope set (ledger #5016) is keyed by the caller's scopes WITHOUT the
     // principal. The kernel honors the level per request, only when that principal-free
     // capability itself passes the floor, so a floor that names a principal scope is never
-    // shared and cannot leak. This refusal is the author's early warning that such a
-    // declaration would never take effect: it reads the action's `requires` and an
-    // Argument input's (which joins the floor when the input is given). It does not try to
+    // shared and cannot leak. This refusal is the author's early warning: the level takes no
+    // effect for a request that gives an Argument input whose `requires` names the principal
+    // (that input joins the floor when given), and never for an action whose own `requires`
+    // names it. It does not try to
     // catch every spelling (a family form such as `urn:cap:principal*`): the kernel's rule
     // covers those.
     if let Some(detail) = sharing_refusal(spec) {

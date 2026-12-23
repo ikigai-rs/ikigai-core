@@ -50,11 +50,11 @@
 //! resident: one computed under its creator's capability, or, for an action shared by
 //! scope set, one computed for any caller whose scopes are the creator's without the
 //! principal, which the kernel stores there only when that principal-free capability
-//! passes the action's floor, so the creator could read it too. A cut that lands while the caller's re-read is still
-//! computing leaves no such entry behind, so that cut is not heard, and neither is any
-//! later one until the caller reads again: the caller would hold a stale value while
-//! every drain says `cuts 0`. A correct client therefore **re-reads after every drain
-//! that names a cut and after every `cuts 0` deadline**:
+//! passes the action's floor, so the creator could read it too. A cut that lands while
+//! the caller's re-read is still computing leaves no such entry behind, so that cut is
+//! not heard, and neither is any later one until the caller reads again: the caller
+//! would hold a stale value while every drain says `cuts 0`. A correct client therefore
+//! **re-reads after every drain that names a cut and after every `cuts 0` deadline**:
 //!
 //! ```text
 //! read

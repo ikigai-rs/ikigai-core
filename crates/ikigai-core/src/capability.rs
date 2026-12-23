@@ -517,9 +517,8 @@ impl Capability {
     /// and [`acts_as`](Self::acts_as) is false for every name. This is what an action
     /// shared by scope set ([`Sharing::ScopeSet`](crate::Sharing::ScopeSet)) is keyed and
     /// invoked under (ledger #5016), for a request this capability itself passes the
-    /// floor of. Root is
-    /// returned as it is: it holds every principal and cannot be narrowed to none, so a
-    /// root caller is never keyed with anyone else.
+    /// floor of. Root is returned as it is: it holds every principal and cannot be
+    /// narrowed to none, so a root caller is never keyed with anyone else.
     pub(crate) fn without_principal(&self) -> Capability {
         match &self.kind {
             Kind::Root => self.clone(),
