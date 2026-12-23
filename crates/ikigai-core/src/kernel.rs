@@ -3359,8 +3359,13 @@ impl Kernel {
     /// (ledger #5016, R4), as `(pattern, endpoint id, verb, level)` in binding order: the
     /// list a host's conformance check reads, to see that each endpoint it asserts shares
     /// its answer is the one that does, and that nothing else does. Only `Source` is
-    /// listed, the one verb the kernel honors a level on. Reads descriptions as the catalog
-    /// does; it grants nothing and enters no endpoint.
+    /// listed, the one verb the kernel honors a level on, and only a declaration
+    /// [`Description::validate`](crate::Description::validate) accepts. Reads descriptions
+    /// as the catalog does; it grants nothing and enters no endpoint.
+    ///
+    /// The kernel honors the level PER REQUEST: an action listed here is shared for the
+    /// requests whose principal-free capability passes its floor (with the inputs each
+    /// gives), and keyed per capability for the rest.
     ///
     /// `None` when the root space cannot enumerate its bindings, as [`entries`](Self::entries)
     /// answers: a partial list would read as "nothing else declares", which this kernel
@@ -3376,7 +3381,12 @@ impl Kernel {
                 continue;
             };
             for spec in described.description.action_specs() {
+                // Only a declaration `Description::validate` accepts: one it refuses is never
+                // honored, and listing it would overstate.
                 if let (Some(level), Verb::Source) = (spec.sharing, spec.verb) {
+                    if crate::describe::sharing_refusal(&spec).is_some() {
+                        continue;
+                    }
                     found.push((
                         entry.pattern.clone(),
                         described.description.id.clone(),

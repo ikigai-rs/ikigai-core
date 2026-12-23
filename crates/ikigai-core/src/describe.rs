@@ -2662,6 +2662,47 @@ impl Description {
     }
 }
 
+/// Why [`Description::validate`] refuses `spec`'s sharing level (ledger #5016), or `None`:
+/// a `Source` shared by scope set whose own `requires`, or an Argument input's, names a
+/// scope under `urn:cap:principal:`. The kernel would never share such a request (it shares
+/// only when the principal-free capability passes the floor), so this is the author's
+/// early warning, and [`Kernel::shared_actions`](crate::Kernel::shared_actions) leaves such
+/// a declaration out.
+pub(crate) fn sharing_refusal(spec: &ActionSpec) -> Option<String> {
+    if spec.verb != Verb::Source || spec.sharing.is_none() {
+        return None;
+    }
+    let principal = |s: &&String| s.starts_with(crate::capability::PRINCIPAL_SCOPE_PREFIX);
+    let own = spec
+        .requires
+        .iter()
+        .find(principal)
+        .map(|scope| (scope, None));
+    let (scope, arg) = own.or_else(|| {
+        spec.inputs
+            .iter()
+            .filter(|arg| arg.source == InputSource::Argument)
+            .find_map(|arg| arg.requires.iter().find(principal).map(|s| (s, Some(arg))))
+    })?;
+    let (whose, remove) = match arg {
+        None => (
+            "its floor cannot require".to_string(),
+            "remove the scope from `requires`".to_string(),
+        ),
+        Some(arg) => (
+            format!("its input `{}` cannot require", arg.name.escape_debug()),
+            format!(
+                "remove the scope from the input `{}`'s `requires`",
+                arg.name.escape_debug()
+            ),
+        ),
+    };
+    Some(format!(
+        "its Source shares one answer among callers with the same scopes whatever their principal, so {whose} the principal scope `{}` (the kernel would never share it): {remove}, or the sharing",
+        scope.escape_debug()
+    ))
+}
+
 /// The relation rules of one contract ([`Description::validate`]): each refused as
 /// [`InvalidArgument`](crate::Error::InvalidArgument) naming `group` or `needs`.
 fn validate_relations(id: &str, verb: Option<Verb>, spec: &ActionSpec) -> crate::Result<()> {
@@ -2761,39 +2802,8 @@ fn validate_relations(id: &str, verb: Option<Verb>, spec: &ActionSpec) -> crate:
     // Argument input's (which joins the floor when the input is given). It does not try to
     // catch every spelling (a family form such as `urn:cap:principal*`): the kernel's rule
     // covers those.
-    if spec.verb == Verb::Source && spec.sharing.is_some() {
-        let principal = |s: &&String| s.starts_with(crate::capability::PRINCIPAL_SCOPE_PREFIX);
-        let own = spec
-            .requires
-            .iter()
-            .find(principal)
-            .map(|scope| (scope, None));
-        let found = own.or_else(|| {
-            spec.inputs
-                .iter()
-                .filter(|arg| arg.source == InputSource::Argument)
-                .find_map(|arg| arg.requires.iter().find(principal).map(|s| (s, Some(arg))))
-        });
-        if let Some((scope, arg)) = found {
-            let whose = match arg {
-                None => "its floor cannot require".to_string(),
-                Some(arg) => format!("its input `{}` cannot require", arg.name.escape_debug()),
-            };
-            let remove = match arg {
-                None => "remove the scope from `requires`".to_string(),
-                Some(arg) => format!(
-                    "remove the scope from the input `{}`'s `requires`",
-                    arg.name.escape_debug()
-                ),
-            };
-            return refuse(
-                "sharing",
-                format!(
-                    "its Source shares one answer among callers with the same scopes whatever their principal, so {whose} the principal scope `{}` (the kernel would never share it): {remove}, or the sharing",
-                    scope.escape_debug()
-                ),
-            );
-        }
+    if let Some(detail) = sharing_refusal(spec) {
+        return refuse("sharing", detail);
     }
     if spec.resend == Some(Resend::Unsafe) && !spec.verb.is_mutating() {
         return refuse(

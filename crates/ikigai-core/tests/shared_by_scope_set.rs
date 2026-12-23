@@ -725,3 +725,40 @@ fn validate_refuses_an_argument_input_that_requires_a_principal_scope_naming_it(
     assert!(err.contains("urn:cap:principal:*"), "{err}");
     assert!(err.contains("input `x`"), "{err}");
 }
+
+#[test]
+fn shared_actions_leaves_out_a_declaration_validate_refuses() {
+    let bound = |spec: ActionSpec, id: &str| {
+        FnEndpoint::new(id.to_string(), |_| Ok(text("x")))
+            .with_description(Description::new(id).verb(Verb::Source).action(spec))
+    };
+    let shared = || {
+        ActionSpec::new(Verb::Source)
+            .requires(READ_A)
+            .shared_by_scope_set()
+    };
+    let space = EndpointSpace::new()
+        .bind(Exact::new("urn:t:fine"), bound(shared(), "fine"))
+        .bind(
+            Exact::new("urn:t:own-principal"),
+            bound(shared().requires("urn:cap:principal:*"), "own-principal"),
+        )
+        .bind(
+            Exact::new("urn:t:input-principal"),
+            bound(
+                shared().input(ArgSpec::new("x").optional().requires("urn:cap:principal:*")),
+                "input-principal",
+            ),
+        );
+    let kernel = Kernel::new(Arc::new(space));
+    for refused in ["urn:t:own-principal", "urn:t:input-principal"] {
+        assert!(kernel.describe(&iri(refused)).unwrap().validate().is_err());
+    }
+    let listed: Vec<String> = kernel
+        .shared_actions()
+        .unwrap()
+        .into_iter()
+        .map(|(pattern, ..)| pattern)
+        .collect();
+    assert_eq!(listed, ["urn:t:fine"]);
+}
