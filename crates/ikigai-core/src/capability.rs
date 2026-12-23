@@ -51,7 +51,8 @@ use serde::{Deserialize, Serialize};
 /// Identity travels as a scope, minted by the door that authenticated it (ledger #1077):
 /// `urn:cap:principal:<iri>` ([`PRINCIPAL_SCOPE_PREFIX`], [`principal_scope`]). Not a
 /// field on the request, so everything a capability already does applies to it: the
-/// cache partitions by it (two principals hold two capabilities), a wire carries it
+/// cache partitions by it (two principals hold two capabilities; except an action shared
+/// by scope set, [`Sharing::ScopeSet`](crate::Sharing::ScopeSet)), a wire carries it
 /// (the serialized form is the same flat scope set), and an endpoint reads it from the
 /// capability it was handed ([`principal`](Capability::principal),
 /// [`acts_as`](Capability::acts_as)).
@@ -513,8 +514,10 @@ impl Capability {
 
     /// The same authority with every scope under [`PRINCIPAL_SCOPE_PREFIX`] (and the
     /// wildcard `urn:cap:principal:*`) removed: [`principal`](Self::principal) is `None`
-    /// and [`acts_as`](Self::acts_as) is false for every name. This is what a
-    /// action shared by scope set ([`Sharing::ScopeSet`](crate::Sharing::ScopeSet)) is keyed and invoked under (ledger #5016). Root is
+    /// and [`acts_as`](Self::acts_as) is false for every name. This is what an action
+    /// shared by scope set ([`Sharing::ScopeSet`](crate::Sharing::ScopeSet)) is keyed and
+    /// invoked under (ledger #5016), for a request this capability itself passes the
+    /// floor of. Root is
     /// returned as it is: it holds every principal and cannot be narrowed to none, so a
     /// root caller is never keyed with anyone else.
     pub(crate) fn without_principal(&self) -> Capability {

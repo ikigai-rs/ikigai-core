@@ -12,18 +12,26 @@
   today's key: one entry per capability. For a declaring action the kernel keys the answer by the
   caller's WHOLE remaining scope set without the `urn:cap:principal:…` scopes, under a tag of its
   own, and invokes the endpoint under that capability: below it `principal()` is `None` and
-  `acts_as` fails for every name. The declared `requires` are still judged against the caller's
-  full capability before any lookup, and `Description::validate` refuses a shared `Source` whose
-  `requires` names a scope under `urn:cap:principal:`, so two callers with one key have one floor.
-  The kernel's own trace events for the request (a cache hit included) and a hit's budget charge
-  stay under the caller's own capability; only the endpoint's invocation and its sub-requests run
-  without the principal. A failure of a declared action is never stored under that
-  key. `Kernel::listen` under a non-root capability also hears the cuts of the shared entries of
-  its own scope set. `Kernel::shared_actions()` lists the declaring actions and their levels (`None` when the root
-  cannot enumerate), for
-  a conformance check. A root caller is not narrowed and shares with no one. The cache-status
-  probe does not yet report a declared answer. The family's wider, capability-independent level
-  in `docs/design/capability-independent-cache.md` is not built. The contract IRI of a `Source`
+  `acts_as` fails for every name. The kernel honors the level PER REQUEST: a request is shared
+  only when that principal-free capability itself passes the action's floor, with the same given
+  inputs (the action's `requires` and a given input's, in any spelling); otherwise it keeps the
+  per-capability key and runs under the caller's own capability, as an undeclared action does.
+  So every holder of a shared entry's scope set, with any principal or none, passes the floor for
+  that request, and a listener that hears a cut can read what was cut. The declared `requires`
+  are still judged against the caller's full capability before any lookup.
+  `Description::validate` refuses a shared `Source` whose `requires`, or an Argument input's,
+  names a scope under `urn:cap:principal:`, as the author's early warning that the level would
+  never take effect. The kernel's own trace events for the request (a cache hit included) and a
+  hit's budget charge stay under the caller's own capability; only the endpoint's invocation and
+  its sub-requests run without the principal. A failure of a declared action is never stored
+  under that key. `Kernel::listen` under a non-root capability also hears the cuts of the shared
+  entries of its own scope set. `Kernel::shared_actions()` lists the declarations `validate`
+  accepts and their levels (`None` when the root cannot enumerate), for a conformance check. A
+  forwarder (a view or a named request) over a shared target does not repeat the level in its
+  own description: the forwarder is keyed per capability, and the target's entry is the shared
+  one. A root caller is not narrowed and shares with no one. The cache-status probe does not yet
+  report a declared answer. The family's wider, capability-independent level in
+  `docs/design/capability-independent-cache.md` is not built. The contract IRI of a `Source`
   action that declares a level changes; one that does not keeps its IRI. Nothing persisted
   changes: the cache is in memory.
 
