@@ -7,7 +7,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}   # never cancel main
 jobs:
   ci:
-    uses: ikigai-rs/.github/.github/workflows/rust.yml@main
+    uses: ikigai-rs/.github/.github/workflows/rust.yml@wasm-lib-feature-spelling
     with:
       # macOS too (ledger #2688): the resolution path's frame is wider in a debug build on
       # macOS aarch64 than on Linux x86_64, and a 64-deep nesting overflowed a 2 MiB test
