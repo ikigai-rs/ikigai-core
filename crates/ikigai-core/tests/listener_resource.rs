@@ -1217,3 +1217,51 @@ fn listener_faces_use_standard_refusals_including_empty_as() {
         }
     }
 }
+
+/// A listener resource registers through `Kernel::listen`, so it hears what that hears: for an
+/// action shared by scope set (ledger #5016), the cut of an entry ANOTHER principal on the same
+/// scope set read.
+#[test]
+fn a_listener_resource_hears_the_cut_of_a_shared_entry_another_principal_read() {
+    const SHARED: &str = "urn:example:shared";
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let shared = FnEndpoint::new("shared", move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(Representation::new(ReprType::new("text/plain"), b"same".to_vec()).cacheable())
+    })
+    .with_description(
+        ikigai_core::Description::new("shared")
+            .verb(Verb::Source)
+            .action(ikigai_core::ActionSpec::new(Verb::Source).shared_by_scope_set()),
+    );
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind(Exact::new(SHARED), shared),
+    ))
+    .with_timer(Arc::new(Elapsed));
+    let person = |who: &str| {
+        Capability::scoped([CAP_LISTEN, "urn:cap:example:reader"])
+            .with_principal(who)
+            .unwrap()
+    };
+    let alice = person("urn:example:person:alice");
+    let bob = person("urn:example:person:bob");
+    let create = Request::new(Verb::Sink, iri("urn:kernel:listener"))
+        .with_arg("exact", ArgRef::Inline(SHARED.as_bytes().to_vec()));
+    let listener = issue(&kernel, create, &alice).unwrap().trim().to_string();
+
+    // Nothing resident yet: a cut is not heard.
+    kernel.cut(SHARED);
+    assert_eq!(
+        drain(&kernel, &listener, 0, &alice).unwrap(),
+        "cuts 0\ndropped 0\n"
+    );
+
+    // Bob computes the shared entry; Alice, who has never read it, hears its cut.
+    issue(&kernel, Request::new(Verb::Source, iri(SHARED)), &bob).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    kernel.cut(SHARED);
+    let body = drain(&kernel, &listener, 0, &alice).unwrap();
+    assert!(body.starts_with("cuts 1\ndropped 0\ncut "), "{body}");
+    assert!(body.ends_with(&format!(" {SHARED}\n")), "{body}");
+}

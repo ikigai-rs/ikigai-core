@@ -51,7 +51,8 @@ use serde::{Deserialize, Serialize};
 /// Identity travels as a scope, minted by the door that authenticated it (ledger #1077):
 /// `urn:cap:principal:<iri>` ([`PRINCIPAL_SCOPE_PREFIX`], [`principal_scope`]). Not a
 /// field on the request, so everything a capability already does applies to it: the
-/// cache partitions by it (two principals hold two capabilities), a wire carries it
+/// cache partitions by it (two principals hold two capabilities; except an action shared
+/// by scope set, [`Sharing::ScopeSet`](crate::Sharing::ScopeSet)), a wire carries it
 /// (the serialized form is the same flat scope set), and an endpoint reads it from the
 /// capability it was handed ([`principal`](Capability::principal),
 /// [`acts_as`](Capability::acts_as)).
@@ -511,6 +512,27 @@ impl Capability {
         }
     }
 
+    /// The same authority with every scope under [`PRINCIPAL_SCOPE_PREFIX`] (and the
+    /// wildcard `urn:cap:principal:*`) removed: [`principal`](Self::principal) is `None`
+    /// and [`acts_as`](Self::acts_as) is false for every name. This is what an action
+    /// shared by scope set ([`Sharing::ScopeSet`](crate::Sharing::ScopeSet)) is keyed and
+    /// invoked under (ledger #5016), for a request this capability itself passes the
+    /// floor of. Root is returned as it is: it holds every principal and cannot be
+    /// narrowed to none, so a root caller is never keyed with anyone else.
+    pub(crate) fn without_principal(&self) -> Capability {
+        match &self.kind {
+            Kind::Root => self.clone(),
+            Kind::Scoped(held) => Capability {
+                kind: Kind::Scoped(
+                    held.iter()
+                        .filter(|s| !s.starts_with(PRINCIPAL_SCOPE_PREFIX))
+                        .cloned()
+                        .collect(),
+                ),
+            },
+        }
+    }
+
     /// Whether this capability grants `scope`, matched **exactly**.
     ///
     /// This is the primitive, not the whole predicate. Enforcement, selection, and
@@ -607,6 +629,40 @@ impl Capability {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_principal_keeps_root_and_drops_every_principal_scope_and_nothing_else() {
+        // Root holds every principal and is not narrowed.
+        let root = Capability::root().without_principal();
+        assert!(root.is_root());
+        let read = "urn:cap:ledger:read:a";
+        let expect = Capability::scoped([read]);
+        for principals in [
+            // None at all: unchanged.
+            &[][..],
+            // One.
+            &["urn:cap:principal:urn:example:person:alice"][..],
+            // Several (so `principal()` was already `None`).
+            &[
+                "urn:cap:principal:urn:example:person:alice",
+                "urn:cap:principal:urn:example:person:bob",
+            ][..],
+            // The wildcard.
+            &["urn:cap:principal:*"][..],
+            // A malformed principal scope (no IRI, and one with a space).
+            &["urn:cap:principal:", "urn:cap:principal:not an iri"][..],
+        ] {
+            let held = Capability::scoped(principals.iter().copied().chain([read]));
+            let stripped = held.without_principal();
+            assert_eq!(stripped, expect, "{principals:?}");
+            assert_eq!(stripped.principal(), None);
+            assert!(!stripped.acts_as("urn:example:person:alice"));
+            assert!(!stripped.allows("urn:cap:principal:*"));
+        }
+        // A scope that merely contains the prefix later is not a principal scope.
+        let near = Capability::scoped(["urn:cap:ledger:urn:cap:principal:x"]);
+        assert_eq!(near.without_principal(), near);
+    }
 
     #[test]
     fn root_is_root_and_allows_everything() {

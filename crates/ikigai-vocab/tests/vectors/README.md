@@ -133,6 +133,15 @@ verb, says it is not idempotent; absent still means the verb's default. It is fe
 byte `5` then `2`, and rendered `ik:resendSafe false`. The `resend/undeclared-delete` and
 `resend/unsafe-delete` contracts pin that the two digests differ.
 
+**Sharing by scope set** (ledger #5016; not yet in a release): `"sharing": "scope-set"` on a
+`Source` says its answer does not depend on who asks, so callers whose capability is the same
+scope set once the principal scope is removed share one cached answer. Absent (or `null`) is the
+default, one answer per capability. On a `Source` only, it puts the action in the v2 form and is
+fed after the append-only byte `7` and before the input scopes' byte `8`: the byte `9`, then `0`
+for `scope-set`. On any other verb it has no effect and feeds nothing. The `sharing/*` contracts
+pin that: `scope-set` differs from `undeclared`, and the declared Sink has the undeclared Sink's
+digest. Nothing is rendered in Turtle for it.
+
 ## Lenient in, canonical out
 
 Postel's law (ledger #1107, decided 2026-10-10). A percent escape is `%` and exactly two

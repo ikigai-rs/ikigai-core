@@ -443,6 +443,37 @@ pub enum OutputFrom {
     Origin,
 }
 
+/// How widely an action's cached answer may be shared between callers (shared answers,
+/// ledger #5016; `docs/design/shared-answers-by-scope.md` in `ikigai-gonk`): a per-action
+/// declaration, honored on [`Source`](crate::Verb::Source) only. [`ActionSpec::sharing`]
+/// `None`, the default, is one cache entry per capability, the key every action had before.
+///
+/// This is a family of levels. Today it has one, [`ScopeSet`](Sharing::ScopeSet). The
+/// family's later, wider level, an answer that depends on NO capability
+/// (`docs/design/capability-independent-cache.md`), is not built and has no variant.
+///
+/// ```
+/// use ikigai_core::{ActionSpec, Sharing, Verb};
+///
+/// let read = ActionSpec::new(Verb::Source).shared_by_scope_set();
+/// assert_eq!(read.sharing, Some(Sharing::ScopeSet));
+/// assert_eq!(serde_json::to_value(&read).unwrap()["sharing"], serde_json::json!("scope-set"));
+/// let plain = ActionSpec::new(Verb::Source);
+/// assert!(serde_json::to_value(&plain).unwrap().get("sharing").is_none());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum Sharing {
+    /// The answer is shared among callers whose capability is the same scope set once the
+    /// principal scope (`urn:cap:principal:…`) is removed: it does not depend on WHO asks.
+    /// ENFORCED by the kernel, which keys the entry by that principal-free scope set and
+    /// invokes the endpoint under it, so below it
+    /// [`principal`](crate::Capability::principal) is `None`. Every other scope stays in
+    /// the key and in the capability. Serialized `"scope-set"`.
+    ScopeSet,
+}
+
 /// Whether a RESEND of an action is safe (ledger #3381): what a client may do when it sent
 /// a request and does not know whether it landed (a timeout, a dropped connection). A
 /// [`Source`](crate::Verb::Source) is a read and always safe; for a write the contract has
@@ -1239,6 +1270,12 @@ pub struct ActionSpec {
         skip_serializing_if = "Option::is_none"
     )]
     pub resend_window_secs: Option<u64>,
+    /// How widely this verb's cached answer may be shared between callers (ledger #5016):
+    /// see [`Sharing`] and [`shared_by_scope_set`](Self::shared_by_scope_set). `None`, the
+    /// default, is one entry per capability. Omitted from serialized output when `None`,
+    /// and an action that declares nothing keeps its contract IRI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharing: Option<Sharing>,
 }
 
 impl ActionSpec {
@@ -1258,7 +1295,51 @@ impl ActionSpec {
             existence_sensitive: false,
             resend: None,
             resend_window_secs: None,
+            sharing: None,
         }
+    }
+
+    /// Declare that this verb's answer does not depend on WHO asks (builder):
+    /// [`Sharing::ScopeSet`], the first level of the per-action [`Sharing`] family. The
+    /// wider, capability-independent level (`docs/design/capability-independent-cache.md`)
+    /// is not built.
+    ///
+    /// A security assertion by the endpoint's author, ENFORCED by the kernel: a declaring
+    /// `Source` is keyed by its caller's scope set WITHOUT the principal scope
+    /// (`urn:cap:principal:…`) and invoked under that capability, so below it
+    /// [`principal`](crate::Capability::principal) is `None` and
+    /// [`acts_as`](crate::Capability::acts_as) is false for everyone. Two callers with the
+    /// same remaining scopes share one entry; every other scope stays in the key, which is
+    /// the whole remaining set, never a chosen subset. A refusal is never stored under
+    /// that key. The declared `requires` are still checked against the caller's FULL
+    /// capability, before any lookup.
+    ///
+    /// **Honored per request.** The kernel shares a request only when the principal-free
+    /// capability ITSELF passes the floor for it, with the same given inputs (the action's
+    /// `requires` and a given input's). Otherwise the request keeps the per-capability key
+    /// and runs under the caller's own capability, as an undeclared action does. So every
+    /// holder of a shared entry's scope set, with any principal or none, passes the floor
+    /// for that request, and a listener that hears a cut can read what was cut.
+    /// [`Description::validate`] refuses a principal scope in the action's or an Argument
+    /// input's `requires` as an early warning: the level takes no effect for a request that
+    /// gives such an input, and never for an action whose own `requires` names the principal.
+    ///
+    /// **Two warnings.** The declaration has NO effect on a verb other than `Source`. And a
+    /// per-verb `ActionSpec` REPLACES the description's flat `requires` and inputs for that
+    /// verb: adding `ActionSpec::new(Verb::Source).shared_by_scope_set()` to a description
+    /// that declared its floor flat drops the `Source` floor unless you restate it on the
+    /// action with [`requires`](Self::requires).
+    ///
+    /// ```
+    /// use ikigai_core::{ActionSpec, Sharing, Verb};
+    ///
+    /// let read = ActionSpec::new(Verb::Source).shared_by_scope_set();
+    /// assert_eq!(read.sharing, Some(Sharing::ScopeSet));
+    /// assert_eq!(ActionSpec::new(Verb::Source).sharing, None);
+    /// ```
+    pub fn shared_by_scope_set(mut self) -> Self {
+        self.sharing = Some(Sharing::ScopeSet);
+        self
     }
 
     /// Declare the Source history commitment described by [`Self::append_only`].
@@ -2195,6 +2276,7 @@ impl Description {
                         existence_sensitive: self.existence_sensitive,
                         resend: None,
                         resend_window_secs: None,
+                        sharing: None,
                     })
             })
             .collect()
@@ -2581,6 +2663,68 @@ impl Description {
     }
 }
 
+/// The scope under `urn:cap:principal:` that a `Source` shared by scope set names in its
+/// OWN `requires` (ledger #5016), or `None`. No principal-free capability passes that floor,
+/// so the kernel never shares any request of such an action, and
+/// [`Kernel::shared_actions`](crate::Kernel::shared_actions) leaves it out.
+pub(crate) fn sharing_own_principal_scope(spec: &ActionSpec) -> Option<&String> {
+    if spec.verb != Verb::Source || spec.sharing.is_none() {
+        return None;
+    }
+    spec.requires
+        .iter()
+        .find(|s| s.starts_with(crate::capability::PRINCIPAL_SCOPE_PREFIX))
+}
+
+/// The scope under `urn:cap:principal:` that an Argument input of a `Source` shared by
+/// scope set names in its `requires`, with that input (ledger #5016), or `None`. The kernel
+/// never shares a request that gives the input, but it does share one that omits it, so
+/// [`Kernel::shared_actions`](crate::Kernel::shared_actions) lists such an action.
+fn sharing_input_principal_scope(spec: &ActionSpec) -> Option<(&String, &ArgSpec)> {
+    if spec.verb != Verb::Source || spec.sharing.is_none() {
+        return None;
+    }
+    spec.inputs
+        .iter()
+        .filter(|arg| arg.source == InputSource::Argument)
+        .find_map(|arg| {
+            arg.requires
+                .iter()
+                .find(|s| s.starts_with(crate::capability::PRINCIPAL_SCOPE_PREFIX))
+                .map(|s| (s, arg))
+        })
+}
+
+/// Why [`Description::validate`] refuses `spec`'s sharing level (ledger #5016), or `None`:
+/// a `Source` shared by scope set whose own `requires` names a scope under
+/// `urn:cap:principal:` (the level never takes effect), or whose Argument input's does (the
+/// level takes no effect for a request that gives the input). The kernel shares only when
+/// the principal-free capability passes the floor, so this is the author's early warning.
+pub(crate) fn sharing_refusal(spec: &ActionSpec) -> Option<String> {
+    let (scope, arg) = sharing_own_principal_scope(spec)
+        .map(|scope| (scope, None))
+        .or_else(|| sharing_input_principal_scope(spec).map(|(s, arg)| (s, Some(arg))))?;
+    let (whose, never, remove) = match arg {
+        None => (
+            "its floor cannot require".to_string(),
+            "the kernel would never share it",
+            "remove the scope from `requires`".to_string(),
+        ),
+        Some(arg) => (
+            format!("its input `{}` cannot require", arg.name.escape_debug()),
+            "the kernel never shares a request that gives it",
+            format!(
+                "remove the scope from the input `{}`'s `requires`",
+                arg.name.escape_debug()
+            ),
+        ),
+    };
+    Some(format!(
+        "its Source shares one answer among callers with the same scopes whatever their principal, so {whose} the principal scope `{}` ({never}): {remove}, or the sharing",
+        scope.escape_debug()
+    ))
+}
+
 /// The relation rules of one contract ([`Description::validate`]): each refused as
 /// [`InvalidArgument`](crate::Error::InvalidArgument) naming `group` or `needs`.
 fn validate_relations(id: &str, verb: Option<Verb>, spec: &ActionSpec) -> crate::Result<()> {
@@ -2671,6 +2815,18 @@ fn validate_relations(id: &str, verb: Option<Verb>, spec: &ActionSpec) -> crate:
                 )
             }
         }
+    }
+    // A Source shared by scope set (ledger #5016) is keyed by the caller's scopes WITHOUT the
+    // principal. The kernel honors the level per request, only when that principal-free
+    // capability itself passes the floor, so a floor that names a principal scope is never
+    // shared and cannot leak. This refusal is the author's early warning: the level takes no
+    // effect for a request that gives an Argument input whose `requires` names the principal
+    // (that input joins the floor when given), and never for an action whose own `requires`
+    // names it. It does not try to
+    // catch every spelling (a family form such as `urn:cap:principal*`): the kernel's rule
+    // covers those.
+    if let Some(detail) = sharing_refusal(spec) {
+        return refuse("sharing", detail);
     }
     if spec.resend == Some(Resend::Unsafe) && !spec.verb.is_mutating() {
         return refuse(

@@ -13,7 +13,14 @@
 //!
 //! Every verb requires [`CAP_LISTEN`]. A listener hears what [`Kernel::listen`] would
 //! hear under its creator's capability: root hears every matching cut, any other
-//! capability only cuts of threads its own cached reads rest on (see "Hearing" below).
+//! capability only cuts of threads that entries in its own partition rest on, and, for an
+//! action shared by scope set ([`Sharing::ScopeSet`](crate::Sharing::ScopeSet), ledger
+//! #5016), entries in its scope set's shared partition: those another principal with the
+//! same scopes read included. Every one of them is an entry the creator's own capability
+//! could read: the kernel keys a request in the shared partition only when the
+//! principal-free capability itself passes the action's floor for it, so every holder of
+//! that scope set passes it too (see "Hearing" below). That per-request rule is the
+//! guard, not `Description::validate`.
 //!
 //! **The id is not a bearer token.** Holding it grants nothing: every drain and delete
 //! is checked against the caller's own capability, and refused unless the caller holds
@@ -39,12 +46,15 @@
 //!
 //! # Hearing, and the lost-change window
 //!
-//! A non-root listener hears a cut only while a cache entry computed under its
-//! partition is resident. A cut that lands while the caller's re-read is still
-//! computing leaves no such entry behind, so that cut is not heard, and neither is any
-//! later one until the caller reads again: the caller would hold a stale value while
-//! every drain says `cuts 0`. A correct client therefore **re-reads after every drain
-//! that names a cut and after every `cuts 0` deadline**:
+//! A non-root listener hears a cut only while a cache entry in one of its partitions is
+//! resident: one computed under its creator's capability, or, for an action shared by
+//! scope set, one computed for any caller whose scopes are the creator's without the
+//! principal, which the kernel stores there only when that principal-free capability
+//! passes the action's floor, so the creator could read it too. A cut that lands while
+//! the caller's re-read is still computing leaves no such entry behind, so that cut is
+//! not heard, and neither is any later one until the caller reads again: the caller
+//! would hold a stale value while every drain says `cuts 0`. A correct client therefore
+//! **re-reads after every drain that names a cut and after every `cuts 0` deadline**:
 //!
 //! ```text
 //! read

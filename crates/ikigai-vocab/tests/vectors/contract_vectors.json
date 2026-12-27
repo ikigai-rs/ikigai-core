@@ -1133,6 +1133,46 @@
       "contract": "urn:ikigai:contract:history:source:b3:16cc0d26b0df8f68006cc5825f1b08326131e945dcf7a9d8b9030aa6bfc0b91c",
       "id": "history",
       "name": "append-only-source"
+    },
+    {
+      "action": {
+        "requires": [
+          "urn:cap:ledger:read"
+        ],
+        "verb": "Source"
+      },
+      "contract": "urn:ikigai:contract:ledgerRead:source:b3:726aa9f86294c2c2776615d44d820b18417e5d3c3fa8d32725dc33f67977984f",
+      "id": "ledgerRead",
+      "name": "sharing/undeclared"
+    },
+    {
+      "action": {
+        "requires": [
+          "urn:cap:ledger:read"
+        ],
+        "sharing": "scope-set",
+        "verb": "Source"
+      },
+      "contract": "urn:ikigai:contract:ledgerRead:source:b3:61083e10655dca47628ae1326fb97d3fca924a5bafa4b6d408501b0ad6c29b8a",
+      "id": "ledgerRead",
+      "name": "sharing/scope-set"
+    },
+    {
+      "action": {
+        "sharing": "scope-set",
+        "verb": "Sink"
+      },
+      "contract": "urn:ikigai:contract:ledgerAppend:sink:b3:f7fe5e7ac07510a31e4433e34320eb463e85f2aee6d69983e50a26ffd2054a28",
+      "id": "ledgerAppend",
+      "name": "sharing/scope-set on a Sink has no effect (same digest as sharing/sink-undeclared)"
+    },
+    {
+      "action": {
+        "verb": "Sink"
+      },
+      "contract": "urn:ikigai:contract:ledgerAppend:sink:b3:f7fe5e7ac07510a31e4433e34320eb463e85f2aee6d69983e50a26ffd2054a28",
+      "id": "ledgerAppend",
+      "name": "sharing/sink-undeclared"
     }
   ],
   "doors": [
