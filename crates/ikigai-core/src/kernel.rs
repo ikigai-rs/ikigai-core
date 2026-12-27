@@ -17876,8 +17876,8 @@ mod overlapping_miss_tests {
         let _first_gate = gate(&gates);
         let _second_gate = gate(&gates);
         let cap = Capability::root();
-        let mut first = Box::pin(kernel.issue(request("a"), &cap));
-        let mut second = Box::pin(kernel.issue(request("a"), &cap));
+        let mut first = std::pin::pin!(kernel.issue(request("a"), &cap));
+        let mut second = std::pin::pin!(kernel.issue(request("a"), &cap));
         pending(first.as_mut());
         pending(second.as_mut());
         let counts = kernel.cache.counts();
