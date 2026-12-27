@@ -168,7 +168,7 @@ fn a_wait_wakes_on_a_cut_and_answers_it() {
     let listener = create(&kernel, &root).unwrap();
     let request =
         Request::new(Verb::Source, iri(&listener)).with_arg("wait", ArgRef::Inline(b"30".to_vec()));
-    let mut wait = Box::pin(kernel.issue(request, &root));
+    let mut wait = std::pin::pin!(kernel.issue(request, &root));
     #[derive(Default)]
     struct WakeCount(AtomicUsize);
     impl futures::task::ArcWake for WakeCount {
@@ -613,7 +613,7 @@ fn parked_wait_survives_idle_reclamation() {
     let listener = create(&kernel, &root).unwrap();
     let request =
         Request::new(Verb::Source, iri(&listener)).with_arg("wait", ArgRef::Inline(b"60".to_vec()));
-    let mut wait = Box::pin(kernel.issue(request, &root));
+    let mut wait = std::pin::pin!(kernel.issue(request, &root));
     let waker = futures::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
     assert!(matches!(wait.as_mut().poll(&mut cx), Poll::Pending));
