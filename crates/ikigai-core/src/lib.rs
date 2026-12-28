@@ -178,7 +178,10 @@ pub use capability::{
     is_deny_scope, principal_scope, Capability, PrincipalError, MAX_PRINCIPAL_LEN,
     PRINCIPAL_SCOPE_PREFIX,
 };
-pub use check::{ProposedArgs, Violation, ViolationKind, ViolationPath, GIVEN_TWICE};
+pub use check::{
+    AcceptedBy, ProposedArgs, TransportArguments, Violation, ViolationKind, ViolationPath,
+    GIVEN_TWICE, UNDECLARED_LISTED,
+};
 pub use confine::Confine;
 pub use content::{ContentHasher, ContentId, ContentIdError};
 pub use content_store::{ContentHandle, ContentStore, MemoryContentStore};

@@ -1194,6 +1194,10 @@ pub struct Kernel {
     /// The content store `ArgRef::Content` resolves through (ledger #2240), when the host
     /// installed one ([`with_content_store`](Self::with_content_store)).
     content: Option<Arc<dyn crate::ContentStore>>,
+    /// The argument names the host's doors add, accepted on every endpoint the kernel
+    /// checks for undeclared arguments (ledger #5328):
+    /// [`with_transport_arguments`](Self::with_transport_arguments).
+    transport_arguments: Arc<crate::TransportArguments>,
     /// The spill facility `urn:stream:spill` writes through (ledger #2372), when the host
     /// installed one ([`with_spill`](Self::with_spill)).
     spill: Option<Arc<dyn crate::Spill>>,
@@ -1329,6 +1333,21 @@ pub(crate) struct Floor {
     /// verb of a description that declares none. Every non-`Meta` request it concerns is
     /// refused with the sentence ([`malformed`](Self::malformed)).
     malformed: Vec<(Option<Verb>, String, String)>,
+    /// Each declared verb whose action opted in to refusing undeclared arguments (ledger
+    /// #5328, [`ActionSpec::refuses_undeclared`](crate::ActionSpec::refuses_undeclared)),
+    /// with that action: what [`refusing`](Self::refusing) reads. Empty for nearly every
+    /// endpoint, so a verb that did not opt in costs one scan of an empty list.
+    refusing: Vec<(Verb, Arc<crate::ActionSpec>)>,
+}
+
+/// An argument's value as text, for the undeclared-argument rule's blank `content`
+/// (ledger #5328): an inline UTF-8 value, and `None` for anything else (a reference, a
+/// content id, bytes that are not text), which is never blank.
+pub(crate) fn arg_text(arg: &crate::arg::ArgRef) -> Option<&str> {
+    match arg {
+        crate::arg::ArgRef::Inline(bytes) => std::str::from_utf8(bytes).ok(),
+        _ => None,
+    }
 }
 
 /// The names of one verb's inputs read as a body, shared like [`Defaults`].
@@ -1485,6 +1504,10 @@ impl Endpoint for SettleReferences {
         self.inner.meta_failure()
     }
 
+    fn checks_arguments_remotely(&self) -> bool {
+        self.inner.checks_arguments_remotely()
+    }
+
     fn confinement(&self) -> Option<crate::topology::Topology> {
         self.inner.confinement()
     }
@@ -1620,6 +1643,11 @@ impl Floor {
             .iter()
             .map(|spec| (spec.verb, gated_of(&spec.inputs)))
             .collect();
+        let refusing: Vec<(Verb, Arc<crate::ActionSpec>)> = specs
+            .iter()
+            .filter(|spec| spec.refuses_undeclared)
+            .map(|spec| (spec.verb, Arc::new(spec.clone())))
+            .collect();
         let mut malformed: Vec<(Option<Verb>, String, String)> = Vec::new();
         let mut check = |verb: Option<Verb>, inputs: &[crate::ArgSpec]| {
             for input in inputs {
@@ -1695,6 +1723,28 @@ impl Floor {
             gated,
             every_gated,
             malformed,
+            refusing,
+        }
+    }
+
+    /// The action a request with `verb` is checked against for undeclared arguments
+    /// (ledger #5328), when that action opted in: the verb's own, `Source`'s for an
+    /// undeclared `Exists` (the floor's rule), and none for `Meta`, which the kernel
+    /// answers without entering the endpoint, or for any other undeclared verb.
+    fn refusing(&self, verb: Verb) -> Option<Arc<crate::ActionSpec>> {
+        if self.refusing.is_empty() || verb == Verb::Meta {
+            return None;
+        }
+        let row = |v: Verb| {
+            self.refusing
+                .iter()
+                .find(|(declared, _)| *declared == v)
+                .map(|(_, spec)| spec.clone())
+        };
+        let declares = |v: Verb| self.declared.iter().any(|(d, _)| *d == v);
+        match verb {
+            Verb::Exists if !declares(Verb::Exists) => row(Verb::Source),
+            _ => row(verb),
         }
     }
 
@@ -1987,6 +2037,10 @@ struct Admission {
     /// The input and the sentence of a declaration the kernel cannot honor for this
     /// request's verb ([`Floor::malformed`]): the request is refused with it.
     malformed: Option<(String, String)>,
+    /// The action this request's arguments are checked against, when it opted in to
+    /// refusing undeclared ones and this kernel checks the endpoint ([`Floor::refusing`],
+    /// [`Endpoint::checks_arguments_remotely`]).
+    refusing: Option<Arc<crate::ActionSpec>>,
     /// Whether the refusal (or, for a `Meta`, the description) must answer as a name
     /// bound nowhere: see [`Floor::conceals`].
     conceal: bool,
@@ -2189,6 +2243,9 @@ impl FloorMemo {
                 malformed: floor
                     .malformed(request.verb)
                     .map(|(input, sentence)| (input.to_string(), sentence.to_string())),
+                refusing: floor
+                    .refusing(request.verb)
+                    .filter(|_| !endpoint.checks_arguments_remotely()),
                 row,
                 shared,
                 declared: floor.declared_defaults(request.verb).cloned(),
@@ -2812,6 +2869,7 @@ impl Kernel {
             memory: crate::run::MemoryLimits::default(),
             streams: Arc::new(crate::stream::space()),
             content: None,
+            transport_arguments: Arc::new(crate::TransportArguments::default()),
             spill: None,
             spill_limits: crate::run::SpillLimits::default(),
             floors: FloorMemo::default(),
@@ -4256,6 +4314,33 @@ impl Kernel {
     pub fn with_stream_memory(mut self, base: u64, ceiling: u64) -> Self {
         self.memory = crate::run::MemoryLimits::new(base, ceiling);
         self
+    }
+
+    /// Register the argument names the host's doors add to the requests they issue
+    /// (builder, ledger #5328): a web door's `received` on every write, a stamped
+    /// `principal`. Call it once per door; each call adds to the registry. A registered
+    /// name is accepted on every endpoint whose action refuses undeclared arguments
+    /// ([`ActionSpec::refuses_undeclared`](crate::ActionSpec::refuses_undeclared)), is
+    /// still handed to the endpoint, and is reported by `urn:kernel:validate` as accepted,
+    /// naming its owner. No endpoint declares these.
+    ///
+    /// ```
+    /// use ikigai_core::{Kernel, EndpointSpace, TransportArguments, Verb};
+    /// use std::sync::Arc;
+    ///
+    /// let kernel = Kernel::new(Arc::new(EndpointSpace::new()))
+    ///     .with_transport_arguments(TransportArguments::new("web door").on_writes(["received"]));
+    /// assert_eq!(kernel.transport_arguments().owner("received", Verb::Sink), Some("web door"));
+    /// ```
+    pub fn with_transport_arguments(mut self, names: crate::TransportArguments) -> Self {
+        let merged = (*self.transport_arguments).clone().and(names);
+        self.transport_arguments = Arc::new(merged);
+        self
+    }
+
+    /// The argument names the host's doors add ([`with_transport_arguments`](Self::with_transport_arguments)).
+    pub fn transport_arguments(&self) -> &crate::TransportArguments {
+        &self.transport_arguments
     }
 
     /// Install the **content store** an [`ArgRef::Content`] argument resolves through
@@ -7240,6 +7325,7 @@ impl Kernel {
             lacking,
             lacking_input,
             malformed,
+            refusing,
             conceal,
             defaults,
             binding_defaults,
@@ -7365,6 +7451,29 @@ impl Kernel {
             let message =
                 self.denial_message(first, lacking_input.as_deref(), &request, capability, alias);
             return Err(Error::Denied(Denial::lacking(message, lacking)));
+        }
+        // ★ AN UNDECLARED ARGUMENT, for an action that opted in (ledger #5328,
+        // `docs/design/undeclared-arguments.md` section 1): refused AFTER the floor, so a
+        // caller without the authority still hears `Denied` first, and BEFORE the endpoint
+        // is entered and before any cache lookup, so nothing is written, nothing issued,
+        // and nothing stored (an `InvalidArgument` states no expiry). The prefill above
+        // adds only declared names, so every name refused is one the caller sent. The one
+        // rule is `ActionSpec::undeclared`, the one `urn:kernel:validate` reports.
+        if let Some(spec) = refusing {
+            let undeclared = spec.undeclared(
+                request
+                    .args
+                    .iter()
+                    .map(|(name, arg)| (name.as_str(), arg_text(arg))),
+                Some(&self.transport_arguments),
+            );
+            if !undeclared.is_empty() {
+                return Err(crate::check::undeclared_refusal(
+                    &spec,
+                    request.target.as_str(),
+                    &undeclared,
+                ));
+            }
         }
 
         // ★ A META THE ENDPOINT CANNOT ANSWER (ledger #4079): `Endpoint::meta_failure`. An
@@ -9479,7 +9588,13 @@ impl Kernel {
                 // The focus node is the contract checked, and resultPath joins to the
                 // catalog's input nodes, which every contract owns under its own IRI.
                 let action_iri = spec.contract_iri(&description.id);
-                let report = validation_report(&action_iri, &spec, proposed, capability);
+                let report = validation_report(
+                    &action_iri,
+                    &spec,
+                    proposed,
+                    capability,
+                    &self.transport_arguments,
+                );
                 Ok(Representation::new(
                     ReprType::new("text/turtle").with_param("charset", "utf-8"),
                     report.into_bytes(),
@@ -10265,6 +10380,7 @@ fn validation_report(
     spec: &crate::describe::ActionSpec,
     proposed: &str,
     capability: &Capability,
+    transport: &crate::TransportArguments,
 ) -> String {
     // Every character Turtle's short string forbids raw — CR and LF too, which a
     // message quoting caller input can carry (`args` splits on `&` and LF only).
@@ -10307,7 +10423,35 @@ fn validation_report(
             }
         }
     }
+    // A name the action does not declare that the kernel accepts anyway (ledger #5328): `as`,
+    // a blank `content` on a write, or a name a door registered. Not a violation: said in
+    // a comment naming who accepts it, so a client tells "declared" from "accepted because
+    // the door adds it". The rule is `ActionSpec::undeclared`, the one dispatch refuses by.
+    let undeclared: Vec<&str> = spec.undeclared(given.pairs().map(|(n, v)| (n, Some(v))), None);
+    let refused = spec.undeclared(given.pairs().map(|(n, v)| (n, Some(v))), Some(transport));
+    let mut accepted: Vec<String> = Vec::new();
+    for name in undeclared.iter().filter(|name| !refused.contains(name)) {
+        let value = given.get(name);
+        let who = match transport.accepted_by(name, value, spec.verb) {
+            Some(crate::AcceptedBy::Transport(owner)) => {
+                format!("the transport `{owner}` adds it")
+            }
+            _ => "the core accepts it on this verb".to_string(),
+        };
+        accepted.push(format!(
+            "`{name}` is accepted though this action does not declare it: {who}"
+        ));
+    }
+    let unknown_message =
+        |name: &str| format!("unknown argument `{name}` — not in this action's contract");
     for violation in spec.check(&given) {
+        if violation.kind == crate::ViolationKind::Unknown
+            && undeclared
+                .iter()
+                .any(|name| !refused.contains(name) && violation.message == unknown_message(name))
+        {
+            continue;
+        }
         violations.push((
             violation.message.clone(),
             violation.path.as_ref().map(|p| p.node_iri(action_iri)),
@@ -10316,13 +10460,23 @@ fn validation_report(
     }
 
     let mut ttl = String::from("@prefix sh: <http://www.w3.org/ns/shacl#> .\n\n");
+    let comments: String = accepted
+        .iter()
+        .map(|note| {
+            format!(
+                " ;\n    <http://www.w3.org/2000/01/rdf-schema#comment> \"{}\"",
+                escape(note)
+            )
+        })
+        .collect();
     if violations.is_empty() {
-        ttl.push_str(
-            "<urn:ikigai:validation:report> a sh:ValidationReport ;\n    sh:conforms true .\n",
-        );
+        ttl.push_str(&format!(
+            "<urn:ikigai:validation:report> a sh:ValidationReport ;\n    sh:conforms true{comments} .\n",
+        ));
         return ttl;
     }
     ttl.push_str("<urn:ikigai:validation:report> a sh:ValidationReport ;\n    sh:conforms false");
+    ttl.push_str(&comments);
     for (message, path, component) in &violations {
         // Both the focus node and the result path carry an endpoint id (and the path an
         // argument name) that nothing validated — encode, never interpolate raw.
@@ -10491,6 +10645,10 @@ impl Endpoint for Revalidate {
 
     fn meta_failure(&self) -> Option<Error> {
         self.inner.meta_failure()
+    }
+
+    fn checks_arguments_remotely(&self) -> bool {
+        self.inner.checks_arguments_remotely()
     }
 }
 
@@ -10825,6 +10983,10 @@ impl Issuer for Kernel {
         self.content_store(id)?
             .get_for(id, capability)
             .ok_or_else(|| content_not_held(id))
+    }
+
+    fn transport_arguments(&self) -> Option<&crate::TransportArguments> {
+        Some(&self.transport_arguments)
     }
 
     fn spill(&self, capability: &Capability) -> Result<(Arc<dyn crate::Spill>, u64)> {
@@ -17741,6 +17903,9 @@ mod tests {
             fn meta_failure(&self) -> Option<Error> {
                 Some(Error::Unavailable("down".into()))
             }
+            fn checks_arguments_remotely(&self) -> bool {
+                true
+            }
         }
         let inner: Arc<dyn Endpoint> = Arc::new(Down);
         let projected = crate::forward::Projected {
@@ -17766,6 +17931,12 @@ mod tests {
                 matches!(wrapper.meta_failure(), Some(Error::Unavailable(_))),
                 "{kind} hides the inner endpoint's Meta failure"
             );
+            // And `Endpoint::checks_arguments_remotely` (ledger #5328): a wrapped mount is
+            // still checked by its peer, never by this kernel against a stale copy.
+            assert!(
+                wrapper.checks_arguments_remotely(),
+                "{kind} hides that the inner endpoint's arguments are checked remotely"
+            );
         }
         // And over an endpoint that can describe itself, each answers `None`.
         let fine: Arc<dyn Endpoint> = Arc::new(crate::builtins::echo());
@@ -17775,6 +17946,12 @@ mod tests {
         }
         .meta_failure()
         .is_none());
+        let fine: Arc<dyn Endpoint> = Arc::new(crate::builtins::echo());
+        assert!(!SettleReferences {
+            inner: fine,
+            pending: Vec::new()
+        }
+        .checks_arguments_remotely());
     }
 }
 

@@ -623,6 +623,10 @@
     },
     "refTemplate": "ik:refTemplate",
     "refusal": "ik:refusal",
+    "refusesUndeclared": {
+      "@id": "ik:refusesUndeclared",
+      "@type": "xsd:boolean"
+    },
     "replacesCallerCapability": {
       "@id": "ik:replacesCallerCapability",
       "@type": "xsd:boolean"

@@ -281,6 +281,7 @@ of `Invocation`, the only handle an endpoint gets from the kernel during a run:
 | `select_transreptor`, `select_transreptor_with`, `select_action` | marks reaching out | they read the chain's spaces |
 | `depth`, `retry_budget`, `memory_budget`, `requests_remaining`, `not_after`, `time_left`, `time_left_checked`, `issue_context`, `attachments_reopenable`, `collect` | not chain context | the run's nesting, budgets, deadline and attachments, in neither key: the trust the cache already places in a cacheable answer |
 | `operational_now` | not chain context | the kernel's clock, documented not to affect cacheability (a time-bucketed answer states `cacheable_until`) |
+| `transport_arguments` | not chain context | the kernel's registry of door names (ledger #5328), fixed when the kernel is built: one value for every run of that kernel |
 | `stale` | never set on a leaf run | an offer turns the request back into an ordinary one |
 | `depends_on`, `failure_expires_at`, `failure_expires_in`, `nothing_written` | not reads | recorded on the entry; failures and writes are never leaf answers |
 | `trace_span`, `trace_note`, `record_subtree` | not chain context | observability only |

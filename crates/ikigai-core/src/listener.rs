@@ -448,28 +448,39 @@ impl Kernel {
             None if op == "listener" => None,
             None => return Err(Error::Unresolved(request.target.clone())),
         };
-        let allowed: &[&str] = match (id, request.verb) {
-            (None, Verb::Sink) => &["exact", "prefix", "content", "as"],
-            (None, Verb::Source) => &["as"],
-            (Some(_), Verb::Source) => &["wait", "as"],
-            (Some(_), Verb::Delete) => &["content", "as"],
-            (_, verb) => {
-                return Err(Error::Unsupported {
-                    verb: Some(verb),
-                    detail: format!("{} does not answer this verb", request.target),
-                });
-            }
-        };
+        // The listener's arguments are its declared contract (ledger #5328): the one rule
+        // `ActionSpec::undeclared` refuses what the action does not take, with the
+        // kernel's sentence, where a hand-written allow-list per verb used to.
+        let spec = crate::kernel_ops::description(op)
+            .and_then(|description| {
+                description
+                    .action_specs()
+                    .into_iter()
+                    .find(|spec| spec.verb == request.verb && request.verb != Verb::Meta)
+            })
+            .ok_or_else(|| Error::Unsupported {
+                verb: Some(request.verb),
+                detail: format!("{} does not answer this verb", request.target),
+            })?;
+        let undeclared = spec.undeclared(
+            request
+                .args
+                .iter()
+                .map(|(name, arg)| (name.as_str(), crate::kernel::arg_text(arg))),
+            Some(self.transport_arguments()),
+        );
+        if !undeclared.is_empty() {
+            return Err(crate::check::undeclared_refusal(
+                &spec,
+                request.target.as_str(),
+                &undeclared,
+            ));
+        }
         for (name, value) in &request.args {
-            if !allowed.contains(&name.as_str()) {
-                return Err(Error::InvalidArgument {
-                    name: name.clone(),
-                    detail: format!(
-                        "`{name}` is not accepted by {} on {}",
-                        crate::contract::verb_segment(request.verb),
-                        request.target
-                    ),
-                });
+            if !spec.inputs.iter().any(|input| input.name == *name) {
+                // Accepted without being declared (`as`, a blank `content`, a registered
+                // transport name): not the listener's to read.
+                continue;
             }
             let ArgRef::Inline(bytes) = value else {
                 return Err(Error::InvalidArgument {

@@ -2482,6 +2482,49 @@
       "action": {
         "verb": "Sink"
       }
+    },
+    {
+      "name": "undeclared/not-set",
+      "id": "ledgerItem",
+      "action": {
+        "verb": "Sink",
+        "inputs": [
+          {
+            "name": "content",
+            "required": true,
+            "source": "argument",
+            "summary": "the new text"
+          },
+          {
+            "name": "if_digest",
+            "required": false,
+            "source": "argument",
+            "summary": "the digest the write expects"
+          }
+        ]
+      }
+    },
+    {
+      "name": "undeclared/refused",
+      "id": "ledgerItem",
+      "action": {
+        "verb": "Sink",
+        "inputs": [
+          {
+            "name": "content",
+            "required": true,
+            "source": "argument",
+            "summary": "the new text"
+          },
+          {
+            "name": "if_digest",
+            "required": false,
+            "source": "argument",
+            "summary": "the digest the write expects"
+          }
+        ],
+        "undeclared": "refused"
+      }
     }
   ],
   "patterns": [
