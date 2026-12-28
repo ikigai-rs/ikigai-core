@@ -23,8 +23,12 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   `DeclarationError` in `declare.rs`, `TemplateError` in `grammar.rs`, `CacheConfigError`,
   `ContentIdError`, `PrincipalError`, `DynamicRefusal`, and `IdempotencyKeyError` and
   `ReplayDecodeError` in `idempotency.rs`).
-- **Listener refusals**: `src/listener.rs` names undeclared arguments, values that must be
-  inline, nonblank bodies, unsupported faces, and the bounds on listener requests. When a
+- **Undeclared-argument refusals** (ledger #5328): `undeclared_refusal` in `src/check.rs`, one
+  sentence for an action that refuses undeclared arguments and for the listener, naming every
+  undeclared argument, saying nothing was run, listing at most 12 names the action takes, and
+  giving the next step. `urn:kernel:validate` adds an `rdfs:comment` for each name it accepts
+  without a declaration, naming who accepts it.
+- **Listener refusals**: `src/listener.rs` names values that must be inline, nonblank bodies, unsupported faces, and the bounds on listener requests. When a
   run deadline ends a waiting drain, the message is `timeout: the listener run's deadline passed`;
   an ordinary elapsed wait with no cuts answers `cuts 0` instead.
 - **Validation messages**: each `Violation` of `urn:kernel:validate` (`src/check.rs`) carries a
