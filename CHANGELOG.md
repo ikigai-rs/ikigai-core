@@ -15,7 +15,19 @@
   `content` on `Sink` and `Delete`, and a host's registered transport names. A non-blank `content`
   the action does not declare is refused. Actions that do not opt in behave as before.
 - **`ActionSpec::undeclared`**, the one rule: `ActionSpec::check` reports it as `Unknown`,
-  `urn:kernel:validate` renders it, and dispatch refuses by it.
+  `urn:kernel:validate` renders it, and dispatch refuses by it. Linear in the names given: each
+  is looked up in a set (and the declared inputs in one when there are more than 16), so 60,000
+  undeclared names are refused in about as long as main takes to ignore them, not 2 seconds.
+  **`ActionSpec::undeclared_on(verb, ...)`** judges a request whose verb differs from the
+  action's: an `Exists` on an endpoint that declares only `Source` is judged by `Source`'s inputs
+  but accepts the names registered for `Exists`, and the refusal says "Exists on ...".
+- **The refusal's sentence is bounded and safe to print**: it lists at most 12 undeclared names,
+  then "and N more", as it does for the names the action takes, and shows a control character in
+  a name escaped (`\u{1b}`, `\n`); the error's `name` field stays exact.
+- **`urn:kernel:validate` with `verb=exists`** on an endpoint that declares only `Source` now
+  reports against `Source`'s contract, as dispatch judges it, instead of answering "declares no
+  Exists action". It tells an accepted name from a refused one by name, not by comparing the
+  violation's message text.
 - **`TransportArguments` and `Kernel::with_transport_arguments`**: the names a host's doors add
   (`TransportArguments::new(owner).on_writes([...])`, `.on_every_verb([...])`), registered once
   per kernel. A registered name is accepted and still handed to the endpoint.

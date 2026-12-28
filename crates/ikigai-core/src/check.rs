@@ -159,18 +159,45 @@ impl TransportArguments {
 /// more": a large contract does not make the sentence a paragraph.
 pub const UNDECLARED_LISTED: usize = 12;
 
-/// The kernel's refusal of `undeclared`, the names an action with `verb` on `target` does
-/// not accept (ledger #5328): one [`InvalidArgument`](crate::Error::InvalidArgument),
-/// named for the first, whose detail names all of them and what the action takes.
+/// The kernel's refusal of `undeclared`, the names a request with `verb` on `target` gave
+/// that `spec` does not accept (ledger #5328): one
+/// [`InvalidArgument`](crate::Error::InvalidArgument), named for the first exactly as
+/// given, whose detail names at most [`UNDECLARED_LISTED`] of them, then "and N more", and
+/// what the action takes. `verb` is the request's, which differs from `spec.verb` for an
+/// `Exists` judged by `Source`'s inputs. A control character in a name is shown escaped
+/// (`\u{1b}`, `\n`), so a name cannot color or split the line a person reads.
 pub(crate) fn undeclared_refusal(
     spec: &ActionSpec,
+    verb: Verb,
     target: &str,
     undeclared: &[&str],
 ) -> crate::Error {
-    fn either(names: &[&str]) -> String {
-        let quoted: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+    fn shown(name: &str) -> String {
+        let mut out = String::with_capacity(name.len() + 2);
+        out.push('`');
+        for c in name.chars() {
+            if c.is_control() {
+                out.extend(c.escape_default());
+            } else {
+                out.push(c);
+            }
+        }
+        out.push('`');
+        out
+    }
+    fn listed(names: &[&str], last_joiner: &str) -> String {
+        let more = names.len().saturating_sub(UNDECLARED_LISTED);
+        let quoted: Vec<String> = names[..names.len().min(UNDECLARED_LISTED)]
+            .iter()
+            .map(|n| shown(n))
+            .collect();
+        if more > 0 {
+            return format!("{}, and {more} more", quoted.join(", "));
+        }
         match quoted.split_last() {
-            Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+            Some((last, rest)) if !rest.is_empty() => {
+                format!("{}{last_joiner}{last}", rest.join(", "))
+            }
             _ => quoted.concat(),
         }
     }
@@ -178,12 +205,7 @@ pub(crate) fn undeclared_refusal(
     takes.dedup();
     let takes = match takes.len() {
         0 => "It takes no arguments".to_string(),
-        n if n > UNDECLARED_LISTED => format!(
-            "It takes {}, and {} more",
-            quoted(&takes[..UNDECLARED_LISTED]),
-            n - UNDECLARED_LISTED
-        ),
-        _ => format!("It takes {}", quoted(&takes)),
+        _ => format!("It takes {}", listed(&takes, ", ")),
     };
     crate::Error::InvalidArgument {
         name: undeclared
@@ -192,8 +214,8 @@ pub(crate) fn undeclared_refusal(
         detail: format!(
             "{verb} on {target} does not take {names}, so nothing was run. {takes}; check the \
              spelling, or describe the resource to see what it accepts.",
-            verb = verb_word(spec.verb),
-            names = either(undeclared),
+            verb = verb_word(verb),
+            names = listed(undeclared, " or "),
         ),
     }
 }
@@ -486,6 +508,16 @@ pub(crate) fn given(value: Option<&str>) -> bool {
     value.is_some_and(|v| !v.trim().is_empty())
 }
 
+/// The [`Unknown`](ViolationKind::Unknown) violation for `name`, which [`ActionSpec::check`]
+/// and `urn:kernel:validate` both report.
+pub(crate) fn unknown_violation(name: &str) -> Violation {
+    Violation::new(
+        ViolationKind::Unknown,
+        None,
+        format!("unknown argument `{name}` — not in this action's contract"),
+    )
+}
+
 fn quoted(names: &[&str]) -> String {
     names
         .iter()
@@ -589,6 +621,18 @@ impl ActionSpec {
     /// );
     /// ```
     pub fn check(&self, proposed: &ProposedArgs) -> Vec<Violation> {
+        let mut violations = self.check_declared(proposed);
+        for name in self.undeclared(proposed.pairs().map(|(n, v)| (n, Some(v))), None) {
+            violations.push(unknown_violation(name));
+        }
+        violations
+    }
+
+    /// Every violation [`check`](Self::check) reports except the
+    /// [`Unknown`](ViolationKind::Unknown) names, which a caller that knows the kernel's
+    /// side of the rule (`urn:kernel:validate`) works out by name with
+    /// [`undeclared_on`](Self::undeclared_on).
+    pub(crate) fn check_declared(&self, proposed: &ProposedArgs) -> Vec<Violation> {
         let mut violations = Vec::new();
         let (effective, repeated) = self.joined(proposed);
         // An envelope's fields are checked when the caller proposes them, and only its
@@ -696,13 +740,6 @@ impl ActionSpec {
                 .iter()
                 .filter_map(|g| check_group(g, &effective)),
         );
-        for name in self.undeclared(proposed.pairs().map(|(n, v)| (n, Some(v))), None) {
-            violations.push(Violation::new(
-                ViolationKind::Unknown,
-                None,
-                format!("unknown argument `{name}` — not in this action's contract"),
-            ));
-        }
         violations
     }
 
@@ -740,19 +777,55 @@ impl ActionSpec {
         proposed: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
         transport: Option<&TransportArguments>,
     ) -> Vec<&'a str> {
+        self.undeclared_on(self.verb, proposed, transport)
+    }
+
+    /// [`undeclared`](Self::undeclared) for a request whose verb is `verb` rather than this
+    /// action's own: an `Exists` on an endpoint that declares only `Source` is judged by
+    /// `Source`'s inputs (the floor's rule), but the names the core and the host's doors
+    /// add are those of `Exists` (ledger #5328).
+    ///
+    /// Linear in the number of names given: each is looked up in a set, never by a scan of
+    /// the names already refused, and of the declared inputs only when there are few.
+    ///
+    /// ```
+    /// use ikigai_core::{ActionSpec, ArgSpec, TransportArguments, Verb};
+    ///
+    /// let read = ActionSpec::new(Verb::Source).input(ArgSpec::new("q").optional());
+    /// let doors = TransportArguments::new("probe").on_verbs([Verb::Exists], ["probe"]);
+    /// assert!(read.undeclared_on(Verb::Exists, [("probe", Some("1"))], Some(&doors)).is_empty());
+    /// assert_eq!(read.undeclared_on(Verb::Source, [("probe", Some("1"))], Some(&doors)), ["probe"]);
+    /// ```
+    pub fn undeclared_on<'a>(
+        &self,
+        verb: Verb,
+        proposed: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+        transport: Option<&TransportArguments>,
+    ) -> Vec<&'a str> {
+        /// Above this many inputs, declared names are looked up in a set built once.
+        const SCANNED: usize = 16;
         let mut unknown: Vec<&'a str> = Vec::new();
         if matches!(self.arguments, Arguments::Open(_)) {
             return unknown;
         }
+        let declared_set: Option<std::collections::HashSet<&str>> = (self.inputs.len() > SCANNED)
+            .then(|| self.inputs.iter().map(|i| i.name.as_str()).collect());
+        let declared = |name: &str| match &declared_set {
+            Some(set) => set.contains(name),
+            None => self.inputs.iter().any(|i| i.name == name),
+        };
+        // Beside the list, so "each once, in the order given" costs one lookup per name.
+        let mut seen: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
         for (name, value) in proposed {
-            if self.inputs.iter().any(|i| i.name == name) || unknown.contains(&name) {
+            if declared(name) || seen.contains(name) {
                 continue;
             }
             if let Some(transport) = transport {
-                if transport.accepts(name, value, self.verb) {
+                if transport.accepts(name, value, verb) {
                     continue;
                 }
             }
+            seen.insert(name);
             unknown.push(name);
         }
         unknown

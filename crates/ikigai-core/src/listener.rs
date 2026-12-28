@@ -472,6 +472,7 @@ impl Kernel {
         if !undeclared.is_empty() {
             return Err(crate::check::undeclared_refusal(
                 &spec,
+                request.verb,
                 request.target.as_str(),
                 &undeclared,
             ));

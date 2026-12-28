@@ -7460,7 +7460,11 @@ impl Kernel {
         // adds only declared names, so every name refused is one the caller sent. The one
         // rule is `ActionSpec::undeclared`, the one `urn:kernel:validate` reports.
         if let Some(spec) = refusing {
-            let undeclared = spec.undeclared(
+            // Judged by the row's inputs (`Source`'s for an undeclared `Exists`), but
+            // with the REQUEST's verb: the names the doors add on it, and the word the
+            // sentence says.
+            let undeclared = spec.undeclared_on(
+                request.verb,
                 request
                     .args
                     .iter()
@@ -7470,6 +7474,7 @@ impl Kernel {
             if !undeclared.is_empty() {
                 return Err(crate::check::undeclared_refusal(
                     &spec,
+                    request.verb,
                     request.target.as_str(),
                     &undeclared,
                 ));
@@ -9574,11 +9579,17 @@ impl Kernel {
                         ))
                     }
                 };
-                let Some(spec) = description
-                    .action_specs()
-                    .into_iter()
-                    .find(|a| a.verb == verb)
-                else {
+                // An `Exists` the description does not declare is judged by `Source`'s
+                // contract, as dispatch judges it (`Floor::refusing`, ledger #5328), so the
+                // pre-flight and the call agree; the request's verb still decides which
+                // names the core and the doors add.
+                let specs = description.action_specs();
+                let declared = |v: Verb| specs.iter().find(|a| a.verb == v).cloned();
+                let found = match verb {
+                    Verb::Exists => declared(Verb::Exists).or_else(|| declared(Verb::Source)),
+                    _ => declared(verb),
+                };
+                let Some(spec) = found else {
                     return Err(Error::Endpoint(format!(
                         "validate: `{}` declares no {verb:?} action",
                         description.id
@@ -9591,6 +9602,7 @@ impl Kernel {
                 let report = validation_report(
                     &action_iri,
                     &spec,
+                    verb,
                     proposed,
                     capability,
                     &self.transport_arguments,
@@ -10378,6 +10390,7 @@ pub(crate) fn parse_verb(name: &str) -> Result<Verb> {
 fn validation_report(
     action_iri: &str,
     spec: &crate::describe::ActionSpec,
+    verb: Verb,
     proposed: &str,
     capability: &Capability,
     transport: &crate::TransportArguments,
@@ -10423,16 +10436,32 @@ fn validation_report(
             }
         }
     }
-    // A name the action does not declare that the kernel accepts anyway (ledger #5328): `as`,
-    // a blank `content` on a write, or a name a door registered. Not a violation: said in
-    // a comment naming who accepts it, so a client tells "declared" from "accepted because
-    // the door adds it". The rule is `ActionSpec::undeclared`, the one dispatch refuses by.
-    let undeclared: Vec<&str> = spec.undeclared(given.pairs().map(|(n, v)| (n, Some(v))), None);
-    let refused = spec.undeclared(given.pairs().map(|(n, v)| (n, Some(v))), Some(transport));
+    for violation in spec.check_declared(&given) {
+        violations.push((
+            violation.message.clone(),
+            violation.path.as_ref().map(|p| p.node_iri(action_iri)),
+            Some(violation.kind.component()),
+        ));
+    }
+    // The names the action does not declare (ledger #5328), decided BY NAME with the one
+    // rule dispatch refuses by, `ActionSpec::undeclared_on`, for the request's verb: each
+    // the kernel refuses is an `Unknown` violation, and each it accepts anyway (`as`, a
+    // blank `content` on a write, a name a door registered) is not a violation but a
+    // comment naming who accepts it, so a client tells "declared" from "accepted because
+    // the door adds it".
+    let pairs = || given.pairs().map(|(n, v)| (n, Some(v)));
+    let refused: std::collections::HashSet<&str> = spec
+        .undeclared_on(verb, pairs(), Some(transport))
+        .into_iter()
+        .collect();
     let mut accepted: Vec<String> = Vec::new();
-    for name in undeclared.iter().filter(|name| !refused.contains(name)) {
-        let value = given.get(name);
-        let who = match transport.accepted_by(name, value, spec.verb) {
+    for name in spec.undeclared_on(verb, pairs(), None) {
+        if refused.contains(name) {
+            let violation = crate::check::unknown_violation(name);
+            violations.push((violation.message, None, Some(violation.kind.component())));
+            continue;
+        }
+        let who = match transport.accepted_by(name, given.get(name), verb) {
             Some(crate::AcceptedBy::Transport(owner)) => {
                 format!("the transport `{owner}` adds it")
             }
@@ -10440,22 +10469,6 @@ fn validation_report(
         };
         accepted.push(format!(
             "`{name}` is accepted though this action does not declare it: {who}"
-        ));
-    }
-    let unknown_message =
-        |name: &str| format!("unknown argument `{name}` — not in this action's contract");
-    for violation in spec.check(&given) {
-        if violation.kind == crate::ViolationKind::Unknown
-            && undeclared
-                .iter()
-                .any(|name| !refused.contains(name) && violation.message == unknown_message(name))
-        {
-            continue;
-        }
-        violations.push((
-            violation.message.clone(),
-            violation.path.as_ref().map(|p| p.node_iri(action_iri)),
-            Some(violation.kind.component()),
         ));
     }
 

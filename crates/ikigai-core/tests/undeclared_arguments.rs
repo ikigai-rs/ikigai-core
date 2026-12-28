@@ -512,3 +512,133 @@ fn the_listener_refuses_by_its_declared_contract() {
         .filter(|a| a.verb != Verb::Meta)
         .all(|a| a.refuses_undeclared));
 }
+
+// ------------------------------------------------------------- rework of PR 473
+
+/// A Sink request with `n` undeclared names, `content` first.
+fn many_undeclared(n: usize) -> Request {
+    (0..n).fold(
+        Request::new(Verb::Sink, iri(ITEM)).with_arg("content", inline("new")),
+        |r, i| r.with_arg(format!("x{i:06}"), inline("1")),
+    )
+}
+
+#[test]
+fn sixty_thousand_undeclared_names_are_refused_in_one_short_sentence() {
+    let recorder = Recorder::new(item(vec![guarded_sink().refuses_undeclared()]));
+    let (name, detail) = invalid(block_on(
+        kernel_of(&recorder).issue(many_undeclared(60_000), &Capability::root()),
+    ));
+    assert_eq!(name, "x000000");
+    assert!(detail.len() < 2_000, "{} bytes: {detail}", detail.len());
+    assert!(
+        detail.starts_with(
+            "Sink on urn:test:item does not take `x000000`, `x000001`, `x000002`, `x000003`, \
+             `x000004`, `x000005`, `x000006`, `x000007`, `x000008`, `x000009`, `x000010`, \
+             `x000011`, and 59988 more, so nothing was run."
+        ),
+        "{detail}"
+    );
+    assert_eq!(recorder.entered(), 0);
+}
+
+#[test]
+fn refusing_undeclared_names_is_not_quadratic() {
+    let recorder = Recorder::new(item(vec![guarded_sink().refuses_undeclared()]));
+    let kernel = kernel_of(&recorder);
+    // The fastest of a few runs each, so a busy machine does not fail it: linear is a ratio
+    // near 10, quadratic near 100.
+    let fastest = |n: usize| {
+        (0..3)
+            .map(|_| {
+                let request = many_undeclared(n);
+                let started = std::time::Instant::now();
+                let _ = invalid(block_on(kernel.issue(request, &Capability::root())));
+                started.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let small = fastest(10_000);
+    let large = fastest(100_000);
+    let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
+    assert!(
+        ratio < 40.0,
+        "10,000 names took {small:?}, 100,000 took {large:?}: {ratio:.1}x"
+    );
+}
+
+#[test]
+fn an_undeclared_exists_is_described_and_accepted_as_an_exists() {
+    let read = ActionSpec::new(Verb::Source)
+        .input(ArgSpec::new("at").optional())
+        .refuses_undeclared();
+    let recorder = Recorder::new(item(vec![read]));
+    let kernel = kernel_of(&recorder).with_transport_arguments(
+        TransportArguments::new("prober").on_verbs([Verb::Exists], ["probe"]),
+    );
+    let exists = |name: &str| Request::new(Verb::Exists, iri(ITEM)).with_arg(name, inline("1"));
+    // The sentence names the request's verb.
+    let (_, detail) = invalid(block_on(kernel.issue(exists("a_t"), &Capability::root())));
+    assert!(
+        detail.starts_with("Exists on urn:test:item does not take `a_t`"),
+        "{detail}"
+    );
+    assert!(detail.contains("It takes `at`;"), "{detail}");
+    // A name registered for Exists is accepted on Exists, and still not on Source.
+    let _ = block_on(kernel.issue(exists("probe"), &Capability::root()));
+    assert_eq!(
+        recorder.entered(),
+        1,
+        "a registered Exists name was refused"
+    );
+    let source = Request::new(Verb::Source, iri(ITEM)).with_arg("probe", inline("1"));
+    let (name, detail) = invalid(block_on(kernel.issue(source, &Capability::root())));
+    assert_eq!(name, "probe");
+    assert!(detail.starts_with("Source on urn:test:item"), "{detail}");
+    assert_eq!(recorder.entered(), 1);
+}
+
+#[test]
+fn validate_with_exists_agrees_with_dispatch() {
+    let read = ActionSpec::new(Verb::Source)
+        .input(ArgSpec::new("at").optional())
+        .refuses_undeclared();
+    let recorder = Recorder::new(item(vec![read]));
+    let kernel = kernel_of(&recorder).with_transport_arguments(
+        TransportArguments::new("prober").on_verbs([Verb::Exists], ["probe"]),
+    );
+    // Accepted by dispatch: conforms, and says who accepts `probe`.
+    let report = validate(&kernel, "exists", "at=1&probe=1");
+    assert!(report.contains("sh:conforms true"), "{report}");
+    assert!(
+        report.contains("`probe` is accepted though this action does not declare it: the transport `prober` adds it"),
+        "{report}"
+    );
+    // Refused by dispatch: does not conform, naming the typo.
+    let report = validate(&kernel, "exists", "a_t=1");
+    assert!(report.contains("sh:conforms false"), "{report}");
+    assert!(report.contains("unknown argument `a_t`"), "{report}");
+    // And on Source, `probe` is a name nobody adds.
+    let report = validate(&kernel, "source", "probe=1");
+    assert!(report.contains("unknown argument `probe`"), "{report}");
+}
+
+#[test]
+fn a_control_character_in_a_name_is_shown_escaped() {
+    let recorder = Recorder::new(item(vec![guarded_sink().refuses_undeclared()]));
+    let typo = "a\u{1b}[31m\nInjected line";
+    let (name, detail) = invalid(block_on(kernel_of(&recorder).issue(
+        sink(&[("content", "new"), (typo, "1")]),
+        &Capability::root(),
+    )));
+    assert_eq!(name, typo, "the name field is the name as given");
+    assert!(
+        !detail.chars().any(char::is_control),
+        "a control character reached the detail: {detail:?}"
+    );
+    assert!(
+        detail.contains("does not take `a\\u{1b}[31m\\nInjected line`"),
+        "{detail}"
+    );
+}
