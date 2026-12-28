@@ -17,6 +17,218 @@ use std::fmt;
 
 use crate::describe::{ActionSpec, ArgSpec, Arguments, GroupKind, InputGroup, InputSource};
 use crate::request::Request;
+use crate::verb::Verb;
+
+/// Who accepts a name an action does not declare, when the kernel checks it (ledger
+/// #5328): the core itself (`as`, a blank `content` on a write), or a transport the host
+/// registered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AcceptedBy<'a> {
+    /// The core: `as`, the face selector, on every verb, and a blank `content` on `Sink`
+    /// and `Delete`, which a door sends on every write.
+    Core,
+    /// A transport the host registered with
+    /// [`Kernel::with_transport_arguments`](crate::Kernel::with_transport_arguments), by
+    /// its owner's name.
+    Transport(&'a str),
+}
+
+/// The argument names a host's doors add to requests they issue, which no endpoint
+/// declares (ledger #5328, `docs/design/undeclared-arguments.md` section 2): a web door's
+/// `received` and `client` on every write, a door's stamped `principal`. Registered once
+/// per kernel with [`Kernel::with_transport_arguments`](crate::Kernel::with_transport_arguments),
+/// never per endpoint, and accepted on every endpoint the kernel checks. A registered
+/// name is accepted, never removed: the endpoint is still handed it.
+///
+/// Each name is registered with its owner (the door that adds it, for
+/// `urn:kernel:validate`'s report) and the verbs it is added on.
+///
+/// ```
+/// use ikigai_core::{AcceptedBy, TransportArguments, Verb};
+///
+/// let doors = TransportArguments::new("ikigai-web")
+///     .on_writes(["content-type", "received", "client", "principal"])
+///     .and(TransportArguments::new("ikigai-resolve").on_every_verb(["principal"]));
+/// assert_eq!(doors.owner("received", Verb::Sink), Some("ikigai-web"));
+/// assert_eq!(doors.owner("received", Verb::Source), None);
+/// assert_eq!(doors.owner("principal", Verb::Source), Some("ikigai-resolve"));
+/// assert_eq!(doors.accepted_by("as", Some("text/html"), Verb::Source), Some(AcceptedBy::Core));
+/// assert_eq!(doors.accepted_by("content", Some("body"), Verb::Sink), None);
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TransportArguments {
+    owner: String,
+    /// `(name, owner, verbs)`; `None` is every verb.
+    names: Vec<(String, String, Option<Vec<Verb>>)>,
+}
+
+impl TransportArguments {
+    /// An empty registration for the door named `owner`, the name `urn:kernel:validate`
+    /// reports a name it registers under.
+    pub fn new(owner: impl Into<String>) -> Self {
+        TransportArguments {
+            owner: owner.into(),
+            names: Vec::new(),
+        }
+    }
+
+    fn add(
+        mut self,
+        names: impl IntoIterator<Item = impl Into<String>>,
+        verbs: Option<Vec<Verb>>,
+    ) -> Self {
+        for name in names {
+            self.names
+                .push((name.into(), self.owner.clone(), verbs.clone()));
+        }
+        self
+    }
+
+    /// Names this door adds on every verb (builder).
+    pub fn on_every_verb(self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.add(names, None)
+    }
+
+    /// Names this door adds on the mutating verbs, `Sink` and `Delete` (builder).
+    pub fn on_writes(self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.add(names, Some(vec![Verb::Sink, Verb::Delete]))
+    }
+
+    /// Names this door adds on the given verbs (builder).
+    pub fn on_verbs(
+        self,
+        verbs: impl IntoIterator<Item = Verb>,
+        names: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let verbs: Vec<Verb> = verbs.into_iter().collect();
+        self.add(names, Some(verbs))
+    }
+
+    /// This registry with every name `other` registers added, each under its own owner.
+    pub fn and(mut self, other: TransportArguments) -> Self {
+        self.names.extend(other.names);
+        self
+    }
+
+    /// Whether no name is registered.
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// Every registered name, with its owner, in registration order; a name two doors
+    /// register is listed once per registration.
+    pub fn names(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.names
+            .iter()
+            .map(|(name, owner, _)| (name.as_str(), owner.as_str()))
+    }
+
+    /// The owner that registered `name` for `verb`, the first when several did.
+    pub fn owner(&self, name: &str, verb: Verb) -> Option<&str> {
+        self.names
+            .iter()
+            .find(|(n, _, verbs)| n == name && verbs.as_ref().is_none_or(|v| v.contains(&verb)))
+            .map(|(_, owner, _)| owner.as_str())
+    }
+
+    /// Who accepts `name` given with `value` (`None` for a value that is not inline text)
+    /// on `verb` when an action does not declare it: the core, a registered transport, or
+    /// nobody.
+    pub fn accepted_by(
+        &self,
+        name: &str,
+        value: Option<&str>,
+        verb: Verb,
+    ) -> Option<AcceptedBy<'_>> {
+        let blank_content = name == "content"
+            && matches!(verb, Verb::Sink | Verb::Delete)
+            && value.is_some_and(|v| !given(Some(v)));
+        if name == "as" || blank_content {
+            return Some(AcceptedBy::Core);
+        }
+        self.owner(name, verb).map(AcceptedBy::Transport)
+    }
+
+    fn accepts(&self, name: &str, value: Option<&str>, verb: Verb) -> bool {
+        self.accepted_by(name, value, verb).is_some()
+    }
+}
+
+/// How many of an action's names the refusal of an undeclared argument lists before "and N
+/// more": a large contract does not make the sentence a paragraph.
+pub const UNDECLARED_LISTED: usize = 12;
+
+/// The kernel's refusal of `undeclared`, the names a request with `verb` on `target` gave
+/// that `spec` does not accept (ledger #5328): one
+/// [`InvalidArgument`](crate::Error::InvalidArgument), named for the first exactly as
+/// given, whose detail names at most [`UNDECLARED_LISTED`] of them, then "and N more", and
+/// what the action takes. `verb` is the request's, which differs from `spec.verb` for an
+/// `Exists` judged by `Source`'s inputs. A control character in a name is shown escaped
+/// (`\u{1b}`, `\n`), so a name cannot color or split the line a person reads.
+pub(crate) fn undeclared_refusal(
+    spec: &ActionSpec,
+    verb: Verb,
+    target: &str,
+    undeclared: &[&str],
+) -> crate::Error {
+    fn shown(name: &str) -> String {
+        let mut out = String::with_capacity(name.len() + 2);
+        out.push('`');
+        for c in name.chars() {
+            if c.is_control() {
+                out.extend(c.escape_default());
+            } else {
+                out.push(c);
+            }
+        }
+        out.push('`');
+        out
+    }
+    fn listed(names: &[&str], last_joiner: &str) -> String {
+        let more = names.len().saturating_sub(UNDECLARED_LISTED);
+        let quoted: Vec<String> = names[..names.len().min(UNDECLARED_LISTED)]
+            .iter()
+            .map(|n| shown(n))
+            .collect();
+        if more > 0 {
+            return format!("{}, and {more} more", quoted.join(", "));
+        }
+        match quoted.split_last() {
+            Some((last, rest)) if !rest.is_empty() => {
+                format!("{}{last_joiner}{last}", rest.join(", "))
+            }
+            _ => quoted.concat(),
+        }
+    }
+    let mut takes: Vec<&str> = spec.inputs.iter().map(|i| i.name.as_str()).collect();
+    takes.dedup();
+    let takes = match takes.len() {
+        0 => "It takes no arguments".to_string(),
+        _ => format!("It takes {}", listed(&takes, ", ")),
+    };
+    crate::Error::InvalidArgument {
+        name: undeclared
+            .first()
+            .map_or_else(String::new, |n| (*n).to_string()),
+        detail: format!(
+            "{verb} on {target} does not take {names}, so nothing was run. {takes}; check the \
+             spelling, or describe the resource to see what it accepts.",
+            verb = verb_word(verb),
+            names = listed(undeclared, " or "),
+        ),
+    }
+}
+
+fn verb_word(verb: Verb) -> &'static str {
+    match verb {
+        Verb::Source => "Source",
+        Verb::Sink => "Sink",
+        Verb::Delete => "Delete",
+        Verb::Exists => "Exists",
+        Verb::Meta => "Meta",
+    }
+}
 
 /// The detail of every refusal of a name given more than once that is not a list
 /// argument (ledger #387, #1731): the display form the cli's entry points, ikigai-mcp and
@@ -296,6 +508,16 @@ pub(crate) fn given(value: Option<&str>) -> bool {
     value.is_some_and(|v| !v.trim().is_empty())
 }
 
+/// The [`Unknown`](ViolationKind::Unknown) violation for `name`, which [`ActionSpec::check`]
+/// and `urn:kernel:validate` both report.
+pub(crate) fn unknown_violation(name: &str) -> Violation {
+    Violation::new(
+        ViolationKind::Unknown,
+        None,
+        format!("unknown argument `{name}` — not in this action's contract"),
+    )
+}
+
 fn quoted(names: &[&str]) -> String {
     names
         .iter()
@@ -399,6 +621,18 @@ impl ActionSpec {
     /// );
     /// ```
     pub fn check(&self, proposed: &ProposedArgs) -> Vec<Violation> {
+        let mut violations = self.check_declared(proposed);
+        for name in self.undeclared(proposed.pairs().map(|(n, v)| (n, Some(v))), None) {
+            violations.push(unknown_violation(name));
+        }
+        violations
+    }
+
+    /// Every violation [`check`](Self::check) reports except the
+    /// [`Unknown`](ViolationKind::Unknown) names, which a caller that knows the kernel's
+    /// side of the rule (`urn:kernel:validate`) works out by name with
+    /// [`undeclared_on`](Self::undeclared_on).
+    pub(crate) fn check_declared(&self, proposed: &ProposedArgs) -> Vec<Violation> {
         let mut violations = Vec::new();
         let (effective, repeated) = self.joined(proposed);
         // An envelope's fields are checked when the caller proposes them, and only its
@@ -506,19 +740,95 @@ impl ActionSpec {
                 .iter()
                 .filter_map(|g| check_group(g, &effective)),
         );
-        let open = matches!(self.arguments, Arguments::Open(_));
-        let mut unknown: Vec<&str> = Vec::new();
-        for (name, _) in proposed.pairs() {
-            if !open && !self.inputs.iter().any(|i| i.name == name) && !unknown.contains(&name) {
-                unknown.push(name);
-                violations.push(Violation::new(
-                    ViolationKind::Unknown,
-                    None,
-                    format!("unknown argument `{name}` — not in this action's contract"),
-                ));
-            }
-        }
         violations
+    }
+
+    /// The names in `proposed` this action does not accept, each once, in the order given:
+    /// THE rule for undeclared arguments (ledger #5328), which [`check`](Self::check)
+    /// reports as [`ViolationKind::Unknown`], `urn:kernel:validate` renders, and the kernel
+    /// refuses at dispatch for an action that opted in with
+    /// [`refuses_undeclared`](Self::refuses_undeclared). One implementation, so the
+    /// pre-flight and the dispatch never disagree.
+    ///
+    /// `proposed` is each name with its value as text, `None` for a value that is not
+    /// inline text (a reference, a content id). A declared input of any source (bindings
+    /// included) is accepted, and every name is when the set is [`Open`](Arguments::Open).
+    ///
+    /// `transport` is the kernel's side of the rule. `None` checks against the contract
+    /// alone, which is what `check` has always reported. `Some(registry)` also accepts the
+    /// names the core owns, `as` on every verb and a BLANK `content` on `Sink` and
+    /// `Delete`, and each name the host registered for the verb in
+    /// [`TransportArguments`]. A non-blank `content` the action does not declare is still
+    /// undeclared: a body nobody reads is lost as silently as a dropped guard.
+    ///
+    /// ```
+    /// use ikigai_core::{ActionSpec, ArgSpec, TransportArguments, Verb};
+    ///
+    /// let write = ActionSpec::new(Verb::Sink).input(ArgSpec::new("if_digest").optional());
+    /// let given = [("if_digst", Some("sha256:00")), ("as", Some("text/plain")), ("content", Some(""))];
+    /// assert_eq!(write.undeclared(given, None), ["if_digst", "as", "content"]);
+    /// let doors = TransportArguments::new("web door").on_writes(["received"]);
+    /// let given = [("if_digst", Some("x")), ("as", Some("text/plain")), ("content", Some(" ")), ("received", Some("now"))];
+    /// assert_eq!(write.undeclared(given, Some(&doors)), ["if_digst"]);
+    /// assert_eq!(write.undeclared([("content", Some("a body"))], Some(&doors)), ["content"]);
+    /// ```
+    pub fn undeclared<'a>(
+        &self,
+        proposed: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+        transport: Option<&TransportArguments>,
+    ) -> Vec<&'a str> {
+        self.undeclared_on(self.verb, proposed, transport)
+    }
+
+    /// [`undeclared`](Self::undeclared) for a request whose verb is `verb` rather than this
+    /// action's own: an `Exists` on an endpoint that declares only `Source` is judged by
+    /// `Source`'s inputs (the floor's rule), but the names the core and the host's doors
+    /// add are those of `Exists` (ledger #5328).
+    ///
+    /// Linear in the number of names given: each is looked up in a set, never by a scan of
+    /// the names already refused, and of the declared inputs only when there are few.
+    ///
+    /// ```
+    /// use ikigai_core::{ActionSpec, ArgSpec, TransportArguments, Verb};
+    ///
+    /// let read = ActionSpec::new(Verb::Source).input(ArgSpec::new("q").optional());
+    /// let doors = TransportArguments::new("probe").on_verbs([Verb::Exists], ["probe"]);
+    /// assert!(read.undeclared_on(Verb::Exists, [("probe", Some("1"))], Some(&doors)).is_empty());
+    /// assert_eq!(read.undeclared_on(Verb::Source, [("probe", Some("1"))], Some(&doors)), ["probe"]);
+    /// ```
+    pub fn undeclared_on<'a>(
+        &self,
+        verb: Verb,
+        proposed: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+        transport: Option<&TransportArguments>,
+    ) -> Vec<&'a str> {
+        /// Above this many inputs, declared names are looked up in a set built once.
+        const SCANNED: usize = 16;
+        let mut unknown: Vec<&'a str> = Vec::new();
+        if matches!(self.arguments, Arguments::Open(_)) {
+            return unknown;
+        }
+        let declared_set: Option<std::collections::HashSet<&str>> = (self.inputs.len() > SCANNED)
+            .then(|| self.inputs.iter().map(|i| i.name.as_str()).collect());
+        let declared = |name: &str| match &declared_set {
+            Some(set) => set.contains(name),
+            None => self.inputs.iter().any(|i| i.name == name),
+        };
+        // Beside the list, so "each once, in the order given" costs one lookup per name.
+        let mut seen: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+        for (name, value) in proposed {
+            if declared(name) || seen.contains(name) {
+                continue;
+            }
+            if let Some(transport) = transport {
+                if transport.accepts(name, value, verb) {
+                    continue;
+                }
+            }
+            seen.insert(name);
+            unknown.push(name);
+        }
+        unknown
     }
 
     /// The proposed arguments with each name given once: the repeats of a LIST argument

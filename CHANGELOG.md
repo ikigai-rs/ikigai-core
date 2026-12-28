@@ -1,5 +1,62 @@
 # Changelog
 
+## Unreleased: needs a patch release (0.5.20)
+
+### Added
+
+- **An action can refuse arguments it does not declare** (ledger #5328, step 1 of
+  `docs/design/undeclared-arguments.md`). `ActionSpec::refuses_undeclared()` (JSON
+  `"undeclared": "refused"`, omitted when not set; `ik:refusesUndeclared true` on the contract
+  node) opts one action in. The kernel then refuses a request that gives a name the action does
+  not accept with one `InvalidArgument` naming every such name and what the action takes (at most
+  12, then "and N more"), after the capability floor (a caller without the authority still gets
+  `Denied`) and before the endpoint is entered or the cache is read. The refusal is never cached.
+  Accepted beside the declared inputs: every name for an `Open` set, `as` on every verb, a blank
+  `content` on `Sink` and `Delete`, and a host's registered transport names. A non-blank `content`
+  the action does not declare is refused. Actions that do not opt in behave as before.
+- **`ActionSpec::undeclared`**, the one rule: `ActionSpec::check` reports it as `Unknown`,
+  `urn:kernel:validate` renders it, and dispatch refuses by it. Linear in the names given: each
+  is looked up in a set (and the declared inputs in one when there are more than 16), so 60,000
+  undeclared names are refused in about as long as main takes to ignore them, not 2 seconds.
+  **`ActionSpec::undeclared_on(verb, ...)`** judges a request whose verb differs from the
+  action's: an `Exists` on an endpoint that declares only `Source` is judged by `Source`'s inputs
+  but accepts the names registered for `Exists`, and the refusal says "Exists on ...".
+- **The refusal's sentence is bounded and safe to print**: it lists at most 12 undeclared names,
+  then "and N more", as it does for the names the action takes, and shows a control character in
+  a name escaped (`\u{1b}`, `\n`); the error's `name` field stays exact.
+- **`urn:kernel:validate` with `verb=exists`** on an endpoint that declares only `Source` now
+  reports against `Source`'s contract, as dispatch judges it, instead of answering "declares no
+  Exists action". It tells an accepted name from a refused one by name, not by comparing the
+  violation's message text.
+- **`TransportArguments` and `Kernel::with_transport_arguments`**: the names a host's doors add
+  (`TransportArguments::new(owner).on_writes([...])`, `.on_every_verb([...])`), registered once
+  per kernel. A registered name is accepted and still handed to the endpoint.
+  `urn:kernel:validate` reports such a name, and `as` or a blank `content`, as accepted in an
+  `rdfs:comment` naming who accepts it, not as a violation. `Invocation::transport_arguments()`
+  (through the new `Issuer::transport_arguments`, default `None`) lets an endpoint read the
+  registry.
+- **`Endpoint::checks_arguments_remotely()`**, default `false`: a mount answers `true`, and this
+  kernel then does not check its arguments; the peer does. Every core wrapper (`Confine`,
+  `Threaded`'s hit, a dynamic space's hit, a forwarder's projection, reference settling,
+  revalidation) passes it through.
+
+### Changed
+
+- **`urn:kernel:listener` refuses by its declared contract.** Its hand-written allow-list is
+  gone; its actions opt in, so their contract IRIs change, and an unknown name is refused with the
+  kernel's sentence (``Sink on urn:kernel:listener does not take `x`, so nothing was run. …``)
+  instead of ``x is not accepted by sink on …``. A binding name (`id`) given as an argument is
+  now accepted and ignored, as `check` always counted it.
+
+### Contract identity
+
+- The opt-in puts an action in the v2 form and feeds the tail byte `10` after the input scopes'
+  `8` (the design said `9`, which the sharing level took first). Every contract that does not
+  opt in keeps its IRI: `contract_vectors.json` gains two cases and no existing line changes.
+  Python and TypeScript must add the field to their `uses_v2` and feed the byte, then recopy the
+  vectors. `ik:refusesUndeclared` needs an ikigai-vocab release and a redeploy of
+  `ikigai-rs.dev/ns`.
+
 ## 0.5.19
 
 ### Added

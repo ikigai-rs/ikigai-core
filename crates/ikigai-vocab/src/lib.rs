@@ -739,6 +739,11 @@ pub fn to_turtle(description: &Description) -> String {
         if action.existence_sensitive {
             preds.push("ik:existenceSensitive true".to_string());
         }
+        // The author's opt-in to refusing undeclared arguments (ledger #5328), on the
+        // content-addressed contract node: only when set.
+        if action.refuses_undeclared {
+            preds.push("ik:refusesUndeclared true".to_string());
+        }
         // Resend safety (ledger #3381): unconditional, or under the key, which is one of
         // this contract's input nodes, or never. Nothing when undeclared: the verb's default.
         match &action.resend {

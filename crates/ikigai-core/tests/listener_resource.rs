@@ -924,7 +924,11 @@ fn listener_rejects_unsupported_arguments_and_faces() {
         assert!(error.to_string().contains(name), "{name}: {error}");
         if name == "nonsense" {
             assert!(
-                error.to_string().contains("not accepted by source"),
+                // The listener refuses by its declared contract (ledger #5328), in the
+                // kernel's sentence.
+                error
+                    .to_string()
+                    .contains("Source on urn:kernel:listener does not take `nonsense`"),
                 "{error}"
             );
         }

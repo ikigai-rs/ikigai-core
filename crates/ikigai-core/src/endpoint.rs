@@ -282,6 +282,14 @@ pub trait Issuer: Send + Sync {
         }
     }
 
+    /// The argument names the host's doors add (ledger #5328,
+    /// [`Kernel::with_transport_arguments`](crate::Kernel::with_transport_arguments)): what
+    /// [`Invocation::transport_arguments`] reads. The default, for an issuer that is not a
+    /// kernel, registers none.
+    fn transport_arguments(&self) -> Option<&crate::TransportArguments> {
+        None
+    }
+
     /// The issuer's spill facility and how many bytes `capability` may write to it in one
     /// spill (ledger #2372): the seam `urn:stream:spill` reaches the kernel's
     /// ([`Kernel::with_spill`](crate::Kernel::with_spill),
@@ -2318,6 +2326,15 @@ impl<'a> Invocation<'a> {
             .await
     }
 
+    /// The argument names the host's doors add, as the kernel running this invocation
+    /// registered them (ledger #5328,
+    /// [`Kernel::with_transport_arguments`](crate::Kernel::with_transport_arguments)).
+    /// `None` when detached or under an issuer that registers none. A mount reads it to
+    /// drop its own host's door names that the peer does not declare before it forwards.
+    pub fn transport_arguments(&self) -> Option<&crate::TransportArguments> {
+        self.issuer.and_then(|issuer| issuer.transport_arguments())
+    }
+
     /// The spill facility and the bytes this invocation's capability may write to it
     /// ([`Issuer::spill`]), for `urn:stream:spill` (ledger #2372). Detached, there is none.
     pub(crate) fn spill(&self) -> Result<(Arc<dyn crate::Spill>, u64)> {
@@ -3384,6 +3401,21 @@ pub trait Endpoint: Send + Sync {
     /// ```
     fn meta_failure(&self) -> Option<crate::Error> {
         None
+    }
+
+    /// Whether this endpoint's arguments are checked by another kernel, not this one
+    /// (ledger #5328): a mount that forwards each request to a peer, whose own kernel
+    /// checks it against its live contract. `false`, the default, for every endpoint this
+    /// kernel runs. When `true`, this kernel does not refuse an argument the endpoint's
+    /// described action does not declare, even when that action opted in with
+    /// [`ActionSpec::refuses_undeclared`](crate::ActionSpec::refuses_undeclared): the copy of
+    /// the peer's contract it holds may be stale, and the peer refuses anyway, in its own
+    /// words. `urn:kernel:validate` does not claim the local kernel refuses for it either.
+    ///
+    /// A wrapper that delegates [`invoke`](Self::invoke) to an inner endpoint passes this
+    /// through, as it passes [`describe`](Self::describe).
+    fn checks_arguments_remotely(&self) -> bool {
+        false
     }
 
     /// The corridor this endpoint confines its sub-requests to, when it is a

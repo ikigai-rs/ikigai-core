@@ -142,6 +142,13 @@ for `scope-set`. On any other verb it has no effect and feeds nothing. The `shar
 pin that: `scope-set` differs from `undeclared`, and the declared Sink has the undeclared Sink's
 digest. Nothing is rendered in Turtle for it.
 
+**Refusing undeclared arguments** (ledger #5328; not yet in a release): `"undeclared":
+"refused"` says the action's author opted in to having the kernel refuse an argument the action
+does not declare. Absent (or `null`) is not set. It puts the action in the v2 form and is fed
+last, after the input scopes' byte `8`: the byte `10`. The `undeclared/not-set` and
+`undeclared/refused` contracts pin that the two digests differ; every earlier vector is unchanged.
+Rendered `ik:refusesUndeclared true` on the contract node.
+
 ## Lenient in, canonical out
 
 Postel's law (ledger #1107, decided 2026-10-10). A percent escape is `%` and exactly two

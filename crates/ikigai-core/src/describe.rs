@@ -1276,6 +1276,41 @@ pub struct ActionSpec {
     /// and an action that declares nothing keeps its contract IRI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sharing: Option<Sharing>,
+    /// Whether the kernel refuses an argument this verb does not declare (ledger #5328,
+    /// `docs/design/undeclared-arguments.md`, step 1): set with
+    /// [`refuses_undeclared`](Self::refuses_undeclared). Serialized `"undeclared":
+    /// "refused"`, omitted when not set, and an action that does not opt in keeps its
+    /// contract IRI. `ik:refusesUndeclared`.
+    #[serde(
+        default,
+        rename = "undeclared",
+        with = "undeclared_word",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub refuses_undeclared: bool,
+}
+
+/// `"undeclared": "refused"` on the wire for [`ActionSpec::refuses_undeclared`]; `null` or
+/// absent is not set, and any other word is refused rather than guessed at.
+mod undeclared_word {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(set: &bool, s: S) -> Result<S::Ok, S::Error> {
+        match set {
+            true => s.serialize_str("refused"),
+            false => s.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        match Option::<String>::deserialize(d)?.as_deref() {
+            None => Ok(false),
+            Some("refused") => Ok(true),
+            Some(other) => Err(serde::de::Error::custom(format!(
+                "`undeclared` is `refused` or absent, not `{other}`"
+            ))),
+        }
+    }
 }
 
 impl ActionSpec {
@@ -1296,7 +1331,36 @@ impl ActionSpec {
             resend: None,
             resend_window_secs: None,
             sharing: None,
+            refuses_undeclared: false,
         }
+    }
+
+    /// Opt this verb in to the kernel's refusal of undeclared arguments (builder; ledger
+    /// #5328, step 1 of `docs/design/undeclared-arguments.md`). The kernel then answers a
+    /// request that gives a name this action does not accept with one
+    /// [`InvalidArgument`](crate::Error::InvalidArgument) naming every such name, after the
+    /// capability floor and before the endpoint is entered. Accepted are the declared
+    /// inputs (every name, when the set is [`Open`](Arguments::Open)), `as` on every verb,
+    /// a blank `content` on `Sink` and `Delete`, and the names the host registered with
+    /// [`Kernel::with_transport_arguments`](crate::Kernel::with_transport_arguments).
+    ///
+    /// A contract property, not a kernel setting: it tells a CLIENT that a guard it sends
+    /// is honored or refused, never dropped. It enters the contract digest, so an action
+    /// that opts in has a new contract IRI. Serialized `"undeclared": "refused"`.
+    ///
+    /// ```
+    /// use ikigai_core::{ActionSpec, ArgSpec, Verb};
+    ///
+    /// let write = ActionSpec::new(Verb::Sink)
+    ///     .input(ArgSpec::new("content"))
+    ///     .refuses_undeclared();
+    /// assert!(write.refuses_undeclared);
+    /// assert_eq!(serde_json::to_value(&write).unwrap()["undeclared"], "refused");
+    /// assert!(serde_json::to_value(ActionSpec::new(Verb::Sink)).unwrap().get("undeclared").is_none());
+    /// ```
+    pub fn refuses_undeclared(mut self) -> Self {
+        self.refuses_undeclared = true;
+        self
     }
 
     /// Declare that this verb's answer does not depend on WHO asks (builder):
@@ -2277,6 +2341,7 @@ impl Description {
                         resend: None,
                         resend_window_secs: None,
                         sharing: None,
+                        refuses_undeclared: false,
                     })
             })
             .collect()

@@ -277,7 +277,8 @@ fn listener() -> Description {
                 .summary("list the caller's own listener IRIs, one per line")
                 .input(single_face("text/plain"))
                 .requires(crate::listen::CAP_LISTEN)
-                .output(TEXT_PLAIN_UTF8),
+                .output(TEXT_PLAIN_UTF8)
+                .refuses_undeclared(),
         )
         .action(
             ActionSpec::new(Verb::Sink)
@@ -300,7 +301,8 @@ fn listener() -> Description {
                 .input(listener_blank_content())
                 .input(single_face("text/plain"))
                 .group(InputGroup::at_least_one(["exact", "prefix"]))
-                .output(TEXT_PLAIN_UTF8),
+                .output(TEXT_PLAIN_UTF8)
+                .refuses_undeclared(),
         )
         .verb(Verb::Meta)
         .requires(crate::listen::CAP_LISTEN)
@@ -349,7 +351,8 @@ fn listener_id() -> Description {
                         .default_value("0"),
                 )
                 .input(single_face("text/plain"))
-                .output(TEXT_PLAIN_UTF8),
+                .output(TEXT_PLAIN_UTF8)
+                .refuses_undeclared(),
         )
         .action(
             ActionSpec::new(Verb::Delete)
@@ -361,7 +364,8 @@ fn listener_id() -> Description {
                 )
                 .input(listener_blank_content())
                 .input(single_face("text/plain"))
-                .output(TEXT_PLAIN_UTF8),
+                .output(TEXT_PLAIN_UTF8)
+                .refuses_undeclared(),
         )
         .verb(Verb::Meta)
         .requires(crate::listen::CAP_LISTEN)

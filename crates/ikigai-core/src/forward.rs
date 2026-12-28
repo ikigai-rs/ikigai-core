@@ -311,6 +311,10 @@ impl Endpoint for Projected {
         self.inner.meta_failure()
     }
 
+    fn checks_arguments_remotely(&self) -> bool {
+        self.inner.checks_arguments_remotely()
+    }
+
     fn confinement(&self) -> Option<Topology> {
         self.inner.confinement()
     }

@@ -147,6 +147,10 @@ impl Endpoint for Confine {
         self.inner.meta_failure()
     }
 
+    fn checks_arguments_remotely(&self) -> bool {
+        self.inner.checks_arguments_remotely()
+    }
+
     /// The corridor, named by the confinement: what a door bound to this endpoint
     /// reports as `ik:confinedTo`.
     fn confinement(&self) -> Option<Topology> {

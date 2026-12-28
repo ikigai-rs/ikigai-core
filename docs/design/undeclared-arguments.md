@@ -353,8 +353,11 @@ take. It is the opposite of the ledger's older-host problem (ikigai-ledger
 `guarded-edits.md` §5, [ledger `guarded-edits.md:388`][ledger-s5]). The field puts the action's
 contract digest into the v2 form, like every other v2 addition (`uses_v2`,
 [`contract.rs:119`](../../crates/ikigai-core/src/contract.rs#L119)-138). It is fed only when
-set, after the last tail in use today, as a new tail byte `9` (the last one is `8`,
-[`contract.rs:754`](../../crates/ikigai-core/src/contract.rs#L754)). So the contract IRI of
+set, after the last tail in use today, as a new tail byte `10`. Not `9`, which this note
+first said, reading `8` as the last tail: the per-action sharing level (ledger #5016,
+ikigai-core PR 457) had already taken `9`, fed only for a `Source` that declares a level
+([`contract.rs:747`](../../crates/ikigai-core/src/contract.rs#L747)-760). `10` is no earlier
+tail's byte, so the two never collide. So the contract IRI of
 every action that does not opt in stays the same, and an action that opts in gets a new one.
 That is correct, because the author changed the contract. The ledger's four guarded Sinks are
 the first users. The kernel enforces exactly the opted-in actions.
@@ -396,7 +399,7 @@ host, although its author changed nothing. So the two statements are kept apart:
 
 | Statement | Who makes it | Where it is written | In the digest |
 |---|---|---|---|
-| `refuses_undeclared` (step 1) | the action's author | the `ActionSpec`, as `"undeclared": "refused"`, and `ik:refusesUndeclared` on the contract node | **yes**, as tail byte `9` |
+| `refuses_undeclared` (step 1) | the action's author | the `ActionSpec`, as `"undeclared": "refused"`, and `ik:refusesUndeclared` on the contract node | **yes**, as tail byte `10` (`9` is the sharing level's) |
 | "this kernel refuses" (step 3) | the host's kernel | *proposed:* a field on `Description` outside `actions[]`, written only by the kernel, as `delegations` is today: the kernel replaces whatever `describe()` put there, and omits it when empty, so an older host serves the same JSON ([`describe.rs:1694`](../../crates/ikigai-core/src/describe.rs#L1694)-1701, CHANGELOG 0.5.5); in RDF, `ik:refusesUndeclared true` on the `ik:ActionMatch` node (one door and verb, not content-addressed, [`contract.rs:11`](../../crates/ikigai-core/src/contract.rs#L11)-15). That node is written by the action manifold, `urn:kernel:actions` ([`kernel.rs:9147`](../../crates/ikigai-core/src/kernel.rs#L9147)-9176), so the manifold writes the triple. The catalog writes only endpoint and contract nodes ([vocab `lib.rs:713`](../../crates/ikigai-vocab/src/lib.rs#L713)-726). The catalog needs the statement too, because it is what a client walks. *Proposed:* it writes a per-door node, as it does for a delegation ([vocab `lib.rs:688`](../../crates/ikigai-vocab/src/lib.rs#L688)-697): `<{endpoint}:undeclared:{door}>`, holding `ik:refusesUndeclared true` and the door, linked from the endpoint. It is never written on the endpoint node itself, which every copy of an id shares ([vocab `lib.rs:717`](../../crates/ikigai-vocab/src/lib.rs#L717)-719): a local copy that refuses and a mounted copy that does not would merge there | **no**: `contract_id` reads only the `ActionSpec` and the endpoint id ([`contract.rs:612`](../../crates/ikigai-core/src/contract.rs#L612)-643) |
 
 **Endpoints that answer `checks_arguments_remotely()` are the one exception to the replace
@@ -524,7 +527,7 @@ the rule, both become redundant. They can stay as earlier, door-worded refusals.
 listed with the release that needs them:
 
 1. **Step 1: the opt-in field enters the digest.** `refuses_undeclared` puts an action in the
-   v2 form, as tail byte `9`. Core adds a case that sets it to ikigai-vocab's
+   v2 form, as tail byte `10` (the sharing level took `9`). Core adds a case that sets it to ikigai-vocab's
    `tests/vectors/contract_cases.json`, and regenerates `contract_vectors.json`
    (`cargo test -p ikigai-vocab --test contract_vectors -- --ignored`,
    [`contract_vectors.rs:11`](../../crates/ikigai-vocab/tests/contract_vectors.rs#L11)-14). The
