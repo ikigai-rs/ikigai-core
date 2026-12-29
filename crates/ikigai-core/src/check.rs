@@ -155,6 +155,33 @@ impl TransportArguments {
     }
 }
 
+/// What a kernel does with an argument an action does not accept, when the action did not
+/// opt in to refusing it ([`ActionSpec::refuses_undeclared`]): set once per kernel with
+/// [`Kernel::with_undeclared_arguments`](crate::Kernel::with_undeclared_arguments)
+/// (ledger #5329, step 2 of `docs/design/undeclared-arguments.md`). An action that opted in
+/// refuses in every mode.
+///
+/// The rule that decides which names are undeclared is [`ActionSpec::undeclared_on`] with
+/// the kernel's [`TransportArguments`], the one the opt-in refusal uses: a declared input,
+/// an [`Open`](Arguments::Open) set, `as`, a blank `content` on a write and a registered
+/// transport name are accepted. It is applied to the verb's declared action, never to an
+/// endpoint that declares no action, a `Meta`, an undeclared verb other than an `Exists`
+/// (judged by `Source`), or an endpoint checked by its peer
+/// ([`Endpoint::checks_arguments_remotely`](crate::Endpoint::checks_arguments_remotely)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Undeclared {
+    /// Run the request and say nothing: the behavior before ledger #5328, and the default.
+    #[default]
+    Ignore,
+    /// Run the request as [`Ignore`](Self::Ignore) does, and add the trace note
+    /// [`UNDECLARED_NOTE`](crate::UNDECLARED_NOTE), `undeclared = if_digst,priorty`,
+    /// naming every argument the action does not accept: what a kernel that refused by
+    /// default would refuse. For finding callers and contracts to fix through the
+    /// [`Tracer`](crate::Tracer) a host already has.
+    Warn,
+}
+
 /// How many of an action's names the refusal of an undeclared argument lists before "and N
 /// more": a large contract does not make the sentence a paragraph.
 pub const UNDECLARED_LISTED: usize = 12;

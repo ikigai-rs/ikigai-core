@@ -135,6 +135,69 @@ registry behind it cuts it. Over the wire it crosses as bytes plus its media typ
 `application/vnd.ikigai.redirect+json`, and `Gone` crosses as `Endpoint` with the displayed message
 until the wire gains a tag for it.
 
+<a id="undeclared-arguments"></a>
+
+## Arguments an action does not declare (0.5.20)
+
+Today an endpoint ignores an argument its action does not declare, so a mistyped guard
+(`if_digst` for `if_digest`) lets a write run unguarded. A later release will have the kernel
+refuse such an argument by default
+([the design](https://github.com/ikigai-rs/ikigai-core/blob/main/docs/design/undeclared-arguments.md)).
+To find what it would refuse in your module, run your tests on a kernel built with
+`Undeclared::Warn`. The request still runs, and each one the kernel would refuse gets the trace
+note `undeclared`, which names every such argument:
+
+```rust
+use std::sync::{Arc, Mutex};
+use ikigai_core::{Kernel, TraceEvent, Tracer, TransportArguments, Undeclared, UNDECLARED_NOTE};
+
+#[derive(Default)]
+struct Notes(Mutex<Vec<(String, String)>>);
+impl Tracer for Notes {
+    fn record(&self, event: TraceEvent) {
+        for (key, value) in event.notes {
+            if key == UNDECLARED_NOTE {
+                self.0.lock().unwrap().push((event.target.clone(), value));
+            }
+        }
+    }
+}
+
+# fn demo(space: Arc<dyn ikigai_core::Space>, request: ikigai_core::Request) -> ikigai_core::Result<()> {
+let kernel = Kernel::new(space)
+    // The names your host's doors add, so they are not reported.
+    .with_transport_arguments(TransportArguments::new("web door").on_writes(["received", "client"]))
+    .with_undeclared_arguments(Undeclared::Warn);
+let notes = Arc::new(Notes::default());
+futures::executor::block_on(kernel.issue_traced(request, &ikigai_core::Capability::root(), notes.clone()))?;
+// A clean run has no notes; otherwise it fails with, for example,
+// [("urn:my:item", "if_digst,priorty")]: what a refusing kernel would refuse.
+let found = notes.0.lock().unwrap();
+assert!(found.is_empty(), "{found:?}");
+# Ok(()) }
+```
+
+A host that already records traces can search them for `undeclared`. To ask about one
+request without running it, use `urn:kernel:explain target=<iri> verb=sink
+arguments=if_digst,as,content=`. Its `undeclared` line names what the kernel would refuse,
+note or ignore. In `arguments`, a bare name stands for a value that is not text, and
+`content=` stands for a blank `content`.
+
+The note never names a declared input, `as`, a blank `content` on a `Sink` or `Delete`, or a
+name the host registered with `Kernel::with_transport_arguments`. A non-blank `content` the
+action does not declare is named. Nothing is noted for an action with `open_arguments`, an
+endpoint that declares no action, a `Meta`, or a mounted endpoint, whose peer checks it. For
+each note, do one of these:
+
+- If the caller sent a name it should not, fix the caller.
+- If your endpoint reads the name, declare it as an input.
+- If your endpoint takes names you cannot list, declare `open_arguments("what they mean")`.
+
+Don't declare a door's names (`received`, `client`, `principal`) just to silence the note.
+The host registers them. An action that opted in with `ActionSpec::refuses_undeclared()`
+refuses these arguments under every setting. `Undeclared::Ignore`, the default, runs the
+request and adds no note.
+
 ## Lineage
 
 ikigai is inspired by Resource-Oriented Computing and NetKernel, and builds on the

@@ -35,6 +35,25 @@
   `rdfs:comment` naming who accepts it, not as a violation. `Invocation::transport_arguments()`
   (through the new `Issuer::transport_arguments`, default `None`) lets an endpoint read the
   registry.
+- **A warning mode that names each argument the kernel would refuse** (ledger #5329, step 2 of
+  `docs/design/undeclared-arguments.md`). `Kernel::with_undeclared_arguments(Undeclared::Warn)`
+  runs every request as before. Each request whose action does not accept an argument also
+  gets the trace note `UNDECLARED_NOTE`, for example `undeclared = if_digst,priorty`. It names
+  every such argument, in the order given, through the mechanism `defaulted` and `collected`
+  use, and a cached answer carries it too. The rule is the one the opt-in refusal uses
+  (`ActionSpec::undeclared_on` with the kernel's transport names), applied to every action whose
+  set is not `Open`. So a declared input, `as`, a blank `content` on a write and a registered
+  transport name are never named, and a note is written exactly when a refusing action would
+  refuse. Nothing is noted for an endpoint that declares no action, an undeclared verb (except
+  an `Exists`, judged by `Source`), a `Meta`, or an endpoint its peer checks. An action that
+  opted in still refuses. `Undeclared::Ignore` stays the default and adds nothing;
+  `Kernel::undeclared_arguments()` reads the setting.
+- **`urn:kernel:explain` takes `arguments`**, the names the explained request would carry
+  (`name`, or `name=value`; `content=` is a blank content). Its text face then adds an
+  `undeclared` line that names the arguments the action does not accept and says what this
+  kernel would do with them: refuse them, note them, or ignore them. It uses the selection and
+  rule dispatch uses and invokes nothing. With no `arguments`, the answer is unchanged. The
+  Turtle face is unchanged.
 - **`Endpoint::checks_arguments_remotely()`**, default `false`: a mount answers `true`, and this
   kernel then does not check its arguments; the peer does. Every core wrapper (`Confine`,
   `Threaded`'s hit, a dynamic space's hit, a forwarder's projection, reference settling,

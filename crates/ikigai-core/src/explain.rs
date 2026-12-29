@@ -59,6 +59,26 @@ pub(crate) struct Ask<'a> {
     pub(crate) aliases: Option<&'a AliasTable>,
     /// The kernel's clock reading, for the answered contract's caching bound.
     pub(crate) now: Option<Time>,
+    /// The names the host's doors add (ledger #5328), accepted without a declaration.
+    pub(crate) transport: &'a crate::TransportArguments,
+    /// What the kernel does with an undeclared argument (ledger #5329).
+    pub(crate) undeclared: crate::Undeclared,
+}
+
+/// What the kernel would do with the arguments `arguments=` names (ledger #5329): the
+/// verdict of the rule dispatch applies, [`Floor::checked`](crate::kernel::Floor::checked)
+/// with [`ActionSpec::undeclared_on`](crate::ActionSpec::undeclared_on).
+enum Undeclared {
+    /// The rule does not apply to this request, and why.
+    NotChecked(&'static str),
+    /// Every name given is accepted.
+    None,
+    /// The action opted in: refused before the endpoint is entered.
+    Refused(Vec<String>),
+    /// Run, with the `undeclared` trace note (`Undeclared::Warn`).
+    Noted(Vec<String>),
+    /// Run, and nothing said (`Undeclared::Ignore`).
+    Ignored(Vec<String>),
 }
 
 /// One rewrite the kernel's own table would perform.
@@ -139,6 +159,9 @@ struct Answer {
     declares_verb: Option<bool>,
     requires: Vec<String>,
     lacking: Vec<String>,
+    /// What the kernel would do with the arguments `arguments=` names; `None` when the
+    /// asker named none.
+    undeclared: Option<Undeclared>,
 }
 
 /// How the dry run ended.
@@ -221,7 +244,25 @@ pub(crate) fn explain(ask: Ask<'_>) -> Result<Representation> {
             })
         }
     };
-    let explanation = walk(&ask, asked, verb, capability, attenuated);
+    // `arguments=`: each `name` (a value that is not inline text) or `name=value`.
+    let arguments: Option<Vec<(String, Option<String>)>> = arg(request, "arguments").map(|list| {
+        list.split([',', ' ', '\n', '\t'])
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| match item.split_once('=') {
+                Some((name, value)) => (name.to_string(), Some(value.to_string())),
+                None => (item.to_string(), None),
+            })
+            .collect()
+    });
+    let explanation = walk(
+        &ask,
+        asked,
+        verb,
+        capability,
+        attenuated,
+        arguments.as_deref(),
+    );
     let (media, body) = if turtle {
         ("text/turtle", explanation.to_turtle())
     } else {
@@ -272,6 +313,7 @@ fn walk(
     verb: Verb,
     capability: Capability,
     attenuated: bool,
+    arguments: Option<&[(String, Option<String>)]>,
 ) -> Explanation {
     let chain_iri = match ask.chain.fingerprint() {
         0 => "urn:ikigai:chain:root".to_string(),
@@ -454,10 +496,90 @@ fn walk(
                 declares_verb,
                 requires: description.required_scopes(verb),
                 lacking: description.unsatisfied_scopes(verb, &capability),
+                undeclared: arguments
+                    .map(|given| undeclared(ask, &resolved.endpoint, &description, verb, given)),
             }))
         }
     };
     explanation
+}
+
+/// What the kernel would do with `given` on a `verb` request to `endpoint`: the selection
+/// and the rule dispatch uses, so the dry run and the request cannot disagree (ledger #5329).
+fn undeclared(
+    ask: &Ask<'_>,
+    endpoint: &Arc<dyn crate::Endpoint>,
+    description: &crate::Description,
+    verb: Verb,
+    given: &[(String, Option<String>)],
+) -> Undeclared {
+    if verb == Verb::Meta {
+        return Undeclared::NotChecked(
+            "the kernel answers meta from the description and never enters the endpoint",
+        );
+    }
+    if endpoint.checks_arguments_remotely() {
+        return Undeclared::NotChecked("the peer checks this endpoint's arguments");
+    }
+    let Some(spec) = crate::kernel::Floor::of(description).checked(verb, true) else {
+        return Undeclared::NotChecked("no action for this verb takes a closed set of arguments");
+    };
+    let names: Vec<String> = spec
+        .undeclared_on(
+            verb,
+            given.iter().map(|(n, v)| (n.as_str(), v.as_deref())),
+            Some(ask.transport),
+        )
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if names.is_empty() {
+        Undeclared::None
+    } else if spec.refuses_undeclared {
+        Undeclared::Refused(names)
+    } else if ask.undeclared == crate::Undeclared::Warn {
+        Undeclared::Noted(names)
+    } else {
+        Undeclared::Ignored(names)
+    }
+}
+
+/// The `undeclared` line of the text face: the names as the trace note writes them, a
+/// control character shown escaped so a name cannot color or split the line.
+fn write_undeclared(out: &mut String, verdict: &Undeclared) {
+    let joined = |names: &[String]| {
+        names
+            .iter()
+            .map(|n| n.escape_debug().to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let _ = match verdict {
+        Undeclared::NotChecked(why) => writeln!(out, "  undeclared  not checked: {why}"),
+        Undeclared::None => writeln!(
+            out,
+            "  undeclared  none: the action accepts every argument given"
+        ),
+        Undeclared::Refused(names) => writeln!(
+            out,
+            "  undeclared  {}: refused before the endpoint is entered, because the action \
+             refuses arguments it does not declare",
+            joined(names)
+        ),
+        Undeclared::Noted(names) => writeln!(
+            out,
+            "  undeclared  {}: run, with the trace note undeclared = {} (this kernel warns)",
+            joined(names),
+            joined(names)
+        ),
+        Undeclared::Ignored(names) => writeln!(
+            out,
+            "  undeclared  {}: run and ignored by this kernel; with \
+             Undeclared::Warn it would add the trace note undeclared = {}",
+            joined(names),
+            joined(names)
+        ),
+    };
 }
 
 /// The doors in `topology` (the answering member's reported structure) that bind
@@ -699,6 +821,9 @@ impl Explanation {
                     );
                 } else {
                     write_floor(&mut out, &answer.requires, &answer.lacking);
+                }
+                if let Some(verdict) = &answer.undeclared {
+                    write_undeclared(&mut out, verdict);
                 }
                 let cacheable = if self.verb.is_cacheable() {
                     "decided by the endpoint per answer — a description declares no cacheability; \

@@ -448,6 +448,17 @@ fn explain() -> Description {
                 .optional()
                 .list(ListSeparator::CommaOrWhitespace),
         )
+        .input(
+            ArgSpec::new("arguments")
+                .summary(
+                    "the arguments the explained request would carry, each `name` or \
+                     `name=value` (comma- or space-separated; `content=` is a blank content): \
+                     the text face says which of them the action does not accept and what \
+                     this kernel would do with them (refuse, note as `undeclared`, or ignore)",
+                )
+                .optional()
+                .list(ListSeparator::CommaOrWhitespace),
+        )
         .input(face())
         .output(TEXT_PLAIN_UTF8)
         .output(TEXT_TURTLE)

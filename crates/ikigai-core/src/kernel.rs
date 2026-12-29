@@ -897,6 +897,51 @@ pub const DEFAULTED_NOTE: &str = "defaulted";
 /// was collected, so a trace tells a streamed stage from a buffered one.
 pub const COLLECTED_NOTE: &str = "collected";
 
+/// The trace-note key naming, comma-joined in the order given, the arguments a request
+/// gave that its action does not accept, on a kernel built with
+/// [`Undeclared::Warn`](crate::Undeclared::Warn) (ledger #5329): `("undeclared",
+/// "if_digst,priorty")`. The request ran as it would have without the note; a kernel that
+/// refused by default would have refused it, naming the same arguments. Decided by the rule
+/// the opt-in refusal uses ([`ActionSpec::undeclared_on`](crate::ActionSpec::undeclared_on)
+/// with the kernel's transport names), so `as`, a blank `content` on a write and a
+/// registered transport name are never named. Absent when nothing is undeclared, under
+/// [`Undeclared::Ignore`](crate::Undeclared::Ignore), and for an action that opted in,
+/// which refuses instead.
+///
+/// ```
+/// use std::sync::{Arc, Mutex};
+/// use futures::executor::block_on;
+/// use ikigai_core::{
+///     ActionSpec, ArgRef, ArgSpec, Capability, Description, EndpointSpace, Exact, FnEndpoint,
+///     Iri, Kernel, ReprType, Representation, Request, TraceEvent, Tracer, Undeclared, Verb,
+///     UNDECLARED_NOTE,
+/// };
+///
+/// struct Collect(Mutex<Vec<TraceEvent>>);
+/// impl Tracer for Collect {
+///     fn record(&self, event: TraceEvent) {
+///         self.0.lock().unwrap().push(event);
+///     }
+/// }
+///
+/// let write = FnEndpoint::new("item", |_| Ok(Representation::new(ReprType::new("text/plain"), b"ok".to_vec())))
+///     .with_description(Description::new("item").action(
+///         ActionSpec::new(Verb::Sink).input(ArgSpec::new("if_digest").optional()),
+///     ));
+/// let kernel = Kernel::new(Arc::new(EndpointSpace::new().bind(Exact::new("urn:item"), write)))
+///     .with_undeclared_arguments(Undeclared::Warn);
+/// let tracer = Arc::new(Collect(Mutex::new(Vec::new())));
+/// let typo = Request::new(Verb::Sink, Iri::parse("urn:item").unwrap())
+///     .with_arg("if_digst", ArgRef::Inline(b"sha256:00".to_vec()))
+///     .with_arg("as", ArgRef::Inline(b"text/plain".to_vec()));
+/// // It still runs…
+/// assert!(block_on(kernel.issue_traced(typo, &Capability::root(), tracer.clone())).is_ok());
+/// // …and the trace names what a refusing kernel would refuse, and nothing else.
+/// let events = tracer.0.lock().unwrap();
+/// assert!(events[0].notes.contains(&(UNDECLARED_NOTE.to_string(), "if_digst".to_string())));
+/// ```
+pub const UNDECLARED_NOTE: &str = "undeclared";
+
 /// The [`TraceEvent::notes`] key under which the kernel reports the **chain's
 /// clock** — the instant a temporal corridor's derived clock
 /// ([`Scope::with_named_at`]) read as the event was recorded, in milliseconds since
@@ -1333,11 +1378,16 @@ pub(crate) struct Floor {
     /// verb of a description that declares none. Every non-`Meta` request it concerns is
     /// refused with the sentence ([`malformed`](Self::malformed)).
     malformed: Vec<(Option<Verb>, String, String)>,
-    /// Each declared verb whose action opted in to refusing undeclared arguments (ledger
-    /// #5328, [`ActionSpec::refuses_undeclared`](crate::ActionSpec::refuses_undeclared)),
-    /// with that action: what [`refusing`](Self::refusing) reads. Empty for nearly every
-    /// endpoint, so a verb that did not opt in costs one scan of an empty list.
-    refusing: Vec<(Verb, Arc<crate::ActionSpec>)>,
+    /// Each declared verb whose action's argument set is not open, with that action: what
+    /// [`checked`](Self::checked) reads, the actions the undeclared-argument rule applies
+    /// to (ledger #5328, #5329). The ones that opted in
+    /// ([`ActionSpec::refuses_undeclared`](crate::ActionSpec::refuses_undeclared)) refuse;
+    /// the others are noted under [`Undeclared::Warn`](crate::Undeclared::Warn).
+    checked: Vec<(Verb, Arc<crate::ActionSpec>)>,
+    /// Whether any of [`checked`](Self::checked) opted in, so a kernel under
+    /// [`Undeclared::Ignore`](crate::Undeclared::Ignore) skips the scan for an endpoint
+    /// none of whose actions did.
+    any_refusing: bool,
 }
 
 /// An argument's value as text, for the undeclared-argument rule's blank `content`
@@ -1643,11 +1693,12 @@ impl Floor {
             .iter()
             .map(|spec| (spec.verb, gated_of(&spec.inputs)))
             .collect();
-        let refusing: Vec<(Verb, Arc<crate::ActionSpec>)> = specs
+        let checked: Vec<(Verb, Arc<crate::ActionSpec>)> = specs
             .iter()
-            .filter(|spec| spec.refuses_undeclared)
+            .filter(|spec| !matches!(spec.arguments, crate::Arguments::Open(_)))
             .map(|spec| (spec.verb, Arc::new(spec.clone())))
             .collect();
+        let any_refusing = checked.iter().any(|(_, spec)| spec.refuses_undeclared);
         let mut malformed: Vec<(Option<Verb>, String, String)> = Vec::new();
         let mut check = |verb: Option<Verb>, inputs: &[crate::ArgSpec]| {
             for input in inputs {
@@ -1723,29 +1774,34 @@ impl Floor {
             gated,
             every_gated,
             malformed,
-            refusing,
+            checked,
+            any_refusing,
         }
     }
 
     /// The action a request with `verb` is checked against for undeclared arguments
-    /// (ledger #5328), when that action opted in: the verb's own, `Source`'s for an
-    /// undeclared `Exists` (the floor's rule), and none for `Meta`, which the kernel
-    /// answers without entering the endpoint, or for any other undeclared verb.
-    fn refusing(&self, verb: Verb) -> Option<Arc<crate::ActionSpec>> {
-        if self.refusing.is_empty() || verb == Verb::Meta {
+    /// (ledger #5328, #5329): the verb's own, `Source`'s for an undeclared `Exists` (the
+    /// floor's rule), and none for `Meta`, which the kernel answers without entering the
+    /// endpoint, for any other undeclared verb, or for an open set. Returned when the
+    /// action opted in to refusing, or when `warn` asks for every checked action
+    /// ([`Undeclared::Warn`](crate::Undeclared::Warn)); whether it refuses is
+    /// [`ActionSpec::refuses_undeclared`](crate::ActionSpec::refuses_undeclared). ONE
+    /// selection for the refusal and the note, so the two never disagree.
+    pub(crate) fn checked(&self, verb: Verb, warn: bool) -> Option<Arc<crate::ActionSpec>> {
+        if !(warn || self.any_refusing) || verb == Verb::Meta {
             return None;
         }
-        let row = |v: Verb| {
-            self.refusing
-                .iter()
-                .find(|(declared, _)| *declared == v)
-                .map(|(_, spec)| spec.clone())
-        };
         let declares = |v: Verb| self.declared.iter().any(|(d, _)| *d == v);
-        match verb {
-            Verb::Exists if !declares(Verb::Exists) => row(Verb::Source),
-            _ => row(verb),
-        }
+        let row = match verb {
+            Verb::Exists if !declares(Verb::Exists) => Verb::Source,
+            _ => verb,
+        };
+        self.checked
+            .iter()
+            .find(|(declared, _)| *declared == row)
+            .map(|(_, spec)| spec)
+            .filter(|spec| warn || spec.refuses_undeclared)
+            .cloned()
     }
 
     /// The sentence refusing a request with `verb` because the description declares
@@ -2037,10 +2093,10 @@ struct Admission {
     /// The input and the sentence of a declaration the kernel cannot honor for this
     /// request's verb ([`Floor::malformed`]): the request is refused with it.
     malformed: Option<(String, String)>,
-    /// The action this request's arguments are checked against, when it opted in to
-    /// refusing undeclared ones and this kernel checks the endpoint ([`Floor::refusing`],
-    /// [`Endpoint::checks_arguments_remotely`]).
-    refusing: Option<Arc<crate::ActionSpec>>,
+    /// The action this request's arguments are checked against for undeclared ones, when
+    /// it opted in to refusing them or the kernel warns, and this kernel checks the
+    /// endpoint ([`Floor::checked`], [`Endpoint::checks_arguments_remotely`]).
+    checked: Option<Arc<crate::ActionSpec>>,
     /// Whether the refusal (or, for a `Meta`, the description) must answer as a name
     /// bound nowhere: see [`Floor::conceals`].
     conceal: bool,
@@ -2166,6 +2222,9 @@ impl Keep {
 #[derive(Default)]
 struct FloorMemo {
     entries: RwLock<HashMap<usize, FloorEntry>>,
+    /// Whether the kernel was built with [`Undeclared::Warn`](crate::Undeclared::Warn)
+    /// (ledger #5329): every checked action's row is admitted, not only an opted-in one's.
+    warn_undeclared: bool,
 }
 
 struct FloorEntry {
@@ -2243,8 +2302,8 @@ impl FloorMemo {
                 malformed: floor
                     .malformed(request.verb)
                     .map(|(input, sentence)| (input.to_string(), sentence.to_string())),
-                refusing: floor
-                    .refusing(request.verb)
+                checked: floor
+                    .checked(request.verb, self.warn_undeclared)
                     .filter(|_| !endpoint.checks_arguments_remotely()),
                 row,
                 shared,
@@ -2681,6 +2740,9 @@ struct Prepared<'f> {
     references: Option<Arc<References>>,
     row: u32,
     defaulted: Vec<String>,
+    /// The arguments the request's action does not accept, noted under
+    /// [`Undeclared::Warn`](crate::Undeclared::Warn) ([`UNDECLARED_NOTE`], ledger #5329).
+    undeclared: Vec<String>,
     /// The bindings with their declared defaults filled in, when any was; `None` reads
     /// the resolved ones as they are.
     filled: Option<Bindings>,
@@ -4343,6 +4405,48 @@ impl Kernel {
         &self.transport_arguments
     }
 
+    /// What this kernel does with an argument an action does not accept, when the action
+    /// did not opt in to refusing it (builder, ledger #5329, step 2 of
+    /// `docs/design/undeclared-arguments.md`). [`Undeclared::Ignore`](crate::Undeclared::Ignore),
+    /// the default, runs the request and says nothing.
+    /// [`Undeclared::Warn`](crate::Undeclared::Warn) runs it too, and adds the trace note
+    /// [`UNDECLARED_NOTE`] naming every such argument, so a host or a module author finds,
+    /// through the [`Tracer`] they already have, each request a kernel that refused by
+    /// default would refuse. An action that opted in
+    /// ([`ActionSpec::refuses_undeclared`](crate::ActionSpec::refuses_undeclared)) refuses
+    /// in either mode. Set it before the first request: the floor memo reads it.
+    ///
+    /// ```
+    /// use ikigai_core::{EndpointSpace, Kernel, Undeclared};
+    /// use std::sync::Arc;
+    ///
+    /// let kernel = Kernel::new(Arc::new(EndpointSpace::new()));
+    /// assert_eq!(kernel.undeclared_arguments(), Undeclared::Ignore);
+    /// let kernel = kernel.with_undeclared_arguments(Undeclared::Warn);
+    /// assert_eq!(kernel.undeclared_arguments(), Undeclared::Warn);
+    /// ```
+    pub fn with_undeclared_arguments(mut self, mode: crate::Undeclared) -> Self {
+        self.floors.warn_undeclared = mode == crate::Undeclared::Warn;
+        // A floor admitted under the other mode is not kept: rows are chosen per request,
+        // but drop the memo so the switch is total whenever it is made.
+        self.floors
+            .entries
+            .write()
+            .expect("floor memo lock")
+            .clear();
+        self
+    }
+
+    /// What this kernel does with an undeclared argument an action did not opt in to
+    /// refusing ([`with_undeclared_arguments`](Self::with_undeclared_arguments)).
+    pub fn undeclared_arguments(&self) -> crate::Undeclared {
+        if self.floors.warn_undeclared {
+            crate::Undeclared::Warn
+        } else {
+            crate::Undeclared::Ignore
+        }
+    }
+
     /// Install the **content store** an [`ArgRef::Content`] argument resolves through
     /// (builder, ledger #2240): inside the invocation whose request carries the id, and
     /// nowhere else ([`Invocation::content_body`]). The host keeps its own handle to put
@@ -5326,7 +5430,15 @@ impl Kernel {
         // simply not holding. Carrying the hop on the denial event is what stops
         // that from being invisible.
         let mut notes = vec![(DENIED_NOTE.to_string(), lacking.to_string())];
-        notes.extend(provenance_notes(trace, alias, answered, levels, &[], &[]));
+        notes.extend(provenance_notes(
+            trace,
+            alias,
+            answered,
+            levels,
+            &[],
+            &[],
+            &[],
+        ));
         notes.extend(scope_notes(scope));
         let event = TraceEvent {
             target: request.target.as_str().to_string(),
@@ -5370,7 +5482,15 @@ impl Kernel {
             return;
         };
         let mut notes = vec![(FAILED_NOTE.to_string(), error.kind().to_string())];
-        notes.extend(provenance_notes(trace, alias, answered, levels, &[], &[]));
+        notes.extend(provenance_notes(
+            trace,
+            alias,
+            answered,
+            levels,
+            &[],
+            &[],
+            &[],
+        ));
         notes.extend(scope_notes(scope));
         let event = TraceEvent {
             target: request.target.as_str().to_string(),
@@ -5498,7 +5618,15 @@ impl Kernel {
             LIMITED_NOTE.to_string(),
             request.target.as_str().to_string(),
         )];
-        notes.extend(provenance_notes(trace, alias, answered, levels, &[], &[]));
+        notes.extend(provenance_notes(
+            trace,
+            alias,
+            answered,
+            levels,
+            &[],
+            &[],
+            &[],
+        ));
         notes.extend(scope_notes(scope));
         let event = TraceEvent {
             target: request.target.as_str().to_string(),
@@ -6559,6 +6687,7 @@ impl Kernel {
             references,
             row,
             defaulted,
+            undeclared,
             filled,
             shared,
         } = {
@@ -6672,7 +6801,7 @@ impl Kernel {
                 capability,
                 (&trace, &scope, &run),
                 (span, parent, started, row, depth, buffer),
-                (alias, answered, levels, &defaulted, &collected),
+                (alias, answered, levels, &defaulted, &collected, &undeclared),
                 (consulted_at, entered.as_deref()),
                 incoming.as_ref(),
                 &mut miss,
@@ -6826,7 +6955,7 @@ impl Kernel {
                         &trace,
                         &scope,
                         &miss.offer,
-                        (alias, answered, levels, &defaulted, &collected),
+                        (alias, answered, levels, &defaulted, &collected, &undeclared),
                     ));
                 }
             };
@@ -6853,7 +6982,7 @@ impl Kernel {
                 incoming.as_ref(),
                 &mut why,
                 &trace,
-                (alias, answered, levels, &defaulted, &collected),
+                (alias, answered, levels, &defaulted, &collected, &undeclared),
             )?;
             trace_notes = notes;
             nothing_written = wrote_nothing;
@@ -6862,7 +6991,15 @@ impl Kernel {
         if request.verb == Verb::Meta {
             // Meta does not invoke the described endpoint, so it skips the note-merging
             // above; the rewrite and the answerer still have to show on the event.
-            trace_notes = provenance_notes(&trace, alias, answered, levels, &defaulted, &collected);
+            trace_notes = provenance_notes(
+                &trace,
+                alias,
+                answered,
+                levels,
+                &defaulted,
+                &collected,
+                &undeclared,
+            );
         }
 
         // Store an idempotent result unless it's volatile (`Always`). A time-based
@@ -7325,7 +7462,7 @@ impl Kernel {
             lacking,
             lacking_input,
             malformed,
-            refusing,
+            checked,
             conceal,
             defaults,
             binding_defaults,
@@ -7459,7 +7596,12 @@ impl Kernel {
         // and nothing stored (an `InvalidArgument` states no expiry). The prefill above
         // adds only declared names, so every name refused is one the caller sent. The one
         // rule is `ActionSpec::undeclared`, the one `urn:kernel:validate` reports.
-        if let Some(spec) = refusing {
+        // ★ AND UNDER `Undeclared::Warn` (ledger #5329, step 2): the same rule, on every
+        // action whose set is not open, names what a refusing kernel would refuse in the
+        // `undeclared` trace note, and the request runs as it would have. An action that
+        // opted in still refuses. Nothing is allocated unless a name is undeclared.
+        let mut undeclared_names: Vec<String> = Vec::new();
+        if let Some(spec) = checked {
             // Judged by the row's inputs (`Source`'s for an undeclared `Exists`), but
             // with the REQUEST's verb: the names the doors add on it, and the word the
             // sentence says.
@@ -7472,12 +7614,15 @@ impl Kernel {
                 Some(&self.transport_arguments),
             );
             if !undeclared.is_empty() {
-                return Err(crate::check::undeclared_refusal(
-                    &spec,
-                    request.verb,
-                    request.target.as_str(),
-                    &undeclared,
-                ));
+                if spec.refuses_undeclared {
+                    return Err(crate::check::undeclared_refusal(
+                        &spec,
+                        request.verb,
+                        request.target.as_str(),
+                        &undeclared,
+                    ));
+                }
+                undeclared_names = undeclared.into_iter().map(str::to_string).collect();
             }
         }
 
@@ -7526,6 +7671,7 @@ impl Kernel {
             references,
             row,
             defaulted,
+            undeclared: undeclared_names,
             filled,
             shared,
         });
@@ -7612,10 +7758,11 @@ impl Kernel {
             u32,
             bool,
         ),
-        (alias, answered, levels, defaulted, collected): (
+        (alias, answered, levels, defaulted, collected, undeclared): (
             Option<&AliasHop>,
             Option<&Iri>,
             &LevelPath,
+            &[String],
             &[String],
             &[String],
         ),
@@ -7638,6 +7785,7 @@ impl Kernel {
             levels,
             defaulted,
             collected,
+            undeclared,
             row,
             consulted_at,
             entered,
@@ -7762,10 +7910,11 @@ impl Kernel {
         incoming: Option<&Provenance>,
         why: &mut Uncached,
         trace: &Option<TraceScope>,
-        (alias, answered, levels, defaulted, collected): (
+        (alias, answered, levels, defaulted, collected, undeclared): (
             Option<&AliasHop>,
             Option<&Iri>,
             &LevelPath,
+            &[String],
             &[String],
             &[String],
         ),
@@ -7850,7 +7999,9 @@ impl Kernel {
         if trace.is_some() {
             // The rewrite and the answering space lead the endpoint's own notes.
             // No tracer means no notes to drain and no reason to take their lock.
-            notes = provenance_notes(trace, alias, answered, levels, defaulted, collected);
+            notes = provenance_notes(
+                trace, alias, answered, levels, defaulted, collected, undeclared,
+            );
             notes.append(&mut invocation.take_trace_notes());
         }
         // ★ AN OPEN-ENDED BODY ENDS AT THE RUN'S DEADLINE (ledger #2237). A one-shot
@@ -7920,10 +8071,11 @@ impl Kernel {
         trace: &Option<TraceScope>,
         scope: &Scope,
         offer: &Option<Arc<Offer>>,
-        (alias, answered, levels, defaulted, collected): (
+        (alias, answered, levels, defaulted, collected, undeclared): (
             Option<&AliasHop>,
             Option<&Iri>,
             &LevelPath,
+            &[String],
             &[String],
             &[String],
         ),
@@ -7976,7 +8128,7 @@ impl Kernel {
                 ));
             }
             notes.extend(provenance_notes(
-                trace, alias, answered, levels, defaulted, collected,
+                trace, alias, answered, levels, defaulted, collected, undeclared,
             ));
             notes.append(&mut invocation.take_trace_notes());
             self.trace_record(
@@ -9180,6 +9332,8 @@ impl Kernel {
                     seals: &self.seals,
                     aliases: self.aliases.as_deref(),
                     now: self.now_stamp(),
+                    transport: &self.transport_arguments,
+                    undeclared: self.undeclared_arguments(),
                 })
             }
             // Inspect the host scheduler (backend, threads, live task counts). Both
@@ -10128,6 +10282,8 @@ struct Hit<'x> {
     levels: &'x LevelPath,
     defaulted: &'x [String],
     collected: &'x [String],
+    /// The arguments noted under `Undeclared::Warn` ([`UNDECLARED_NOTE`], ledger #5329).
+    undeclared: &'x [String],
     /// The resolved endpoint's constraint-totals row (ledger #4096): what a hit on an
     /// entry that names no computing row (one the host stored itself) credits.
     row: u32,
@@ -10147,6 +10303,7 @@ impl Hit<'_> {
             self.levels,
             self.defaulted,
             self.collected,
+            self.undeclared,
         )
     }
 }
@@ -10158,6 +10315,7 @@ fn provenance_notes(
     levels: &LevelPath,
     defaulted: &[String],
     collected: &[String],
+    undeclared: &[String],
 ) -> Vec<(String, String)> {
     if trace.is_none() {
         return Vec::new();
@@ -10169,6 +10327,9 @@ fn provenance_notes(
     }
     notes.extend(defaulted_note(defaulted));
     notes.extend(collected_note(collected));
+    if !undeclared.is_empty() {
+        notes.push((UNDECLARED_NOTE.to_string(), undeclared.join(",")));
+    }
     notes
 }
 
