@@ -30,7 +30,7 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   escaped (`\u{1b}`, `\n`), so a caller's name cannot color the terminal or split the line. `urn:kernel:validate` adds an `rdfs:comment` for each name it accepts
   without a declaration, naming who accepts it.
 - **Undeclared-argument notes** (ledger #5329): under `Undeclared::Warn`, the trace note
-  `undeclared = if_digst,priorty` (`UNDECLARED_NOTE`), the names comma-joined as given, which a
+  `undeclared = if_digst,priorty` (`UNDECLARED_NOTE`), the names comma-joined in name order, control characters escaped, which a
   host's tracer prints. `urn:kernel:explain arguments=…` adds one `undeclared` line to its text
   face. The line names the arguments and says, in words, whether the kernel would refuse, note
   or ignore them, or why it does not check them. A control character in a name is shown escaped

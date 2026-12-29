@@ -550,7 +550,7 @@ fn write_undeclared(out: &mut String, verdict: &Undeclared) {
     let joined = |names: &[String]| {
         names
             .iter()
-            .map(|n| n.escape_debug().to_string())
+            .map(|n| crate::check::printable(n))
             .collect::<Vec<_>>()
             .join(",")
     };

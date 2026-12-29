@@ -897,7 +897,8 @@ pub const DEFAULTED_NOTE: &str = "defaulted";
 /// was collected, so a trace tells a streamed stage from a buffered one.
 pub const COLLECTED_NOTE: &str = "collected";
 
-/// The trace-note key naming, comma-joined in the order given, the arguments a request
+/// The trace-note key naming, comma-joined in name order (a request keeps its arguments
+/// sorted) and with a control character written as an escape, the arguments a request
 /// gave that its action does not accept, on a kernel built with
 /// [`Undeclared::Warn`](crate::Undeclared::Warn) (ledger #5329): `("undeclared",
 /// "if_digst,priorty")`. The request ran as it would have without the note; a kernel that
@@ -7622,7 +7623,10 @@ impl Kernel {
                         &undeclared,
                     ));
                 }
-                undeclared_names = undeclared.into_iter().map(str::to_string).collect();
+                undeclared_names = undeclared
+                    .into_iter()
+                    .map(crate::check::printable)
+                    .collect();
             }
         }
 

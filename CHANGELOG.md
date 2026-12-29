@@ -39,7 +39,7 @@
   `docs/design/undeclared-arguments.md`). `Kernel::with_undeclared_arguments(Undeclared::Warn)`
   runs every request as before. Each request whose action does not accept an argument also
   gets the trace note `UNDECLARED_NOTE`, for example `undeclared = if_digst,priorty`. It names
-  every such argument, in the order given, through the mechanism `defaulted` and `collected`
+  every such argument, in name order, with control characters escaped, through the mechanism `defaulted` and `collected`
   use, and a cached answer carries it too. The rule is the one the opt-in refusal uses
   (`ActionSpec::undeclared_on` with the kernel's transport names), applied to every action whose
   set is not `Open`. So a declared input, `as`, a blank `content` on a write and a registered

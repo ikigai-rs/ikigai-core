@@ -9,7 +9,7 @@
 //! What these pin, for `Kernel::with_undeclared_arguments(Undeclared::Warn)`:
 //!
 //! 1. the request runs as before, and the `undeclared` note names every undeclared argument,
-//!    in the order given, and nothing else: not a declared input, a registered transport
+//!    in name order, and nothing else: not a declared input, a registered transport
 //!    name, `as` or a blank `content` (a non-blank `content` is named);
 //! 2. `Ignore`, the default, adds nothing;
 //! 3. an action that opted in still refuses under `Warn`;
@@ -206,7 +206,7 @@ fn warn_runs_the_request_and_names_every_undeclared_argument_and_nothing_else() 
     assert_eq!(
         tracer.undeclared(ITEM).as_deref(),
         Some("if_digst,priorty"),
-        "in the order given; no declared input, transport name or `as`"
+        "in name order; no declared input, transport name or `as`"
     );
     let count = tracer
         .notes(ITEM)
@@ -251,6 +251,26 @@ fn no_note_for_a_transport_name_as_or_a_blank_content() {
         request(Verb::Source, &[("as", "text/plain"), ("received", "now")]),
     );
     assert_eq!(tracer.undeclared(ITEM).as_deref(), Some("received"));
+}
+
+/// A caller chooses the names, and a host may print the note as it is: a line break or a
+/// terminal escape in a name arrives as text. The names are in name order, not the
+/// caller's, because a request keeps its arguments sorted.
+#[test]
+fn the_note_is_printable_and_in_name_order() {
+    let recorder = Recorder::new(item(vec![guarded_sink()]));
+    let kernel = kernel_of(&recorder, Undeclared::Warn);
+    let (_, tracer) = traced(
+        &kernel,
+        request(
+            Verb::Sink,
+            &[("zz", "1"), ("a\nERROR forged", "1"), ("b\u{1b}[31m", "1")],
+        ),
+    );
+    assert_eq!(
+        tracer.undeclared(ITEM).as_deref(),
+        Some("a\\nERROR forged,b\\u{1b}[31m,zz")
+    );
 }
 
 // ------------------------------------------------------------- 2. Ignore
