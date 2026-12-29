@@ -29,6 +29,12 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   12 names the action takes, and giving the next step. A control character in a name is shown
   escaped (`\u{1b}`, `\n`), so a caller's name cannot color the terminal or split the line. `urn:kernel:validate` adds an `rdfs:comment` for each name it accepts
   without a declaration, naming who accepts it.
+- **Undeclared-argument notes** (ledger #5329): under `Undeclared::Warn`, the trace note
+  `undeclared = if_digst,priorty` (`UNDECLARED_NOTE`), the names comma-joined in name order, control characters escaped, which a
+  host's tracer prints. `urn:kernel:explain arguments=…` adds one `undeclared` line to its text
+  face. The line names the arguments and says, in words, whether the kernel would refuse, note
+  or ignore them, or why it does not check them. A control character in a name is shown escaped
+  on that line.
 - **Listener refusals**: `src/listener.rs` names values that must be inline, nonblank bodies, unsupported faces, and the bounds on listener requests. When a
   run deadline ends a waiting drain, the message is `timeout: the listener run's deadline passed`;
   an ordinary elapsed wait with no cuts answers `cuts 0` instead.

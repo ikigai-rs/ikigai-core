@@ -1,7 +1,8 @@
 # Refusing arguments an action does not declare
 
-Status: design spike (ledger #5188). **Proposed, pending Brian's decision.** This note changes
-no code. Every claim about today's behavior cites ikigai-core at
+Status: design spike (ledger #5188). Decisions 1-4 and 6-8 accepted by the owner on
+2026-12-27; decision 5 is out of scope. Step 1 is built (ledger #5328), and step 2 is built
+(ledger #5329, see section 4). This note changes no code. Every claim about today's behavior cites ikigai-core at
 [`2c6cf19`](https://github.com/ikigai-rs/ikigai-core/tree/2c6cf194f4683af84ddb4b129d4151e7cfd34091)
 (relative links below) or another repository's `main` at the commit given in
 [Sources](#sources). Types and methods marked *proposed* are sketches to decide on.
@@ -378,6 +379,25 @@ logging of its own; the tracer is its existing tracing. The opted-in actions sti
 this mode. A host turns it on, runs its suites and its traffic, and greps its trace for
 `undeclared`. Gonk's access log can print the note without a change to its line format. A module
 author runs their tests on a kernel built with `Warn` and gets the list for their own requests.
+
+*As built (ledger #5329), checked against main at `290431f`:* `Undeclared::Ignore` and
+`Undeclared::Warn` in `check.rs`, `Kernel::with_undeclared_arguments`, and the note key
+`UNDECLARED_NOTE`. Step 1's per-verb row of opted-in actions became one row per action whose
+set is not `Open` (`Floor::checked`). The refusal and the note read that one row and one call
+to `ActionSpec::undeclared_on`, so they cannot disagree. Two claims above moved:
+
+- **`urn:kernel:explain` showed no trace note**, `defaulted` included, and it never saw the
+  explained request's arguments. It took only `target`, `verb` and `scopes`. So "the note
+  reaches `urn:kernel:explain`" needed a new input. `explain` now takes `arguments` (`name` or
+  `name=value`, where `content=` is a blank content). Its text face then gains an `undeclared`
+  line, decided by the same row and rule. The Turtle face has no term for it yet and is
+  unchanged.
+- **The selection is per verb, not per action.** "Every request that the step-3 default would
+  refuse" includes an undeclared `Exists` on an endpoint that declares `Source`, judged by
+  `Source`'s row as the floor is. It excludes `Meta`, any other undeclared verb, and an
+  endpoint whose `checks_arguments_remotely()` is true.
+
+The line numbers above (`kernel.rs:890`-898, `:942`) still hold at `290431f`.
 
 **Step 3: default.** One minor release after Warn ships, `Undeclared::Refuse` becomes the default:
 every `Closed` or `Envelope` action refuses. `Undeclared::Warn` stays available, so a host

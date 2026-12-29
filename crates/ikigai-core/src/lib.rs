@@ -179,8 +179,8 @@ pub use capability::{
     PRINCIPAL_SCOPE_PREFIX,
 };
 pub use check::{
-    AcceptedBy, ProposedArgs, TransportArguments, Violation, ViolationKind, ViolationPath,
-    GIVEN_TWICE, UNDECLARED_LISTED,
+    AcceptedBy, ProposedArgs, TransportArguments, Undeclared, Violation, ViolationKind,
+    ViolationPath, GIVEN_TWICE, UNDECLARED_LISTED,
 };
 pub use confine::Confine;
 pub use content::{ContentHasher, ContentId, ContentIdError};
@@ -223,7 +223,7 @@ pub use kernel::{
     ENTERED_NOTE, FAILED_NOTE, FAILURE_CACHED_NOTE, GRANTED_FOR_NOTE, GRANTED_NOTE, KEPT_NOTE,
     LEAF_NOTE, LEAF_VARIES_NOTE, LEVEL_NOTE, LIMITED_NOTE, META_LOSSY_ARG, PREFIX_NOTE,
     REVALIDATED_NOTE, SCOPE_CLOCK_NOTE, SCOPE_MISS_NOTE, SCOPE_NOTE, SEALED_NOTE, UNCACHED_NOTE,
-    UNDECLARED_FAILURE_NOTE, VERB_NOTE,
+    UNDECLARED_FAILURE_NOTE, UNDECLARED_NOTE, VERB_NOTE,
 };
 pub use leaf::{ContextReads, LeafIdentity};
 pub use listen::{
