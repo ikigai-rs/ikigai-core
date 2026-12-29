@@ -2668,6 +2668,19 @@ impl<'a> Invocation<'a> {
             .await
     }
 
+    /// Record that this run read its resolution chain through selection: it reached out,
+    /// it needs its whole chain (ledger #4984), and its answer hangs from
+    /// [`BINDINGS_THREAD`](crate::BINDINGS_THREAD) (ledger #5409). What a selection finds,
+    /// "nothing" included, is a function of the set of bindings, so a change to that set
+    /// (a cut of the thread) drops the answer; and a failure the endpoint answers after
+    /// selecting carries the thread to the composite that catches it, as
+    /// [`depends_on`](Self::depends_on) does.
+    fn record_selection(&self) {
+        self.recorded.reached_out.store(true, Ordering::Relaxed);
+        self.recorded.selected.store(true, Ordering::Relaxed);
+        self.depends_on(crate::kernel::BINDINGS_THREAD);
+    }
+
     /// Plan a transreptor chain converting media type `from` → `to` over what
     /// **this invocation's resolution chain** can resolve — the same chain its
     /// sub-requests run in — or `None` if there's no kernel
@@ -2682,9 +2695,16 @@ impl<'a> Invocation<'a> {
     /// inside a [`confine`](Self::confine) the plan names only transreptors the
     /// severed chain reaches, and under a host-injected corridor a transreptor the
     /// corridor shadows is the one named — exactly what the step would resolve to.
+    ///
+    /// **What the answer then depends on** (ledger #5409): the selection's result,
+    /// "no plan" included, is a function of every binding the chain holds, so the answer
+    /// this invocation returns hangs from [`BINDINGS_THREAD`](crate::BINDINGS_THREAD), as
+    /// every `Meta` answer does. A binding change ([`Swappable::swap`](crate::Swappable::swap),
+    /// a dynamic space's install, [`Kernel::bindings_changed`](crate::Kernel::bindings_changed))
+    /// drops it, and a `NotFound` or `Unresolved` answered after selecting carries the
+    /// thread to the composite that catches it.
     pub fn select_transreptor(&self, from: &str, to: &str) -> Option<Vec<TransreptionStep>> {
-        self.recorded.reached_out.store(true, Ordering::Relaxed);
-        self.recorded.selected.store(true, Ordering::Relaxed);
+        self.record_selection();
         self.issuer?.select_transreptor_in(from, to, &self.scope)
     }
 
@@ -2692,14 +2712,21 @@ impl<'a> Invocation<'a> {
     /// [`TransreptionPolicy`] — how an endpoint that has its caller's consent (an
     /// `lossy=allow` argument of its own, say) plans through a declared projection.
     /// The plan reports each lossy step; the endpoint decides what to tell its caller.
+    ///
+    /// **What the answer then depends on** (ledger #5409): the selection's result,
+    /// "no plan" included, is a function of every binding the chain holds, so the answer
+    /// this invocation returns hangs from [`BINDINGS_THREAD`](crate::BINDINGS_THREAD), as
+    /// every `Meta` answer does. A binding change ([`Swappable::swap`](crate::Swappable::swap),
+    /// a dynamic space's install, [`Kernel::bindings_changed`](crate::Kernel::bindings_changed))
+    /// drops it, and a `NotFound` or `Unresolved` answered after selecting carries the
+    /// thread to the composite that catches it.
     pub fn select_transreptor_with(
         &self,
         from: &str,
         to: &str,
         policy: &TransreptionPolicy,
     ) -> Option<Vec<TransreptionStep>> {
-        self.recorded.reached_out.store(true, Ordering::Relaxed);
-        self.recorded.selected.store(true, Ordering::Relaxed);
+        self.record_selection();
         self.issuer?
             .select_transreptor_in_with(from, to, &self.scope, policy)
     }
@@ -2712,9 +2739,16 @@ impl<'a> Invocation<'a> {
     /// can surface "what you can do with what's on the canvas," then issue the chosen
     /// one — and inside a [`confine`](Self::confine) the list never names a root-only
     /// action the confined sub-request could not then resolve.
+    ///
+    /// **What the answer then depends on** (ledger #5409): the selection's result,
+    /// "an empty list" included, is a function of every binding the chain holds, so the answer
+    /// this invocation returns hangs from [`BINDINGS_THREAD`](crate::BINDINGS_THREAD), as
+    /// every `Meta` answer does. A binding change ([`Swappable::swap`](crate::Swappable::swap),
+    /// a dynamic space's install, [`Kernel::bindings_changed`](crate::Kernel::bindings_changed))
+    /// drops it, and a `NotFound` or `Unresolved` answered after selecting carries the
+    /// thread to the composite that catches it.
     pub fn select_action(&self, present: &[&str]) -> Vec<ActionMatch> {
-        self.recorded.reached_out.store(true, Ordering::Relaxed);
-        self.recorded.selected.store(true, Ordering::Relaxed);
+        self.record_selection();
         match self.issuer {
             Some(issuer) => issuer.select_action_in(present, &self.scope),
             None => Vec::new(),

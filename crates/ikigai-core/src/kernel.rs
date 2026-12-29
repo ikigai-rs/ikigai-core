@@ -8761,6 +8761,14 @@ impl Kernel {
     /// every `Meta` answer and the per-endpoint floor memo are recomputed on their
     /// next read instead of describing a root that no longer exists.
     ///
+    /// **Answers that selected** (ledger #5409): an answer whose run called
+    /// [`Invocation::select_transreptor`](crate::Invocation::select_transreptor),
+    /// [`select_transreptor_with`](crate::Invocation::select_transreptor_with) or
+    /// [`select_action`](crate::Invocation::select_action) hangs from [`BINDINGS_THREAD`]
+    /// too, because what a selection finds ("nothing" included) is a function of the
+    /// whole binding set. This call drops every such answer, wherever in the chain the
+    /// change was; an answer whose run made no selection is not dropped by it.
+    ///
     /// **When to call it.** After any change to what a name resolves to: a space with
     /// interior mutability took a new binding (a discovery mount table gained a peer,
     /// a module host reloaded code under a name), or the host swapped a space inside
