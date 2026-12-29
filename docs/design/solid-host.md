@@ -1,6 +1,7 @@
 # An ikigai Solid host: the Solid Protocol over ikigai resources, ACLs as grants, Solid-OIDC
 
-**Status:** design spike (ledger #5032), 2026-12-16, reworked 2026-12-23 after the first review.
+**Status:** design spike (ledger #5032), 2026-12-16, reworked 2026-12-23 after the first review,
+accepted 2026-12-29 with one change: SPARQL Update follows version one (decision 7).
 Nothing here is built. The only code is a test-only prototype of the authorization translation
 and the per-request mode check,
 [`crates/ikigai-core/tests/solid_host.rs`](../../crates/ikigai-core/tests/solid_host.rs). No
@@ -149,7 +150,7 @@ prototype's `Pod::required` is this table as code, and the tests named in the la
 | `PUT`, existing | `Sink` | Write on the target | Replaces. A `PUT` to a container may set only its own triples; containment in the body is refused `409`. |
 | `PUT`, creating | `Sink` | Append on the nearest existing container; Append on each missing intermediate container; Write on the target | WAC 1.0: "_Creating_ a new resource requires `acl:Append` and/or `acl:Write` access to the container as well as `acl:Write` access to the (new) resource." `creating_checks_the_container_and_the_resource_to_be_created`. |
 | `POST` to a container | `Sink` on a minted name | Append on the container; Append on the name to be created | WAC 1.0: "When an operation requests to create a resource as a member of a container resource, the server MUST match an Authorization allowing the `acl:Append` or `acl:Write` access privilege (as needed by the operation) on the resource to be created." A POST only adds, so Append is what it needs; Write includes it. The host mints `{container}{id}` (a random 128-bit id, base32) and answers `201` with `Location`. `Slug` is a hint: honored only when it is one safe segment, free, and does not end in `.acl`. |
-| `PATCH`, existing | `Sink` with the patch as its argument | By what the patch does, on the target (below) | N3 Patch, and the SPARQL Update subset if decision 7 says so. `a_patch_is_checked_by_what_it_does`. |
+| `PATCH`, existing | `Sink` with the patch as its argument | By what the patch does, on the target (below) | N3 Patch, and later the SPARQL Update subset (decision 7, B4a). `a_patch_is_checked_by_what_it_does`. |
 | `PATCH`, creating | `Sink` | The container checks of a creating `PUT`, then the patch's own modes on the target | Only an insert-only patch with no `where` can create; one with deletes or a `where` on a missing resource is `409` (nothing to match). |
 | `DELETE` | `Delete` | Write on the target and Write on its container | WAC 1.0: "`acl:Write` access privilege on the resource and the containing container". A non-empty container is `409`; the pod root and its ACL are `405`, and `DELETE` is left out of their `Allow`. The resource's ACL document goes in the same write (below). |
 | any verb on an ACL document | as above | Control on its **subject**, never Read or Write | Below, "The ACL document". `an_acl_document_needs_control_on_its_subject`. |
@@ -229,7 +230,7 @@ matching with one solution, with no rules, no `=>` and no inference, so it needs
 and a basic graph pattern matcher, not a reasoner. If ledger #5029 adopts eyeron, nothing here
 changes; the only shared piece is N3 syntax, and oxttl parses it today.
 
-**SPARQL Update** (`application/sparql-update`) is decision 7. SolidOS prefers it when offered, and
+**SPARQL Update** (`application/sparql-update`) follows version one (decision 7, B4a). SolidOS prefers it when offered, and
 ikigai-store already applies it to one named graph with per-graph scopes. Offered, it is
 restricted to `INSERT DATA`, `DELETE DATA` and one `DELETE {…} INSERT {…} WHERE {…}` on the
 target document's graph alone; anything naming another graph is refused `422`. Its modes are the
@@ -880,7 +881,8 @@ Each is one pull request with its own tests, in order. Sizes are rough.
 | B1 | The name map: `https` URL to `urn:solid:document:` and `urn:solid:acl:` and back | A pure function with vectors (percent-encoding, trailing `/`, the pod root, every `….acl` URL to the ACL space, refusal of `..` and empty segments, the WebID key encoding). Small. |
 | B2 | Documents: `Source`, `Sink`, `Delete` over the mount's own store graphs and content-store bytes, Turtle and JSON-LD faces, ETag, `If-Match` and `If-None-Match` | Round-trip tests per face; per-document size bounds enforced. Medium. |
 | B3 | Containers: the containment view, the composition, intermediate containers, `POST` minting and `Slug`, `409` on containment writes and non-empty deletes; **`DELETE` removes the resource's ACL document in the same write and cuts `urn:solid:acl:pod:{pod}`** | Tests on a nested pod; the containment thread is cut by create and delete and not by update; a resource deleted and created again at the same name is not governed by its predecessor's ACL (the prototype's `deleting_a_resource_deletes_its_acl_and_cuts_the_acl_thread`, against real storage). Medium. |
-| B4 | N3 Patch (and the SPARQL Update subset if decision 7 says yes) | The Protocol's `409` and `422` cases as tests; the mode table per patch shape (a Write-only agent refused a deleting patch); bounds on body, `where` and document. Medium. |
+| B4 | N3 Patch | The Protocol's `409` and `422` cases as tests; the mode table per patch shape (a Write-only agent refused a deleting patch); bounds on body, `where` and document. Medium. |
+| B4a | The SPARQL Update subset, first after version one (B1 to B10) | `Accept-Patch` lists it; the mode table per operation, the same as N3 Patch's; anything naming another graph refused `422`; bounds on body, `WHERE` and time. Small to medium. |
 | B5 | WAC translation and the per-request check: the prototype made real, reading Turtle with oxttl; the ACL `Sink` that refuses with `422` (including a parse failure); Control-on-subject for every verb on an ACL document; the owner's Control; the grant composition and its golden thread | The prototype's twelve tests moved over and passing against Turtle input; bounds on ACL count, authorizations and group size. Medium. |
 | B6 | Solid-OIDC resource server: the DPoP proof (every section 3 check, the replay cache that refuses when full, nonces), the token, issuer discovery and keys, WebID profile check, issuer policy | Tests with a fixed key and clock, one per check; `Bearer` refused; each bound tested. **Depends on** the Rust DPoP library decision in ikigai-rs/ikigai-http pull request 61. Medium. |
 | B6a | The outbound fetcher: public addresses only on the resolved address, connect to the checked address, redirects rechecked, limits for unauthenticated starts, capped cache lifetimes | Tests with a stub resolver: each refused range, a name resolving to one public and one private address, a redirect to a private address, a DNS answer that changes between two lookups, the concurrency and failure limits. Small to medium. |
@@ -921,7 +923,7 @@ code or color stands alone. The pages the Solid apps draw are those apps' own, n
 
 ## Decisions for Brian
 
-Each has a recommendation. None is taken.
+All fifteen recommendations were accepted on 2026-12-29, decision 7 with a change of order.
 
 1. **Target.** Build against Solid Protocol 0.11.0, WAC 1.0.0, Solid-OIDC 0.1.0 and
    Notifications 0.3.0 now; add an LWS door when LWS Protocol 1.0 is at CR and its OAuth profile's
@@ -946,7 +948,8 @@ Each has a recommendation. None is taken.
    passkeys is B11, later. *Recommended.* Building B11 first delays every app working.
 7. **SPARQL Update beside N3 Patch:** offer the restricted subset, with the same mode rules.
    *Recommended:* SolidOS prefers it and the store already applies it. Saying no keeps one patch
-   path and SolidOS still works through N3 Patch.
+   path and SolidOS still works through N3 Patch. **Accepted 2026-12-29, in this order:** version
+   one serves N3 Patch only and does not offer SPARQL Update; B4a adds it straight after.
 8. **Notification channels:** StreamingHTTPChannel2023 first, then WebSocketChannel2023 with the
    single-use, hashed, short-lived URL token in the Tokens section. *Recommended.* The alternative
    is no WebSocket channel, which some apps need.
