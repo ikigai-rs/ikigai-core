@@ -1,7 +1,9 @@
 # An ikigai Solid host: the Solid Protocol over ikigai resources, ACLs as grants, Solid-OIDC
 
 **Status:** design spike (ledger #5032), 2026-12-16, reworked 2026-12-23 after the first review,
-accepted 2026-12-29 with one change: SPARQL Update follows version one (decision 7).
+accepted 2026-12-29 with one change: SPARQL Update follows version one (decision 7). A second set
+of decisions the same day (16 to 24, at the end) gives each pod its own host name and lets an owner
+limit an app; it changes decisions 1, 3, 12 and 13.
 Nothing here is built. The only code is a test-only prototype of the authorization translation
 and the per-request mode check,
 [`crates/ikigai-core/tests/solid_host.rs`](../../crates/ikigai-core/tests/solid_host.rs). No
@@ -125,11 +127,20 @@ Solid names a resource by an `https` URL with slash semantics; ikigai names it b
 kernel resolves. The door rewrites one to the other, and nothing else does:
 
 ```text
-https://{origin}/{pod}/{path}       <->   urn:solid:document:pod:{pod}:path:{path}
-https://{origin}/{pod}/{path}.acl   <->   urn:solid:acl:pod:{pod}:path:{path}
+https://{host of the pod}/{path}       <->   urn:solid:document:pod:{pod}:path:{path}
+https://{host of the pod}/{path}.acl   <->   urn:solid:acl:pod:{pod}:path:{path}
 ```
 
-`{pod}` is one path segment; `{path}` is the rest, verbatim (percent-encoding kept, never
+**Each pod has its own host name** (decision 16): a name under a domain used only for pods, or the
+person's own domain. The door finds the pod by the request's host in a table, and a pod may have
+several host names, one of them canonical. A host the table does not hold is refused (`421`) and
+never falls back to a pod. Sign-in is served on a different domain, never on a pod's or on its
+parent. The reason is the Solid Security Considerations: on one shared web origin, a page stored in
+one pod can act for the person who opens it on every other pod. A server with one owner may keep
+one origin and put pods at paths, `https://{origin}/{pod}/{path}`, as a setting; the `urn:solid:`
+names are the same either way.
+
+`{pod}` is one segment, the pod's key; `{path}` is the rest, verbatim (percent-encoding kept, never
 decoded, so one URL has one name). A path ending in `/` names a container. The pod root is
 `urn:solid:document:pod:{pod}:path:` (an empty path). **Every URL whose last segment ends in
 `.acl` is an ACL document**, mapped to the ACL space and never to a document, so no document can
@@ -373,6 +384,8 @@ read is back.
 | `acl:Read`, `acl:Append`, `acl:Write`, `acl:Control` | the four modes; Write includes Append |
 | An authorization **without** `acl:origin` | honored for requests from **every** web origin, and for requests with no `Origin` (below) |
 | An `acl:mode` outside the four | **ignored**, as WAC 1.0 section 7.2 requires ("MUST continue processing the access modes as if those properties were not present", and they "MUST NOT cause increased access"). Not refused, since ignoring a grant can only narrow. The storage description lists each ignored mode by document for the owner. `an_unknown_mode_grants_nothing_and_fails_nothing`. |
+| `acl:condition` with `acl:ClientCondition` or `acl:IssuerCondition` (WAC 1.1 draft) | honored (decision 18): the app is the verified token's client and the provider is its issuer. Every condition on an authorization must hold. |
+| `acl:condition` of a type this host does not know | **refused**, `422` on writing and fail closed on import. The draft tells a server to ignore it, which grants more than the author meant. |
 | `acl:origin` | **refused.** A capability does not carry the requesting web origin, and any non-browser client can claim one, so honoring it would mean trusting a header. Ignoring it would widen access. |
 | `acl:agentGroup` with a group document **in another origin** | **refused.** Membership would be fetched from a party the pod does not control, at request time, and a fetch failure would have to decide access. Deferred (below). |
 | `acl:accessTo` or `acl:default` naming any other resource | **refused**, rather than silently ignored |
@@ -391,7 +404,8 @@ and Solid-OIDC already binds the token to the client that signed in (`azp`) and 
 DPoP key, so a page on another origin cannot use a token it does not hold. Following section
 5.3.2 literally would refuse every non-public browser request, since neither target app writes
 `acl:origin` in the sharing calls listed above. The cost is stated plainly: an agent who signs
-in to a hostile app gives that app their access. That is decision 3.
+in to a hostile app gives that app their access, unless the owner limits the app with a client
+condition (decision 18). That is decision 3.
 
 **Refused means refused by name, at two points.** A `PUT` or `PATCH` of an ACL document that
 uses a refused feature is answered `422`, naming each authorization and feature, so a stored ACL
@@ -704,8 +718,14 @@ list. So:
   decision for core and for ikigai-store (decision 13's alternative), not something this host
   should assume.
 
+**One store per pod** (decision 19). Each pod has its own directory and store, opened when it is
+asked for and closed when it has been idle, so copying, restoring, moving or deleting one person's
+data is a file operation, and damage reaches one person. Measured with ikigai-store 0.7.3 on one
+Mac: 0.6 to 0.8 MB of disk and 4.3 MB of memory while open, 5 to 8 ms to open. ikigai-store leaves
+an old log behind on each opening (ledger #5439); that is fixed before stores open on demand.
+
 **The storage record** is an atom, `urn:solid:storage:pod:{pod}`: the owner's WebID (Solid: "MUST
-keep track of at least one owner"), the root URL, the quota, and the operator's ceiling (which
+keep track of at least one owner"), the root URL, the machine and store that hold the pod, the quota, and the operator's ceiling (which
 modes ACLs may grant). It is written by the operator, never through the Solid door.
 
 **The storage description** (Protocol: a `Link rel="http://www.w3.org/ns/solid/terms#storageDescription"`
@@ -738,8 +758,9 @@ named key.
 | A container's member list | `urn:solid:containment:pod:{pod}:path:{path}` | view over the names under the path; its golden thread of the same name is cut by member create and delete |
 | A container as served | the container's document, joined with its containment | composition, cached |
 | One ACL document | `urn:solid:acl:pod:{pod}:path:{path}` | atom, mutable, written with Control on its subject, validated (`422`), deleted with its subject |
+| Which pod a host name serves | `urn:solid:storage:host:{host}` | atom, operator-written |
 | Which paths have an ACL | `urn:solid:acl:pod:{pod}` | view; also the golden thread every ACL write and ACL deletion cuts |
-| What one agent is granted in a pod | `urn:solid:grant:pod:{pod}:agent:{webid}` (percent-encoded, section 3), `…:agent:public` | composition over the pod's ACLs and local groups, under the ceiling |
+| What one agent is granted in a pod, through one app and one provider | `urn:solid:grant:pod:{pod}:agent:{webid}:client:{client}:issuer:{issuer}` (each percent-encoded, section 3), `…:agent:public` | composition over the pod's ACLs and local groups, under the ceiling |
 | The storage description | `urn:solid:storage-description:pod:{pod}` | view |
 | Usage against the quota | `urn:solid:quota:pod:{pod}` | view |
 | One notification channel | `urn:solid:channel:pod:{pod}:id:{id}` | atom, in memory: subscriber, topic, type, expiry, captured scope set |
@@ -747,7 +768,7 @@ named key.
 | One trusted or denied issuer (operator configuration) | `urn:solid:issuer:id:{digest}` | atom |
 | The issuer policy | `urn:solid:issuer` | set |
 
-The HTTP faces are the door's, not resources: `https://{origin}/{pod}/{path}` maps to the
+The HTTP faces are the door's, not resources: `https://{host of the pod}/{path}` maps to the
 document or container; `{path}.acl` to the ACL document (WAC's `Link rel="acl"`); the storage
 description and channels at fixed paths under the pod root.
 
@@ -840,9 +861,10 @@ DPoP-bound access tokens (today only its security considerations describe them).
    with `USERS_ALICE_WEBID`, `USERS_BOB_WEBID`, `USERS_ALICE_CLIENTID`, `USERS_ALICE_CLIENTSECRET`
    (and bob's), `SOLID_IDENTITY_PROVIDER`, `TEST_CONTAINER` and `ALLOW_SELF_SIGNED_CERTS=true` in
    `ci.env`, from CI secrets for the client credentials.
-4. Report only at first (`--ignore-failures`, the report uploaded as an artifact), then gate:
-   the job fails on any failure not listed in a checked-in tolerable-failures file, and each
-   listed failure names its deferral below.
+4. Report, and do not gate (decision 21): `--ignore-failures`, the report uploaded as an artifact
+   and published with the harness version, the date and the counts. Each failure names its deferral
+   below or its bug. The gate is this repository's own tests, each quoting the rule it checks. The
+   harness becomes a gate again when it has a maintained release; look again by 2027-07-01.
 
 The LWS test suite (<https://github.com/lws-contrib/lws-test-suite>) is the conformance oracle
 for the LWS door when it comes.
@@ -878,7 +900,7 @@ Each is one pull request with its own tests, in order. Sizes are rough.
 
 | # | Item | Bound and done-when |
 |---|---|---|
-| B1 | The name map: `https` URL to `urn:solid:document:` and `urn:solid:acl:` and back | A pure function with vectors (percent-encoding, trailing `/`, the pod root, every `….acl` URL to the ACL space, refusal of `..` and empty segments, the WebID key encoding). Small. |
+| B1 | The name map: the request's host to a pod, then the `https` URL to `urn:solid:document:` and `urn:solid:acl:` and back | A pure function over the host table with vectors (host letter case and port, a person's own domain, the one-owner setting, an unknown host refused, percent-encoding, trailing `/`, the pod root, every `….acl` URL to the ACL space, refusal of `..` and empty segments, the WebID key encoding). Small. |
 | B2 | Documents: `Source`, `Sink`, `Delete` over the mount's own store graphs and content-store bytes, Turtle and JSON-LD faces, ETag, `If-Match` and `If-None-Match` | Round-trip tests per face; per-document size bounds enforced. Medium. |
 | B3 | Containers: the containment view, the composition, intermediate containers, `POST` minting and `Slug`, `409` on containment writes and non-empty deletes; **`DELETE` removes the resource's ACL document in the same write and cuts `urn:solid:acl:pod:{pod}`** | Tests on a nested pod; the containment thread is cut by create and delete and not by update; a resource deleted and created again at the same name is not governed by its predecessor's ACL (the prototype's `deleting_a_resource_deletes_its_acl_and_cuts_the_acl_thread`, against real storage). Medium. |
 | B4 | N3 Patch | The Protocol's `409` and `422` cases as tests; the mode table per patch shape (a Write-only agent refused a deleting patch); bounds on body, `where` and document. Medium. |
@@ -889,8 +911,13 @@ Each is one pull request with its own tests, in order. Sizes are rough.
 | B7 | The HTTP door: `Link`, `WAC-Allow`, `Accept-Patch`, `Accept-Post`, `Accept-Put`, `Allow`, CORS, status mapping, error bodies in words | Request-in, response-out tests per header. Medium. |
 | B8 | Storage record (with `format`), storage description, quotas (`507`) | Tests for each bound, for the description's links, and for refusing a newer `format`. Small. |
 | B9 | Notifications: StreamingHTTPChannel2023, then WebSocketChannel2023 with the Tokens limits; revocation by re-translation before each delivery | Level-triggered tests (a failed write sends nothing; an ACL edit that removes Read closes a live channel before its next delivery; overflow closes the channel). Needs push.md's record. Medium. |
-| B10 | The conformance CI job | Report-only first, then gated with a tolerable-failures file. Small to medium. |
-| B11 | The host's own identity provider with passkeys | Discovery, PKCE, DPoP-bound tokens and refresh tokens, Client ID Documents, a passkey ceremony. Large; after decision 6. |
+| B10 | The conformance CI job | Report only, never a gate (decision 21). Small to medium. |
+| B11 | The host's own identity provider with passkeys | Discovery, PKCE, DPoP-bound tokens and refresh tokens, Client ID Documents, a passkey ceremony, on a domain of its own. Large; after decision 6. |
+| B12 | An identity at a name outside the pod (decision 17) | Sign-in works when the name redirects to the pod's profile and when the name's host serves a small identity document; moving a pod changes no access rule; `solid:oidcIssuer` is protected for the outside WebID too. Small to medium. |
+| B13 | A new pod's first files, from a template (decision 20) | Profile, private preferences, public and private type index, root ACL, in one write; a failure part way leaves no pod. Small. |
+| B14 | Export and import | One archive of ordinary files with ACLs and a manifest of digests; a changed or missing file is refused and nothing is written; the export is opened in one other Solid server. **Before anyone outside the project keeps data here.** Medium. |
+| B15 | Delete a pod | Live channels closed, data and ACLs removed, the address refused and never given to someone else. Small. |
+| B16 | A Solid client connector (proposed, not decided) | Another server's pod in a person's own space: that person only, read, bounded, never written to disk. Medium. |
 
 ---
 
@@ -977,3 +1004,40 @@ All fifteen recommendations were accepted on 2026-12-29, decision 7 with a chang
 15. **Direct token presentation** instead of Solid-OIDC section 9's authorization server and ID
     Token exchange. *Recommended:* it is what the target apps' clients do; the section 9 flow is
     deferred with a trigger.
+
+### The second set, accepted 2026-12-29
+
+These came from reading the rest of the Solid documents and measuring the store. Pages were read on
+2026-12-29.
+
+16. **Each pod has its own host name**, on a domain used only for pods or the person's own, with
+    sign-in on a different domain. It needs a wildcard DNS record and a wildcard certificate.
+    Section 1, "Names". Source: [Solid Security Considerations](https://solid.github.io/security-considerations/), 0.1.0, 2024-06-22.
+17. **A person's permanent name may be their WebID**, on a host that is not the pod's. It answers
+    with a redirect at first. From the first sign-in, that host serves a small identity document
+    itself: the sign-in provider, the person's keys and the pod's address. Some Solid servers
+    refuse a redirect during sign-in, and an app allowed to edit a profile in the pod could
+    otherwise change who signs in as that person. The document states the full WebID, never a
+    relative `#me`.
+18. **An owner may limit what one app can reach**, with the client and issuer conditions of the
+    [WAC 1.1 draft](https://solid.github.io/web-access-control-spec/). A condition of an unknown type
+    is refused. *This departs from the draft on purpose* and changes decision 3. The grant's name
+    carries the app and the provider, so two apps never share a grant, and `WAC-Allow` says what this
+    app may do.
+19. **One store per pod**, once ledger #5439 is fixed (section 5). This refines decision 13: the
+    mount still owns its stores as library values.
+20. **A new pod starts with [Type Indexes](https://solid.github.io/type-indexes/)**, a profile and
+    preferences, so that apps can find each kind of data.
+21. **Conformance is reported, not gated** (section 6), and no page says "conformant". This changes
+    decision 12.
+22. **Follow the Protocol's [0.12 editor's draft](https://solidproject.org/ED/protocol) on four
+    points**, and 0.11 otherwise: `Last-Modified` on `GET` and `HEAD`; a creator, if the server
+    states one, in the description resource and protected; blank nodes allowed in an N3 Patch's
+    insertions and refused in its deletions; WAC required and ACP optional. This changes decision 1.
+23. **Uploaded files cannot act as their reader.** HTML, SVG and XML are served with
+    `Content-Security-Policy: sandbox` and `nosniff`, whatever type the client claimed.
+24. **A pod can leave.** Export is built and tried against another Solid server before anyone
+    outside the project keeps data here.
+
+**Proposed, not decided:** a second check, by path, that only narrows a grant, so that a person can
+lend an agent one folder that has no ACL of its own; and B16.
