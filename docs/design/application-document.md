@@ -104,6 +104,10 @@ One Turtle graph, one root node `<urn:app:application:id:{name}> a app:Applicati
 | needs | `app:Need` | what the host must already hold (§2) |
 | authority | `app:authority` | `urn:cap:` scopes the application asks for (§3) |
 
+Any file with an `app:Application` root is an application document, whether or not it holds a
+program: it takes this note's path, lands as a draft (§5), and its one identity is its `b3:`
+version (§4) (decision 24, option (a), of ikigai-runtime's `docs/design/trust-set.md`).
+
 The document **declares and arranges; it never creates an evaluator or a module.** An application
 whose parts are WebAssembly components (D-b) is the same document: a `app:Program` whose
 `app:language` is `urn:ikigai:lang:wasm-component`, whose source is a content id of a component
@@ -186,7 +190,11 @@ narrower where their own node declares less (`app:authority` on a part, again a 
   Turtle text (formatting would break the signature), not the status, not the arrival. The
   signature node (`app:Signature`: signer key id, algorithm `ed25519`, value) is detached: it is
   in the stored document for transport but outside its canonical form, so signing does not change
-  the version.
+  the version. Its signer key id is the signer id of the host's trust set (ikigai-runtime's
+  `docs/design/trust-set.md`), so `UnknownSigner` (§11) means the signer is not trusted for
+  `application` and this source. Its `value` is the padded standard base64 (RFC 4648) of the
+  64-byte Ed25519 signature, and its `algorithm` value `ed25519` is the one the trust check maps
+  to ikigai-sign's `Ed25519`.
 - **What a signature means:** the signer vouches for this exact content. It is never authority:
   a verified signature changes nothing about draft, publish or §3.
 
@@ -375,7 +383,7 @@ All name the node or part, as `DeclarationError` does:
 | `BlankNode` | a blank node anywhere (decision 2) |
 | `StatusClaimed` | the document states a status |
 | `ProgramDigestMismatch { program }` | stated `b3:` id is not the hash of the carried text |
-| `BadSignature` / `UnknownSigner` | verification fails, or the signer's key is not a trust root. NOT a refusal to hold a draft: an unsigned or unverifiable document is still a draft, flagged |
+| `BadSignature` / `UnknownSigner` | verification fails, or the signer id is not trusted for `application` and this source (§4). NOT a refusal to hold a draft: an unsigned or unverifiable document is still a draft, flagged. Both reach the sender as one value, "a draft, not vouched for by a signer this host trusts"; they stay distinct only in the log and in the flag detail that needs `urn:cap:trust:read` |
 | `Arrangement(DeclarationError)` | the embedded topology is refused by `from_turtle` or `build`, with its own message |
 | `TooLarge { bound, limit, node }` | §9 |
 | `NotPublished` | a request to load a draft |
