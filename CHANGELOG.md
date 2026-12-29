@@ -67,6 +67,22 @@
   instead of ``x is not accepted by sink on …``. A binding name (`id`) given as an argument is
   now accepted and ignored, as `check` always counted it.
 
+### Fixed
+
+- **A cached answer that made a selection is dropped when the bindings change** (ledger #5409).
+  An invocation that calls `Invocation::select_transreptor`, `select_transreptor_with` or
+  `select_action` now hangs its answer from `urn:kernel:bindings` (`BINDINGS_THREAD`), as
+  every `Meta` answer already does. A `NotFound` or `Unresolved` it answers after selecting
+  carries the thread to the composite that catches it, so a fallback cached over "no plan" is
+  dropped too. Before, such an answer recorded no dependency for the selection: when a
+  transreptor or action arrived in a space no request of its resolution had reached (a
+  `Swappable` consulted after the one that answered), the kernel kept serving the answer
+  computed from the old selection, and neither `Kernel::bindings_changed` nor a cut of the new
+  binding's name dropped it. An answer whose run made no selection is unchanged.
+- **What a host will see:** answers that selected are recomputed after every binding change
+  (`Swappable::swap`, a dynamic space's install, `Kernel::bindings_changed`, a cut of
+  `urn:kernel:bindings`), wherever in the chain the change was.
+
 ### Contract identity
 
 - The opt-in puts an action in the v2 form and feeds the tail byte `10` after the input scopes'
