@@ -69,6 +69,11 @@
 
 ### Fixed
 
+- **Cache probes recognize reads shared by scope set** (ledger #5492). `is_cached` and
+  `is_cached_in` now choose the same partition as serving, including the floor for the
+  arguments given. A served name's probe still resolves and invokes nothing and does not
+  change cache counters. Forwarding names retain their own per-capability partition.
+
 - **A cached answer that made a selection is dropped when the bindings change** (ledger #5409).
   An invocation that calls `Invocation::select_transreptor`, `select_transreptor_with` or
   `select_action` now hangs its answer from `urn:kernel:bindings` (`BINDINGS_THREAD`), as

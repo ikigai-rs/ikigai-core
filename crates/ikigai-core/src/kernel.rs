@@ -1936,6 +1936,15 @@ impl Floor {
         self.shared.contains(&verb)
     }
 
+    /// Select the shared partition only when both the caller and its principal-free
+    /// capability satisfy the floor for the original, given arguments.
+    fn shared_capability(&self, request: &Request, capability: &Capability) -> Option<Capability> {
+        (self.shared_by_scope_set(request.verb)
+            && self.unsatisfied(request, capability).0.is_empty())
+        .then(|| capability.without_principal())
+        .filter(|stripped| self.unsatisfied(request, stripped).0.is_empty())
+    }
+
     /// Whether `capability` is refused `verb` here in a way that must answer as a name
     /// bound nowhere (ledger #2176): the description marks the verb's existence sensitive
     /// and the floor refuses it. A declared verb reads its own flag; an undeclared one
@@ -2120,6 +2129,8 @@ struct Admission {
     /// itself passes the floor, with the same given inputs. `None` keeps the per-capability
     /// key and the caller's own capability, as for an undeclared action.
     shared: Option<Capability>,
+    /// The declaring floor retained for the read-only probe, including input gates.
+    probe_floor: Option<Arc<Floor>>,
 }
 
 /// How long a contract read from a description may be kept, from its
@@ -2231,7 +2242,7 @@ struct FloorMemo {
 struct FloorEntry {
     /// Reserves the key's address for as long as the entry lives; see [`FloorMemo`].
     endpoint: Weak<dyn Endpoint>,
-    floor: Floor,
+    floor: Arc<Floor>,
     /// When the description's [`ContractCaching`] bound runs out, on the kernel's
     /// clock; `None` for a static contract, kept until the bindings change.
     until: Option<Time>,
@@ -2284,7 +2295,7 @@ impl FloorMemo {
         now: Option<Time>,
         assign: Option<&dyn Fn(&str) -> u32>,
     ) -> Admission {
-        let admission = |floor: &Floor, keep: Keep, row: u32| -> Admission {
+        let admission = |floor: &Arc<Floor>, keep: Keep, row: u32| -> Admission {
             let (lacking, lacking_input) = floor.unsatisfied(request, capability);
             // ★ SHARED ONLY WHEN THE PRINCIPAL-FREE CAPABILITY ITSELF PASSES THE FLOOR
             // (ledger #5016). The shared partition is the caller's scope set without its
@@ -2295,9 +2306,7 @@ impl FloorMemo {
             // input's, a family form such as `urn:cap:principal*`). Otherwise the request
             // keeps the per-capability key and the caller's own capability. Computed only
             // for an action that declares the level, so an undeclared one pays nothing.
-            let shared = (lacking.is_empty() && floor.shared_by_scope_set(request.verb))
-                .then(|| capability.without_principal())
-                .filter(|stripped| floor.unsatisfied(request, stripped).0.is_empty());
+            let shared = floor.shared_capability(request, capability);
             Admission {
                 lacking_input,
                 malformed: floor
@@ -2308,6 +2317,9 @@ impl FloorMemo {
                     .filter(|_| !endpoint.checks_arguments_remotely()),
                 row,
                 shared,
+                probe_floor: floor
+                    .shared_by_scope_set(request.verb)
+                    .then(|| Arc::clone(floor)),
                 declared: floor.declared_defaults(request.verb).cloned(),
                 readers: floor.body_readers(request.verb),
                 references: floor.references(request.verb),
@@ -2359,7 +2371,7 @@ impl FloorMemo {
             }
         }
         let description = endpoint.describe();
-        let floor = Floor::of(&description);
+        let floor = Arc::new(Floor::of(&description));
         let keep = Keep::of(description.contract_caching, now);
         let row = assign.map_or(crate::constraint::NO_ROW, |assign| assign(&description.id));
         let lacking = admission(&floor, keep, row);
@@ -2470,12 +2482,15 @@ struct ProbeEntry {
     /// The name a space reported rewriting this one to ([`Resolved::canonical`]), which
     /// the entry is stored under (ledger #2503); `None` when no space rewrote it.
     canonical: Option<Iri>,
+    /// A sharing declaration needs the original floor to judge each probe's arguments.
+    floor: Option<Arc<Floor>>,
     keep: Keep,
 }
 
 /// What [`ProbeMemo::lookup`] knows of a name: the defaults it was prefilled with
-/// (`None` where no contract states one) and the canonical a space rewrote it to.
-type Probed = (Option<Defaults>, Option<Iri>);
+/// (`None` where no contract states one), the canonical a space rewrote it to,
+/// and the floor when the action declares sharing.
+type Probed = (Option<Defaults>, Option<Iri>, Option<Arc<Floor>>);
 
 impl ProbeEntry {
     fn is(&self, verb: Verb, scope: u64) -> bool {
@@ -2495,12 +2510,18 @@ impl ProbeMemo {
         scope: u64,
         declared: Option<&Defaults>,
         canonical: Option<&Iri>,
+        floor: Option<&Arc<Floor>>,
         keep: Keep,
         now: Option<Time>,
         generation: u64,
     ) {
         let same = |entry: &ProbeEntry| {
             entry.keep == keep
+                && match (&entry.floor, floor) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                }
                 && entry.canonical.as_ref() == canonical
                 && match (&entry.declared, declared) {
                     (None, None) => true,
@@ -2557,6 +2578,7 @@ impl ProbeMemo {
             scope,
             declared: declared.cloned(),
             canonical: canonical.cloned(),
+            floor: floor.cloned(),
             keep,
         };
         let entries = names.entry(target.to_string()).or_default();
@@ -2577,10 +2599,13 @@ impl ProbeMemo {
     fn lookup(&self, target: &str, verb: Verb, scope: u64, now: Option<Time>) -> Option<Probed> {
         let names = self.names.read().expect("probe memo lock");
         let entry = names.get(target)?.iter().find(|e| e.is(verb, scope))?;
-        entry
-            .keep
-            .fresh_at(now)
-            .then(|| (entry.declared.clone(), entry.canonical.clone()))
+        entry.keep.fresh_at(now).then(|| {
+            (
+                entry.declared.clone(),
+                entry.canonical.clone(),
+                entry.floor.clone(),
+            )
+        })
     }
 
     fn clear(&self) {
@@ -7473,6 +7498,7 @@ impl Kernel {
             references,
             row,
             shared,
+            probe_floor,
         } = self.floors.admit(
             &resolved.endpoint,
             &request,
@@ -7534,6 +7560,7 @@ impl Kernel {
                 scope.fingerprint(),
                 declared.as_ref(),
                 probed_as.as_ref().map(|_| &request.target),
+                probe_floor.as_ref(),
                 keep,
                 started,
                 probe_generation,
@@ -9957,6 +9984,7 @@ impl Kernel {
         // spending budget (a `RateLimit` never limits self-description), through the
         // same per-endpoint memo the floor reads. A `Meta` is never prefilled.
         let now = self.now_stamp();
+        let mut shared = None;
         match kernel_op(probed.target.as_str()) {
             Some(op) => {
                 if let Some(description) = crate::kernel_ops::description(op) {
@@ -9971,7 +9999,8 @@ impl Kernel {
                 scope.fingerprint(),
                 now,
             ) {
-                Some((declared, canonical)) => {
+                Some((declared, canonical, floor)) => {
+                    shared = floor.and_then(|floor| floor.shared_capability(&probed, capability));
                     if let Some(canonical) = canonical {
                         probed.target = canonical;
                     }
@@ -9990,18 +10019,16 @@ impl Kernel {
                             probed.target = canonical;
                         }
                         if !resolved.endpoint.is_limiter() {
-                            let defaults = self
-                                .floors
-                                .admit(
-                                    &resolved.endpoint,
-                                    &probed,
-                                    &resolved.bindings,
-                                    capability,
-                                    now,
-                                    None,
-                                )
-                                .defaults;
-                            prefill(&mut probed, &defaults);
+                            let admission = self.floors.admit(
+                                &resolved.endpoint,
+                                &probed,
+                                &resolved.bindings,
+                                capability,
+                                now,
+                                None,
+                            );
+                            shared = admission.shared;
+                            prefill(&mut probed, &admission.defaults);
                         }
                     }
                 }
@@ -10013,7 +10040,10 @@ impl Kernel {
         // serve. Keyed by capability too, so the probe answers "cached *for this
         // authority*" — consistent with what issuing under it would actually serve.
         // Does not evict — eviction happens on the serving path.
-        let mut key = CacheKey::new(id, capability_key(capability)).in_scope(scope.fingerprint());
+        let partition = shared
+            .as_ref()
+            .map_or_else(|| capability_key(capability), shared_key);
+        let mut key = CacheKey::new(id, partition).in_scope(scope.fingerprint());
         // A probe has no issuer: it asks after the answer a top-level request is served,
         // which for `urn:kernel:grant` is the one keyed by no grant (ledger #4856).
         if kernel_op(probed.target.as_str()) == Some("grant") {

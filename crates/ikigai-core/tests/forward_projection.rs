@@ -560,9 +560,27 @@ fn a_named_request_over_a_shared_target_omits_sharing_and_still_shares_the_targe
         .unwrap()
         .bytes
     };
-    let alice = through(&person("urn:example:person:alice"));
-    let bob = through(&person("urn:example:person:bob"));
+    let alice_cap = person("urn:example:person:alice");
+    let bob_cap = person("urn:example:person:bob");
+    let view = Request::new(Verb::Source, iri("urn:example:shared-count"));
+    let alice = through(&alice_cap);
+    assert!(kernel.is_cached(&view, &alice_cap));
+    assert!(!kernel.is_cached(&view, &bob_cap));
+    let bob = through(&bob_cap);
+    assert!(kernel.is_cached(&view, &bob_cap));
+    let corridor = ikigai_core::Scope::empty()
+        .with_named(iri("urn:example:corridor"), Arc::new(EndpointSpace::new()));
+    assert!(!kernel.is_cached_in(&view, &alice_cap, &corridor));
+    block_on(kernel.issue_in(view.clone(), &alice_cap, corridor.clone())).unwrap();
+    let before = kernel.cache_counts();
+    assert!(kernel.is_cached_in(&view, &alice_cap, &corridor));
+    assert!(!kernel.is_cached_in(&view, &bob_cap, &corridor));
+    assert_eq!(kernel.cache_counts(), before);
     assert_eq!(alice, b"nobody #1");
     assert_eq!(bob, alice);
-    assert_eq!(runs.load(Ordering::SeqCst), 1, "the target evaluated once");
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        2,
+        "the target evaluated once per chain"
+    );
 }
