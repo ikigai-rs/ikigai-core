@@ -171,6 +171,18 @@ fn read(kernel: &Kernel, target: &str, who: &Capability) -> Result<Vec<u8>, Erro
 }
 
 #[test]
+fn probe_finds_shared_entry_for_equal_scope_sets() {
+    let (kernel, counters) = kernel();
+    let alice = person(ALICE, &[READ_A]);
+    let bob = person(BOB, &[READ_A]);
+    read(&kernel, "urn:t:ledger:a", &alice).unwrap();
+    for caller in [&alice, &bob, &Capability::scoped([READ_A])] {
+        assert!(kernel.is_cached(&source("urn:t:ledger:a"), caller));
+    }
+    assert_eq!(counters.reads_a.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn two_principals_with_equal_scopes_share_one_evaluation() {
     let (kernel, counters) = kernel();
     let alice = person(ALICE, &[READ_A]);
@@ -623,8 +635,15 @@ fn per_request_rule_an_action_requiring_a_principal_scope_is_never_shared() {
     let heard = kernel
         .listen(ListenSpec::new().prefix("urn:t:"), &nobody)
         .unwrap();
-    let alice = read(&kernel, "urn:t:rule", &person(ALICE, &scopes)).unwrap();
-    let bob = read(&kernel, "urn:t:rule", &person(BOB, &scopes)).unwrap();
+    let alice_cap = person(ALICE, &scopes);
+    let bob_cap = person(BOB, &scopes);
+    let alice = read(&kernel, "urn:t:rule", &alice_cap).unwrap();
+    assert!(kernel.is_cached(&source("urn:t:rule"), &alice_cap));
+    assert!(!kernel.is_cached(&source("urn:t:rule"), &bob_cap));
+    assert!(!kernel.is_cached(&source("urn:t:rule"), &nobody));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let bob = read(&kernel, "urn:t:rule", &bob_cap).unwrap();
+    assert!(kernel.is_cached(&source("urn:t:rule"), &bob_cap));
     assert_eq!(alice, format!("{ALICE} #1").as_bytes());
     assert_eq!(bob, format!("{BOB} #2").as_bytes());
     assert_eq!(
@@ -788,4 +807,191 @@ fn an_action_shared_actions_leaves_out_is_two_evaluations_for_two_people() {
         2,
         "left out of the list: not shared"
     );
+}
+
+#[test]
+fn probe_matches_the_next_read_for_shared_and_per_principal_partitions() {
+    let (kernel, counts) = kernel();
+    let alice = person(ALICE, &[READ_A]);
+    let bob = person(BOB, &[READ_A]);
+    let nobody = Capability::scoped([READ_A]);
+    let more = person(BOB, &[READ_A, READ_B]);
+    let fewer = person(BOB, &[]);
+    read(&kernel, "urn:t:ledger:a", &alice).unwrap();
+    for (cap, expected) in [
+        (&alice, true),
+        (&bob, true),
+        (&nobody, true),
+        (&more, false),
+        (&fewer, false),
+    ] {
+        let before = counts.reads_a.load(Ordering::SeqCst);
+        let cache_counts = kernel.cache_counts();
+        let cache_len = kernel.cache_len();
+        assert_eq!(kernel.is_cached(&source("urn:t:ledger:a"), cap), expected);
+        assert_eq!(counts.reads_a.load(Ordering::SeqCst), before);
+        assert_eq!(kernel.cache_counts(), cache_counts);
+        assert_eq!(kernel.cache_len(), cache_len);
+        let result = read(&kernel, "urn:t:ledger:a", cap);
+        if result.is_ok() {
+            assert_eq!(counts.reads_a.load(Ordering::SeqCst) == before, expected);
+        } else {
+            assert!(!expected);
+        }
+    }
+    read(&kernel, "urn:t:plain", &alice).unwrap();
+    for cap in [&alice, &bob, &nobody] {
+        let before = counts.plain.load(Ordering::SeqCst);
+        let cached = kernel.is_cached(&source("urn:t:plain"), cap);
+        assert_eq!(cached, cap == &alice);
+        assert_eq!(counts.plain.load(Ordering::SeqCst), before);
+        read(&kernel, "urn:t:plain", cap).unwrap();
+        assert_eq!(counts.plain.load(Ordering::SeqCst) == before, cached);
+    }
+    cut(&kernel, "urn:t:ledger:a");
+    for cap in [&alice, &bob, &nobody, &more, &fewer] {
+        assert!(!kernel.is_cached(&source("urn:t:ledger:a"), cap));
+    }
+}
+
+#[test]
+fn probe_judges_given_arguments_before_defaults_and_principal_floor() {
+    let (kernel, runs) = rule_kernel(
+        ActionSpec::new(Verb::Source)
+            .requires(READ_A)
+            .input(
+                ArgSpec::new("x")
+                    .optional()
+                    .default_value("1")
+                    .requires("urn:cap:principal:*"),
+            )
+            .shared_by_scope_set(),
+    );
+    let alice = person(ALICE, &[READ_A]);
+    let bob = person(BOB, &[READ_A]);
+    let given = || source("urn:t:rule").with_arg("x", ArgRef::Inline(b"1".to_vec()));
+    for req in [given(), source("urn:t:rule")] {
+        for cap in [&alice, &bob, &alice] {
+            let before = runs.load(Ordering::SeqCst);
+            let cached = kernel.is_cached(&req, cap);
+            assert_eq!(runs.load(Ordering::SeqCst), before);
+            block_on(kernel.issue(req.clone(), cap)).unwrap();
+            assert_eq!(runs.load(Ordering::SeqCst) == before, cached);
+        }
+    }
+}
+
+#[test]
+fn probe_observes_expiry_without_evicting() {
+    use std::sync::atomic::AtomicU64;
+    struct Moving(Arc<AtomicU64>);
+    impl Clock for Moving {
+        fn now(&self) -> Time {
+            Time::from_millis(self.0.load(Ordering::SeqCst))
+        }
+    }
+    let now = Arc::new(AtomicU64::new(1000));
+    let runs = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&runs);
+    let endpoint = FnEndpoint::new("expiry", move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(text("x").cacheable_until(Time::from_millis(2000)))
+    })
+    .with_description(
+        Description::new("expiry")
+            .verb(Verb::Source)
+            .action(ActionSpec::new(Verb::Source).shared_by_scope_set()),
+    );
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind(Exact::new("urn:t:expiry"), endpoint),
+    ))
+    .with_clock(Arc::new(Moving(Arc::clone(&now))));
+    let alice = person(ALICE, &[READ_A]);
+    let bob = person(BOB, &[READ_A]);
+    read(&kernel, "urn:t:expiry", &alice).unwrap();
+    assert!(kernel.is_cached(&source("urn:t:expiry"), &bob));
+    now.store(2000, Ordering::SeqCst);
+    for cap in [&alice, &bob, &Capability::scoped([READ_A])] {
+        assert!(!kernel.is_cached(&source("urn:t:expiry"), cap));
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    read(&kernel, "urn:t:expiry", &bob).unwrap();
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn shared_probe_through_alias_and_corridor_preserves_counts() {
+    use ikigai_core::{Alias, AliasTable, Scope, Space};
+    let runs = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&runs);
+    let endpoint = FnEndpoint::new("aliased", move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(text("shared"))
+    })
+    .with_description(
+        Description::new("aliased")
+            .verb(Verb::Source)
+            .action(ActionSpec::new(Verb::Source).shared_by_scope_set()),
+    );
+    let table = Arc::new(AliasTable::new().exact("urn:t:alias", "urn:t:target"));
+    let root: Arc<dyn Space> = Arc::new(Alias::new(
+        Arc::clone(&table),
+        Arc::new(EndpointSpace::new().bind(Exact::new("urn:t:target"), endpoint)),
+    ));
+    let kernel = Kernel::new(root);
+    let corridor = Scope::empty().with_named(iri("urn:t:corridor"), Arc::new(EndpointSpace::new()));
+    let alice = person(ALICE, &[READ_A]);
+    let bob = person(BOB, &[READ_A]);
+    block_on(kernel.issue_in(source("urn:t:alias"), &alice, corridor.clone())).unwrap();
+    let before = kernel.cache_counts();
+    let hops = table.rules()[0].hops();
+    for name in ["urn:t:alias", "urn:t:target"] {
+        assert!(kernel.is_cached_in(&source(name), &bob, &corridor));
+        assert!(!kernel.is_cached(&source(name), &bob));
+    }
+    assert_eq!(kernel.cache_counts(), before);
+    assert_eq!(table.rules()[0].hops(), hops);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    block_on(kernel.issue_in(source("urn:t:alias"), &bob, corridor)).unwrap();
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_served_shared_name_probes_without_resolving() {
+    use ikigai_core::{Resolution, Scope, Space};
+    struct CountSpace {
+        inner: EndpointSpace,
+        resolves: Arc<AtomicU32>,
+    }
+    impl Space for CountSpace {
+        fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+            self.resolves.fetch_add(1, Ordering::SeqCst);
+            self.inner.resolve(request, scope)
+        }
+    }
+    let resolves = Arc::new(AtomicU32::new(0));
+    let runs = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&runs);
+    let endpoint = FnEndpoint::new("shared", move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(text("x"))
+    })
+    .with_description(
+        Description::new("shared")
+            .verb(Verb::Source)
+            .action(ActionSpec::new(Verb::Source).shared_by_scope_set()),
+    );
+    let kernel = Kernel::new(Arc::new(CountSpace {
+        inner: EndpointSpace::new().bind(Exact::new("urn:t:shared"), endpoint),
+        resolves: Arc::clone(&resolves),
+    }));
+    let alice = person(ALICE, &[READ_A]);
+    let bob = person(BOB, &[READ_A]);
+    read(&kernel, "urn:t:shared", &alice).unwrap();
+    let before = resolves.load(Ordering::SeqCst);
+    let counts = kernel.cache_counts();
+    assert!(kernel.is_cached(&source("urn:t:shared"), &bob));
+    assert_eq!(resolves.load(Ordering::SeqCst), before);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(kernel.cache_counts(), counts);
 }
