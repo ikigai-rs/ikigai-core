@@ -855,16 +855,11 @@ fn probe_matches_the_next_read_for_shared_and_per_principal_partitions() {
 }
 
 #[test]
-fn probe_judges_given_arguments_before_defaults_and_principal_floor() {
+fn probe_judges_given_arguments_and_principal_floor() {
     let (kernel, runs) = rule_kernel(
         ActionSpec::new(Verb::Source)
             .requires(READ_A)
-            .input(
-                ArgSpec::new("x")
-                    .optional()
-                    .default_value("1")
-                    .requires("urn:cap:principal:*"),
-            )
+            .input(ArgSpec::new("x").optional().requires("urn:cap:principal:*"))
             .shared_by_scope_set(),
     );
     let alice = person(ALICE, &[READ_A]);
@@ -994,4 +989,25 @@ fn a_served_shared_name_probes_without_resolving() {
     assert_eq!(resolves.load(Ordering::SeqCst), before);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(kernel.cache_counts(), counts);
+}
+
+#[test]
+fn shared_probe_prefills_defaults_before_keying() {
+    let (kernel, runs) = rule_kernel(
+        ActionSpec::new(Verb::Source)
+            .requires(READ_A)
+            .input(ArgSpec::new("x").optional().default_value("1"))
+            .shared_by_scope_set(),
+    );
+    let alice = person(ALICE, &[READ_A]);
+    let bob = person(BOB, &[READ_A]);
+    read(&kernel, "urn:t:rule", &alice).unwrap();
+    for req in [
+        source("urn:t:rule"),
+        source("urn:t:rule").with_arg("x", ArgRef::Inline(b"1".to_vec())),
+    ] {
+        assert!(kernel.is_cached(&req, &bob));
+        block_on(kernel.issue(req, &bob)).unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
 }
