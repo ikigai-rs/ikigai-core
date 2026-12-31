@@ -545,7 +545,12 @@ pub fn describe_entry_outcome(root: &dyn Space, entry: &SpaceEntry) -> EntryOutc
         && hit.endpoint.name() != entry.endpoint
         && !matches!(&outcome, DescribeOutcome::Described(d) if d.id == entry.endpoint)
     {
-        return unprobeable;
+        // No witness that this is the listed door. The verdict rests on what the endpoint
+        // answered, so it stands no longer than that answer: a mount that lists its peer's
+        // ids and times out once must be asked again, not left out until a rebind.
+        let mut unprobeable = Unresolved::new(UnresolvedReason::Unprobeable);
+        unprobeable.persistence = Persistence::within(outcome.caching());
+        return EntryOutcome::Unresolved(unprobeable);
     }
     match outcome {
         DescribeOutcome::Described(description) => EntryOutcome::Described(EntryDescription {
@@ -568,25 +573,14 @@ pub(crate) fn walk(root: &dyn Space) -> Walk {
     let listing = root.enumerate();
     let mut caching = ContractCaching::UntilRebind;
     for gap in &listing.gaps {
-        caching = caching.most_restrictive(gap.persistence().caching());
-        if let crate::GapReason::Failed(reason) = gap.reason {
-            caching = caching.most_restrictive(reason.persistence().caching());
-        }
+        caching = caching.most_restrictive(gap.caching());
     }
     let rows = listing
         .entries
         .into_iter()
         .map(|entry| {
             let outcome = describe_entry_outcome(root, &entry);
-            let bound = match &outcome {
-                EntryOutcome::Described(d) => d.description.contract_caching,
-                EntryOutcome::Absent(_, persistence) => persistence.caching(),
-                EntryOutcome::Unresolved(failure) => failure
-                    .persistence
-                    .caching()
-                    .most_restrictive(failure.reason.persistence().caching()),
-            };
-            caching = caching.most_restrictive(bound);
+            caching = caching.most_restrictive(outcome.caching());
             (entry, outcome)
         })
         .collect();

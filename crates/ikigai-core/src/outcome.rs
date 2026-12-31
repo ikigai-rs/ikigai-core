@@ -36,9 +36,27 @@ impl EntryOutcome {
             _ => None,
         }
     }
+
+    /// How long a face built from this outcome may stand.
+    pub(crate) fn caching(&self) -> ContractCaching {
+        match self {
+            Self::Described(row) => row.description.contract_caching,
+            Self::Unresolved(failure) => failure.caching(),
+            Self::Absent(_, persistence) => persistence.caching(),
+        }
+    }
 }
 
 impl DescribeOutcome {
+    /// How long a verdict drawn from this outcome may stand.
+    pub(crate) fn caching(&self) -> ContractCaching {
+        match self {
+            Self::Described(description) => description.contract_caching,
+            Self::Unresolved(failure) => failure.caching(),
+            Self::Absent(_, persistence) => persistence.caching(),
+        }
+    }
+
     pub(crate) fn map(self, f: impl FnOnce(Description) -> Description) -> Self {
         match self {
             Self::Described(value) => Self::Described(f(value)),
@@ -64,6 +82,14 @@ impl Unresolved {
             reason,
             persistence: reason.persistence(),
         }
+    }
+
+    /// The tighter of the stated bound and the reason's own: `persistence` is a public
+    /// field, and an adapter cannot use it to keep a transient failure.
+    pub(crate) fn caching(&self) -> ContractCaching {
+        self.persistence
+            .caching()
+            .most_restrictive(self.reason.persistence().caching())
     }
 }
 
@@ -114,6 +140,15 @@ pub enum Persistence {
 }
 
 impl Persistence {
+    /// The persistence that keeps nothing longer than `bound`.
+    pub(crate) fn within(bound: ContractCaching) -> Self {
+        match bound {
+            ContractCaching::UntilRebind => Self::UntilRebind,
+            ContractCaching::Volatile => Self::ThisWalk,
+            bound => Self::For(bound),
+        }
+    }
+
     pub(crate) fn caching(self) -> ContractCaching {
         match self {
             Self::UntilRebind => ContractCaching::UntilRebind,
@@ -162,6 +197,15 @@ impl Gap {
     /// How long this gap may stand.
     pub fn persistence(&self) -> Persistence {
         self.persistence
+    }
+
+    /// The tighter of the stated bound and the reason's own, as for [`Unresolved`].
+    pub(crate) fn caching(&self) -> ContractCaching {
+        let stated = self.persistence.caching();
+        match self.reason {
+            GapReason::Opaque => stated,
+            GapReason::Failed(reason) => stated.most_restrictive(reason.persistence().caching()),
+        }
     }
 }
 

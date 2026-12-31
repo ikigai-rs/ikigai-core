@@ -334,9 +334,13 @@ fn a_template_failure_without_an_identity_witness_is_unprobeable() {
         Peer(state.clone()),
     );
     let entry = SpaceEntry::new("urn:test:{id}", "remote-id");
+    // The reason is the walk's, the bound is still the failure's: a mount that lists its
+    // peer's ids must not have one timeout kept until the bindings change.
+    let mut expected = Unresolved::new(UnresolvedReason::Unprobeable);
+    expected.persistence = Persistence::ThisWalk;
     assert_eq!(
         describe_entry_outcome(&space, &entry),
-        EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable))
+        EntryOutcome::Unresolved(expected)
     );
     let walk = select_actions_walk(&space, &ActionQuery::default());
     assert!(!walk.complete);
@@ -486,4 +490,63 @@ fn a_transient_reason_cannot_be_given_a_durable_cache_bound() {
         select_actions_walk(&BadGap, &ActionQuery::default()).caching,
         ContractCaching::Volatile
     );
+}
+
+/// A mount: it lists the ids its peer gave, resolves every name to one forwarder that
+/// carries the mount's own name, and describes a name by asking the peer.
+struct Mounted(Arc<Mutex<DescribeOutcome>>);
+impl Space for Mounted {
+    fn resolve(&self, request: &Request, _: &Scope) -> Resolution {
+        match request.target.as_str().starts_with("urn:remote:") {
+            true => Resolution::Hit(ikigai_core::Resolved::new(
+                Arc::new(Peer(self.0.clone())),
+                Default::default(),
+            )),
+            false => Resolution::Miss,
+        }
+    }
+    fn entries(&self) -> Option<Vec<SpaceEntry>> {
+        Some(vec![SpaceEntry::new("urn:remote:item:{id}", "remote-item")])
+    }
+}
+
+#[test]
+fn a_mounted_template_that_fails_once_is_back_on_both_faces_at_the_next_read() {
+    let bound = ContractCaching::MaxAge(std::time::Duration::from_secs(7));
+    let failures = [
+        // A timeout, and a stand-in under another id from an adapter that still sends one.
+        (
+            DescribeOutcome::Unresolved(Unresolved::new(UnresolvedReason::Timeout)),
+            ContractCaching::Volatile,
+        ),
+        (
+            DescribeOutcome::Described(Description::new("stand-in").contract_volatile()),
+            ContractCaching::Volatile,
+        ),
+        // The peer says "not found" and for how long.
+        (
+            DescribeOutcome::Absent(Absence::Unbound, Persistence::For(bound)),
+            bound,
+        ),
+    ];
+    for (failure, caching) in failures {
+        let state = Arc::new(Mutex::new(failure.clone()));
+        let kernel =
+            Kernel::with_meta_renderer(Arc::new(Mounted(state.clone())), Arc::new(IdRenderer));
+        let walk = kernel.select_actions_walk(&ActionQuery::default());
+        assert_eq!(walk.caching, caching, "{failure:?}");
+        if caching != ContractCaching::Volatile {
+            continue;
+        }
+        for target in ["urn:kernel:actions", "urn:kernel:catalog"] {
+            assert_eq!(read(&kernel, target).expiry, Expiry::Always, "{failure:?}");
+        }
+        *state.lock().unwrap() = DescribeOutcome::Described(
+            Description::new("remote-item")
+                .verb(Verb::Source)
+                .input(ikigai_core::ArgSpec::new("id").binding()),
+        );
+        assert!(text(&read(&kernel, "urn:kernel:actions")).contains("urn:remote:item:{id}"));
+        assert!(text(&read(&kernel, "urn:kernel:catalog")).contains("remote-item"));
+    }
 }
