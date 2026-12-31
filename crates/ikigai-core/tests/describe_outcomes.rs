@@ -550,3 +550,37 @@ fn a_mounted_template_that_fails_once_is_back_on_both_faces_at_the_next_read() {
         assert!(text(&read(&kernel, "urn:kernel:catalog")).contains("remote-item"));
     }
 }
+
+/// Pins a gap that is older than the outcomes and is not closed by them: an endpoint that
+/// SELECTS learns only the matches, so an answer computed while a door timed out hangs from
+/// the bindings (ledger #5409) and stands until they change. The two faces above do not have
+/// it. Whoever carries the walk's bound through `Invocation::select_action` flips this.
+#[test]
+fn an_answer_that_selected_over_a_timeout_still_stands_until_a_rebind() {
+    const CLASS: &str = "urn:test:Class";
+    let state = Arc::new(Mutex::new(DescribeOutcome::Unresolved(Unresolved::new(
+        UnresolvedReason::Timeout,
+    ))));
+    let menu = FnEndpoint::new("menu", |inv| {
+        let offered = inv.select_action(&[CLASS]).len();
+        Ok(Representation::new(
+            ReprType::new("text/plain"),
+            offered.to_string().into_bytes(),
+        )
+        .cacheable())
+    });
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new()
+            .bind(Exact::new("urn:peer:door"), Peer(state.clone()))
+            .bind(Exact::new("urn:test:menu"), menu),
+    ));
+    assert_eq!(text(&read(&kernel, "urn:test:menu")), "0");
+    *state.lock().unwrap() = DescribeOutcome::Described(
+        Description::new("peer")
+            .verb(Verb::Source)
+            .input(ikigai_core::ArgSpec::new("about").class(CLASS)),
+    );
+    assert_eq!(text(&read(&kernel, "urn:test:menu")), "0", "the gap");
+    kernel.bindings_changed();
+    assert_eq!(text(&read(&kernel, "urn:test:menu")), "1");
+}

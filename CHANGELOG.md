@@ -58,16 +58,29 @@
   kernel then does not check its arguments; the peer does. Every core wrapper (`Confine`,
   `Threaded`'s hit, a dynamic space's hit, a forwarder's projection, reference settling,
   revalidation) passes it through.
-- **Fallible descriptions for enumerated doors** (ledger #4299).
-  `Space::enumerate` carries listing gaps. `Endpoint::describe_outcome` lets an
-  adapter distinguish a timeout, a confirmed miss, and another failure.
-  Forward both methods when wrapping a space or endpoint. `select_actions_walk`
-  reports completeness. The catalog and action list retry transient failures
-  on the next read. Catalog and action rows now follow the same resolution rules,
-  so some previously listed but unreachable rows disappear.
+- **A space can say why a listed door has no description** (ledger #4299, steps 1 to 3 of
+  `docs/design/describe-outcomes.md`). `Endpoint::describe_outcome` answers `Described`,
+  `Unresolved` (a timeout, another classified failure, or a template no probe can identify) or
+  `Absent`, each with how long it may stand; the default wraps `describe()`. `Space::enumerate`
+  answers the entries and the gaps in them; the default reads `entries()`, and a space that
+  cannot list is one gap. No existing `Endpoint` or `Space` needs a change.
+- **`select_actions_walk`** (a function, and a `Kernel` method) answers the matches of
+  `select_actions` with `complete` and the walk's cache bound. `describe_entry_outcome` is
+  `describe_entry` with the reason. The text of `urn:kernel:catalog` and `urn:kernel:actions`
+  does not change: neither says yet that it is incomplete (ledger #4300).
+- **A failed description is not kept.** Both faces are uncacheable while a door's description
+  or a listing fails for a passing reason, so the door is back on the next read. An adapter
+  that still answers a stand-in from `describe()` must keep marking it `contract_volatile`.
+- **If you wrap a space or an endpoint:** forward `enumerate` beside `entries`, and
+  `describe_outcome` beside `describe`. A wrapper that does not still works, but hides the
+  inner failure. `assert_enumerate_forwarded` is the test for a space.
 
 ### Changed
 
+- **`Kernel::shared_actions` answers `None` for any partial walk** (ledger #4299): a member that
+  cannot enumerate beside one that can, or a door whose description could not be obtained.
+  Before, only a root that could not enumerate at all did, so the list could leave out an
+  action that shares.
 - **`urn:kernel:listener` refuses by its declared contract.** Its hand-written allow-list is
   gone; its actions opt in, so their contract IRIs change, and an unknown name is refused with the
   kernel's sentence (``Sink on urn:kernel:listener does not take `x`, so nothing was run. …``)
