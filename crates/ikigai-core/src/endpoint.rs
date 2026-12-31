@@ -3338,7 +3338,15 @@ pub trait Endpoint: Send + Sync {
 
     /// The contract for an enumerated door. Adapters can report a failed lookup
     /// without manufacturing a contract. Wrappers should forward this method
-    /// alongside [`describe`](Self::describe). Single-request Meta is separate.
+    /// alongside [`describe`](Self::describe).
+    ///
+    /// The capability floor, a `Meta` of this door and
+    /// [`Kernel::describe`](crate::Kernel::describe) read it too (ledger #5554). An
+    /// `Unresolved` answer is never remembered: a door on a mount
+    /// ([`checks_arguments_remotely`](Self::checks_arguments_remotely)) is let through to
+    /// its peer's own check, and any other door is refused with
+    /// [`Unresolved::error`](crate::Unresolved::error). An `Absent` door answers as a name
+    /// bound nowhere, unless it is mounted and the verb is not `Meta`.
     fn describe_outcome(&self) -> crate::DescribeOutcome {
         crate::DescribeOutcome::Described(self.describe())
     }
@@ -3396,8 +3404,8 @@ pub trait Endpoint: Send + Sync {
     /// [`Space::resolve`](crate::Space::resolve) does. Every other verb is unaffected.
     ///
     /// Only the `Meta` request changes. [`Kernel::describe`](crate::Kernel::describe)
-    /// still reads [`describe`](Self::describe). Enumerating walks use
-    /// [`describe_outcome`](Self::describe_outcome), independently of this hook.
+    /// and enumerating walks read [`describe_outcome`](Self::describe_outcome),
+    /// independently of this hook.
     /// Defaulted, like [`is_limiter`](Self::is_limiter) and
     /// [`forwards`](Self::forwards), so no implementor changes a line. A view or named
     /// request onto such a name forwards by name rather than wrapping it, and its `Meta`

@@ -2135,6 +2135,21 @@ struct Admission {
     shared: Option<Capability>,
     /// The declaring floor retained for the read-only probe, including input gates.
     probe_floor: Option<Arc<Floor>>,
+    /// Set when the endpoint's contract could not be obtained
+    /// ([`Endpoint::describe_outcome`] answered other than `Described`, ledger #5554).
+    /// Everything above is then a floor that declares nothing: no requirement, no
+    /// default, no undeclared-argument check and no share. Dispatch decides what such a
+    /// door gets (see [`Undescribed`]).
+    undescribed: Option<Undescribed>,
+}
+
+/// Why the floor memo holds no contract for an endpoint (ledger #5554).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Undescribed {
+    /// The contract could not be obtained. Never remembered.
+    Unresolved(crate::Unresolved),
+    /// The endpoint says it offers nothing here, for as long as the persistence allows.
+    Absent(crate::Persistence),
 }
 
 /// How long a contract read from a description may be kept, from its
@@ -2256,6 +2271,9 @@ struct FloorEntry {
     row: std::sync::atomic::AtomicU32,
     /// The description's id, which names the row when it is assigned after the entry.
     id: Box<str>,
+    /// Set for an endpoint whose `describe_outcome` answered `Absent` (ledger #5554):
+    /// `floor` then declares nothing, and the entry is kept no longer than this says.
+    absent: Option<crate::Persistence>,
 }
 
 impl FloorMemo {
@@ -2324,6 +2342,7 @@ impl FloorMemo {
                 probe_floor: floor
                     .shared_by_scope_set(request.verb)
                     .then(|| Arc::clone(floor)),
+                undescribed: None,
                 declared: floor.declared_defaults(request.verb).cloned(),
                 readers: floor.body_readers(request.verb),
                 references: floor.references(request.verb),
@@ -2362,6 +2381,12 @@ impl FloorMemo {
                 };
                 if fresh {
                     let keep = entry.until.map_or(Keep::UntilRebind, Keep::Until);
+                    if let Some(persistence) = entry.absent {
+                        return Admission {
+                            undescribed: Some(Undescribed::Absent(persistence)),
+                            ..admission(&entry.floor, keep, crate::constraint::NO_ROW)
+                        };
+                    }
                     let mut row = entry.row.load(Ordering::Relaxed);
                     if row == crate::constraint::NO_ROW {
                         if let Some(assign) = assign {
@@ -2374,11 +2399,40 @@ impl FloorMemo {
                 stale = true;
             }
         }
-        let description = endpoint.describe();
+        // ★ THE OUTCOME, NOT THE STAND-IN (ledger #5554). An endpoint whose contract could
+        // not be obtained may still answer `describe()` with a placeholder that declares
+        // nothing; remembered, it would read as "requires nothing" until the bindings
+        // change. So the floor reads `describe_outcome`. An `Unresolved` one is never
+        // remembered: the next request asks again. An `Absent` one is kept no longer than
+        // its persistence. Either is answered with a floor that declares nothing, and the
+        // caller decides by `undescribed` (dispatch: a mounted door goes through to its
+        // peer's own check, any other is refused).
+        let (description, absent) = match endpoint.describe_outcome() {
+            crate::DescribeOutcome::Described(description) => (description, None),
+            crate::DescribeOutcome::Unresolved(unresolved) => {
+                if stale {
+                    self.entries.write().expect("floor memo lock").remove(&key);
+                }
+                let floor = Arc::new(Floor::of(&Description::new("")));
+                return Admission {
+                    undescribed: Some(Undescribed::Unresolved(unresolved)),
+                    ..admission(&floor, Keep::Never, crate::constraint::NO_ROW)
+                };
+            }
+            crate::DescribeOutcome::Absent(_, persistence) => {
+                let mut description = Description::new("");
+                description.contract_caching = persistence.caching();
+                (description, Some(persistence))
+            }
+        };
         let floor = Arc::new(Floor::of(&description));
         let keep = Keep::of(description.contract_caching, now);
-        let row = assign.map_or(crate::constraint::NO_ROW, |assign| assign(&description.id));
-        let lacking = admission(&floor, keep, row);
+        let row = match (assign, absent) {
+            (Some(assign), None) => assign(&description.id),
+            _ => crate::constraint::NO_ROW,
+        };
+        let mut lacking = admission(&floor, keep, row);
+        lacking.undescribed = absent.map(Undescribed::Absent);
         let until = match keep {
             Keep::UntilRebind => None,
             Keep::Until(deadline) => Some(deadline),
@@ -2414,6 +2468,7 @@ impl FloorMemo {
                 until,
                 row: std::sync::atomic::AtomicU32::new(row),
                 id: description.id.into_boxed_str(),
+                absent,
             },
         );
         lacking
@@ -3485,11 +3540,59 @@ impl Kernel {
     /// action manifold (e.g. an MCP tool list) gets typed [`ArgSpec`](crate::ArgSpec)
     /// contracts without re-parsing Turtle. The companion to [`select_actions`](Self::select_actions):
     /// list the allowed actions, then `describe` each endpoint for its schema.
+    ///
+    /// `None` too for a door whose contract could not be obtained, or that says it is
+    /// absent (ledger #5554): never a stand-in. [`describe_outcome`](Self::describe_outcome)
+    /// says which.
     pub fn describe(&self, iri: &Iri) -> Option<Description> {
-        // Through the shared probe, so a limited name is `None` here as it is
+        match self.describe_outcome(iri) {
+            crate::DescribeOutcome::Described(description) => Some(description),
+            _ => None,
+        }
+    }
+
+    /// [`describe`](Self::describe), saying why there is no description (ledger #5554):
+    /// `Described` with the contract; `Unresolved` with the classified reason when the
+    /// door is bound and its contract could not be obtained; `Absent` when nothing is
+    /// bound at `iri` (or a limiter removed it: [`Absence::Unbound`](crate::Absence::Unbound)
+    /// either way, so a limited name is told from no name by nothing here, as on the issue
+    /// path) or the door says it offers nothing, with how long that answer stands.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use ikigai_core::{Absence, DescribeOutcome, EndpointSpace, Iri, Kernel};
+    ///
+    /// let kernel = Kernel::new(Arc::new(EndpointSpace::new()));
+    /// let name = Iri::parse("urn:nothing:here").unwrap();
+    /// assert!(matches!(
+    ///     kernel.describe_outcome(&name),
+    ///     DescribeOutcome::Absent(Absence::Unbound, _)
+    /// ));
+    /// ```
+    pub fn describe_outcome(&self, iri: &Iri) -> crate::DescribeOutcome {
+        self.describe_outcome_within(iri, crate::forward::MAX_FORWARDS)
+    }
+
+    /// [`describe_outcome`](Self::describe_outcome), following at most `left` forwards: a
+    /// view onto a door whose contract could not be obtained cannot say what it takes
+    /// either, as its `Meta` cannot. A view onto an absent target keeps its own contract.
+    fn describe_outcome_within(&self, iri: &Iri, left: usize) -> crate::DescribeOutcome {
+        // Through the shared probe, so a limited name is absent here as it is
         // unresolved on the issue path: describing a hole would reveal it.
-        crate::select::probe(&self.described(), iri.clone())
-            .map(|resolved| resolved.endpoint.describe())
+        let Some(resolved) = crate::select::probe(&self.described(), iri.clone()) else {
+            return crate::DescribeOutcome::Absent(
+                crate::Absence::Unbound,
+                crate::Persistence::UntilRebind,
+            );
+        };
+        if let (Some(forward), Some(left)) = (resolved.endpoint.forwards(), left.checked_sub(1)) {
+            if let unresolved @ crate::DescribeOutcome::Unresolved(_) =
+                self.describe_outcome_within(&forward.target, left)
+            {
+                return unresolved;
+            }
+        }
+        resolved.endpoint.describe_outcome()
     }
 
     /// Every action this kernel's bindings declare a [`Sharing`](crate::Sharing) level on
@@ -6330,7 +6433,8 @@ impl Kernel {
             // C6). Resolving it in the request's chain instead described the root's binding
             // of a name a level shadows, while a `Source` through the view reached the
             // level's (ledger #3867).
-            let mut description = self.meta_description(endpoint, &resolved_scope, capability);
+            let mut description =
+                self.meta_description(endpoint, &request.target, &resolved_scope, capability)?;
             // ★ AUTHORITY THE CALLER DOES NOT HOLD IS STATED (ledger #4163): the fixed grant
             // the host gave this door, which replaces the caller's capability on each
             // sub-request the endpoint issues under it. Only the kernel says this, so
@@ -7490,6 +7594,7 @@ impl Kernel {
             row,
             shared,
             probe_floor,
+            undescribed,
         } = self.floors.admit(
             &resolved.endpoint,
             &request,
@@ -7500,6 +7605,42 @@ impl Kernel {
                 self.constraint_row(&resolved.endpoint, id, &request.target, &resolved.bindings)
             }),
         );
+        // ★ A DOOR WHOSE CONTRACT COULD NOT BE OBTAINED (ledger #5554, decided 2026-12-31).
+        // The floor memo found no contract for this endpoint (`Undescribed`), so it can
+        // check no requirement here. A door on a mount, whose peer checks each request
+        // against its own contract (`Endpoint::checks_arguments_remotely`), is let
+        // through: this host's own first check is skipped for this request only, since
+        // the memo remembered nothing. Any other door is refused before anything runs:
+        // an unresolved one with the classified error, an absent one as a name bound
+        // nowhere (below). A `Meta` is answered the same way on a mount too: there is no
+        // contract to render. The refusal is no longer cached than the outcome stands.
+        let mut conceal = conceal;
+        let refuse_undescribed =
+            request.verb == Verb::Meta || !resolved.endpoint.checks_arguments_remotely();
+        match undescribed {
+            Some(Undescribed::Absent(persistence)) if refuse_undescribed => {
+                if let Some(failed) = failed.as_deref_mut() {
+                    failed.expiry = failed
+                        .expiry
+                        .most_restrictive(persistence.caching().expiry_at(started));
+                }
+                conceal = true;
+            }
+            Some(Undescribed::Unresolved(unresolved)) if refuse_undescribed => {
+                let target = probed_as.as_ref().unwrap_or(&request.target);
+                let error = unresolved.error(target);
+                self.trace_meta_failure(
+                    &trace, &request, capability, span, parent, &error, alias, answered, levels,
+                    &scope,
+                );
+                if let Some(failed) = failed.as_deref_mut() {
+                    failed.expiry = Expiry::Always;
+                    failed.threads.extend(reached);
+                }
+                return Err(error);
+            }
+            _ => {}
+        }
         // ★ EXISTENCE-SENSITIVE: a refusal that must not say the name is bound (ledger
         // #2176, UX record D28). The endpoint declared its existence sensitive for this
         // verb and the floor refuses the caller, or this is a `Meta` from a caller the
@@ -10113,38 +10254,50 @@ impl Kernel {
     /// the forward itself would resolve it, following at most `MAX_FORWARDS` forwards.
     /// `scope` is the forwarder's RESOLVED scope, the chain its invocation runs in, so a
     /// view inside a level is described by the binding its `Source` reaches (ledger #3867).
+    ///
+    /// From [`Endpoint::describe_outcome`], never a stand-in (ledger #5554): an endpoint, or
+    /// a forward's target, whose contract could not be obtained answers the classified
+    /// error, and an absent endpoint answers as `name` bound nowhere. A forward whose
+    /// target is absent keeps its own contract, as the catalog does.
     fn meta_description(
         &self,
         endpoint: &Arc<dyn Endpoint>,
+        name: &Iri,
         scope: &Scope,
         capability: &Capability,
-    ) -> Description {
-        let own = endpoint.describe();
+    ) -> Result<Description> {
+        let own = match endpoint.describe_outcome() {
+            crate::DescribeOutcome::Described(own) => own,
+            crate::DescribeOutcome::Unresolved(unresolved) => return Err(unresolved.error(name)),
+            crate::DescribeOutcome::Absent(..) => return Err(Error::Unresolved(name.clone())),
+        };
         let Some(forward) = endpoint.forwards() else {
-            return own;
+            return Ok(own);
         };
         let target = self.forward_target(
             &forward.target,
             scope,
             capability,
             crate::forward::MAX_FORWARDS,
-        );
-        crate::forward::project(&forward, own, target.as_ref())
+        )?;
+        Ok(crate::forward::project(&forward, own, target.as_ref()))
     }
 
     /// What a forward's `target` is described as from `scope`: its own description, or a
     /// forwarder's projection; `None` for a name that resolves to nothing, to ⊥, or to an
     /// endpoint whose existence is hidden from `capability` (a view must not tell a caller
-    /// what the target's own `Meta` would not), and past `left` forwards.
+    /// what the target's own `Meta` would not), to an endpoint that says it is absent, and
+    /// past `left` forwards. The classified error when the target's contract could not be
+    /// obtained (ledger #5554): a view onto it cannot say what it takes either.
     fn forward_target(
         &self,
         target: &Iri,
         scope: &Scope,
         capability: &Capability,
         left: usize,
-    ) -> Option<Description> {
+    ) -> Result<Option<Description>> {
         if let Some(op) = kernel_op(target.as_str()) {
-            return crate::kernel_ops::description(op);
+            return Ok(crate::kernel_ops::description(op));
         }
         let request = Request::new(Verb::Meta, target.clone());
         let resolution = if crate::stream::is_stream(target.as_str()) {
@@ -10154,22 +10307,29 @@ impl Kernel {
         };
         let resolved = match resolution {
             Ok(Resolution::Hit(resolved)) if !resolved.endpoint.is_limiter() => resolved,
-            _ => return None,
+            _ => return Ok(None),
         };
-        let own = resolved.endpoint.describe();
+        let own = match resolved.endpoint.describe_outcome() {
+            crate::DescribeOutcome::Described(own) => own,
+            crate::DescribeOutcome::Unresolved(unresolved) => return Err(unresolved.error(target)),
+            crate::DescribeOutcome::Absent(..) => return Ok(None),
+        };
         if Floor::of(&own).conceals(Verb::Meta, capability) {
-            return None;
+            return Ok(None);
         }
         match resolved.endpoint.forwards() {
-            None => Some(own),
+            None => Ok(Some(own)),
             Some(forward) => {
                 // A forward found in a level forwards from that level (ledger #3867), as
                 // its own invocation would.
                 let inner_scope = scope.descend(resolved.levels().clone());
-                let inner = left.checked_sub(1).and_then(|left| {
-                    self.forward_target(&forward.target, &inner_scope, capability, left)
-                });
-                Some(crate::forward::project(&forward, own, inner.as_ref()))
+                let inner = match left.checked_sub(1) {
+                    Some(left) => {
+                        self.forward_target(&forward.target, &inner_scope, capability, left)?
+                    }
+                    None => None,
+                };
+                Ok(Some(crate::forward::project(&forward, own, inner.as_ref())))
             }
         }
     }
