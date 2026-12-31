@@ -277,7 +277,8 @@ fn listener() -> Description {
                 .summary("list the caller's own listener IRIs, one per line")
                 .input(single_face("text/plain"))
                 .requires(crate::listen::CAP_LISTEN)
-                .output(TEXT_PLAIN_UTF8),
+                .output(TEXT_PLAIN_UTF8)
+                .refuses_undeclared(),
         )
         .action(
             ActionSpec::new(Verb::Sink)
@@ -300,7 +301,8 @@ fn listener() -> Description {
                 .input(listener_blank_content())
                 .input(single_face("text/plain"))
                 .group(InputGroup::at_least_one(["exact", "prefix"]))
-                .output(TEXT_PLAIN_UTF8),
+                .output(TEXT_PLAIN_UTF8)
+                .refuses_undeclared(),
         )
         .verb(Verb::Meta)
         .requires(crate::listen::CAP_LISTEN)
@@ -349,7 +351,8 @@ fn listener_id() -> Description {
                         .default_value("0"),
                 )
                 .input(single_face("text/plain"))
-                .output(TEXT_PLAIN_UTF8),
+                .output(TEXT_PLAIN_UTF8)
+                .refuses_undeclared(),
         )
         .action(
             ActionSpec::new(Verb::Delete)
@@ -361,7 +364,8 @@ fn listener_id() -> Description {
                 )
                 .input(listener_blank_content())
                 .input(single_face("text/plain"))
-                .output(TEXT_PLAIN_UTF8),
+                .output(TEXT_PLAIN_UTF8)
+                .refuses_undeclared(),
         )
         .verb(Verb::Meta)
         .requires(crate::listen::CAP_LISTEN)
@@ -440,6 +444,17 @@ fn explain() -> Description {
                 .summary(
                     "answer for a capability attenuated from the asker's to these scopes \
                      (comma- or space-separated); a scope the asker does not hold is refused",
+                )
+                .optional()
+                .list(ListSeparator::CommaOrWhitespace),
+        )
+        .input(
+            ArgSpec::new("arguments")
+                .summary(
+                    "the arguments the explained request would carry, each `name` or \
+                     `name=value` (comma- or space-separated; `content=` is a blank content): \
+                     the text face says which of them the action does not accept and what \
+                     this kernel would do with them (refuse, note as `undeclared`, or ignore)",
                 )
                 .optional()
                 .list(ListSeparator::CommaOrWhitespace),

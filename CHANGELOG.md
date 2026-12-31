@@ -1,9 +1,63 @@
 # Changelog
 
-## Unreleased
+## Unreleased: needs a patch release (0.5.20)
 
 ### Added
 
+- **An action can refuse arguments it does not declare** (ledger #5328, step 1 of
+  `docs/design/undeclared-arguments.md`). `ActionSpec::refuses_undeclared()` (JSON
+  `"undeclared": "refused"`, omitted when not set; `ik:refusesUndeclared true` on the contract
+  node) opts one action in. The kernel then refuses a request that gives a name the action does
+  not accept with one `InvalidArgument` naming every such name and what the action takes (at most
+  12, then "and N more"), after the capability floor (a caller without the authority still gets
+  `Denied`) and before the endpoint is entered or the cache is read. The refusal is never cached.
+  Accepted beside the declared inputs: every name for an `Open` set, `as` on every verb, a blank
+  `content` on `Sink` and `Delete`, and a host's registered transport names. A non-blank `content`
+  the action does not declare is refused. Actions that do not opt in behave as before.
+- **`ActionSpec::undeclared`**, the one rule: `ActionSpec::check` reports it as `Unknown`,
+  `urn:kernel:validate` renders it, and dispatch refuses by it. Linear in the names given: each
+  is looked up in a set (and the declared inputs in one when there are more than 16), so 60,000
+  undeclared names are refused in about as long as main takes to ignore them, not 2 seconds.
+  **`ActionSpec::undeclared_on(verb, ...)`** judges a request whose verb differs from the
+  action's: an `Exists` on an endpoint that declares only `Source` is judged by `Source`'s inputs
+  but accepts the names registered for `Exists`, and the refusal says "Exists on ...".
+- **The refusal's sentence is bounded and safe to print**: it lists at most 12 undeclared names,
+  then "and N more", as it does for the names the action takes, and shows a control character in
+  a name escaped (`\u{1b}`, `\n`); the error's `name` field stays exact.
+- **`urn:kernel:validate` with `verb=exists`** on an endpoint that declares only `Source` now
+  reports against `Source`'s contract, as dispatch judges it, instead of answering "declares no
+  Exists action". It tells an accepted name from a refused one by name, not by comparing the
+  violation's message text.
+- **`TransportArguments` and `Kernel::with_transport_arguments`**: the names a host's doors add
+  (`TransportArguments::new(owner).on_writes([...])`, `.on_every_verb([...])`), registered once
+  per kernel. A registered name is accepted and still handed to the endpoint.
+  `urn:kernel:validate` reports such a name, and `as` or a blank `content`, as accepted in an
+  `rdfs:comment` naming who accepts it, not as a violation. `Invocation::transport_arguments()`
+  (through the new `Issuer::transport_arguments`, default `None`) lets an endpoint read the
+  registry.
+- **A warning mode that names each argument the kernel would refuse** (ledger #5329, step 2 of
+  `docs/design/undeclared-arguments.md`). `Kernel::with_undeclared_arguments(Undeclared::Warn)`
+  runs every request as before. Each request whose action does not accept an argument also
+  gets the trace note `UNDECLARED_NOTE`, for example `undeclared = if_digst,priorty`. It names
+  every such argument, in name order, with control characters escaped, through the mechanism `defaulted` and `collected`
+  use, and a cached answer carries it too. The rule is the one the opt-in refusal uses
+  (`ActionSpec::undeclared_on` with the kernel's transport names), applied to every action whose
+  set is not `Open`. So a declared input, `as`, a blank `content` on a write and a registered
+  transport name are never named, and a note is written exactly when a refusing action would
+  refuse. Nothing is noted for an endpoint that declares no action, an undeclared verb (except
+  an `Exists`, judged by `Source`), a `Meta`, or an endpoint its peer checks. An action that
+  opted in still refuses. `Undeclared::Ignore` stays the default and adds nothing;
+  `Kernel::undeclared_arguments()` reads the setting.
+- **`urn:kernel:explain` takes `arguments`**, the names the explained request would carry
+  (`name`, or `name=value`; `content=` is a blank content). Its text face then adds an
+  `undeclared` line that names the arguments the action does not accept and says what this
+  kernel would do with them: refuse them, note them, or ignore them. It uses the selection and
+  rule dispatch uses and invokes nothing. With no `arguments`, the answer is unchanged. The
+  Turtle face is unchanged.
+- **`Endpoint::checks_arguments_remotely()`**, default `false`: a mount answers `true`, and this
+  kernel then does not check its arguments; the peer does. Every core wrapper (`Confine`,
+  `Threaded`'s hit, a dynamic space's hit, a forwarder's projection, reference settling,
+  revalidation) passes it through.
 - **Fallible descriptions for enumerated doors** (ledger #4299).
   `Space::enumerate` carries listing gaps. `Endpoint::describe_outcome` lets an
   adapter distinguish a timeout, a confirmed miss, and another failure.
@@ -12,9 +66,81 @@
   on the next read. Catalog and action rows now follow the same resolution rules,
   so some previously listed but unreachable rows disappear.
 
+### Changed
+
+- **`urn:kernel:listener` refuses by its declared contract.** Its hand-written allow-list is
+  gone; its actions opt in, so their contract IRIs change, and an unknown name is refused with the
+  kernel's sentence (``Sink on urn:kernel:listener does not take `x`, so nothing was run. …``)
+  instead of ``x is not accepted by sink on …``. A binding name (`id`) given as an argument is
+  now accepted and ignored, as `check` always counted it.
+
+### Fixed
+
+- **Cache probes recognize reads shared by scope set** (ledger #5492). `is_cached` and
+  `is_cached_in` now choose the same partition as serving, including the floor for the
+  arguments given. A served name's probe still resolves and invokes nothing and does not
+  change cache counters. Forwarding names retain their own per-capability partition.
+
+- **A cached answer that made a selection is dropped when the bindings change** (ledger #5409).
+  An invocation that calls `Invocation::select_transreptor`, `select_transreptor_with` or
+  `select_action` now hangs its answer from `urn:kernel:bindings` (`BINDINGS_THREAD`), as
+  every `Meta` answer already does. A `NotFound` or `Unresolved` it answers after selecting
+  carries the thread to the composite that catches it, so a fallback cached over "no plan" is
+  dropped too. Before, such an answer recorded no dependency for the selection: when a
+  transreptor or action arrived in a space no request of its resolution had reached (a
+  `Swappable` consulted after the one that answered), the kernel kept serving the answer
+  computed from the old selection, and neither `Kernel::bindings_changed` nor a cut of the new
+  binding's name dropped it. An answer whose run made no selection is unchanged.
+- **What a host will see:** answers that selected are recomputed after every binding change
+  (`Swappable::swap`, a dynamic space's install, `Kernel::bindings_changed`, a cut of
+  `urn:kernel:bindings`), wherever in the chain the change was.
+
+### Contract identity
+
+- The opt-in puts an action in the v2 form and feeds the tail byte `10` after the input scopes'
+  `8` (the design said `9`, which the sharing level took first). Every contract that does not
+  opt in keeps its IRI: `contract_vectors.json` gains two cases and no existing line changes.
+  Python and TypeScript must add the field to their `uses_v2` and feed the byte, then recopy the
+  vectors. `ik:refusesUndeclared` needs an ikigai-vocab release and a redeploy of
+  `ikigai-rs.dev/ns`.
+
 ## 0.5.19
 
 ### Added
+
+- **An action may share its answer by scope set** (ledger #5016, design
+  `docs/design/shared-answers-by-scope.md` in `ikigai-gonk`). `ActionSpec::sharing:
+  Option<Sharing>` declares, per action, how widely a cached answer may be shared; today's one
+  level, `Sharing::ScopeSet` (builder `ActionSpec::shared_by_scope_set()`, JSON `"sharing":
+  "scope-set"`), says a `Source` answer does not depend on who asks. `None`, the default, keeps
+  today's key: one entry per capability. For a declaring action the kernel keys the answer by the
+  caller's WHOLE remaining scope set without the `urn:cap:principal:…` scopes, under a tag of its
+  own, and invokes the endpoint under that capability: below it `principal()` is `None` and
+  `acts_as` fails for every name. The kernel honors the level PER REQUEST: a request is shared
+  only when that principal-free capability itself passes the action's floor, with the same given
+  inputs (the action's `requires` and a given input's, in any spelling); otherwise it keeps the
+  per-capability key and runs under the caller's own capability, as an undeclared action does.
+  So every holder of a shared entry's scope set, with any principal or none, passes the floor for
+  that request, and a listener that hears a cut can read what was cut. The declared `requires`
+  are still judged against the caller's full capability before any lookup.
+  `Description::validate` refuses a shared `Source` whose `requires`, or an Argument input's,
+  names a scope under `urn:cap:principal:`, as the author's early warning: the level takes no
+  effect for a request that gives such an input, and never for an action whose own `requires`
+  names the principal. The kernel's own trace events for the request (a cache hit included) and
+  a hit's budget charge stay under the caller's own capability; only the endpoint's invocation
+  and its sub-requests run without the principal. A failure of a declared action is never stored
+  under that key. `Kernel::listen` under a non-root capability also hears the cuts of the shared
+  entries of its own scope set. `Kernel::shared_actions()` lists every `Source` declaration the
+  kernel can honor for some request, with its level (`None` when the root cannot enumerate), for
+  a conformance check: it may list an action that shares nothing, never leave out one that
+  shares. A
+  forwarder (a view or a named request) over a shared target does not repeat the level in its
+  own description: the forwarder is keyed per capability, and the target's entry is the shared
+  one. A root caller is not narrowed and shares with no one. The cache-status probe does not yet
+  report a declared answer. The family's wider, capability-independent level in
+  `docs/design/capability-independent-cache.md` is not built. The contract IRI of a `Source`
+  action that declares a level changes; one that does not keeps its IRI. Nothing persisted
+  changes: the cache is in memory.
 
 - **Fitted-only action selection** (ledger #4808). Pass `match=fitted` to
   `urn:kernel:actions` with at least one class in `types` to omit actions
@@ -48,6 +174,45 @@
   A wait needs a host timer, `Kernel::with_timer` (the new `Timer` trait); without one a
   non-zero wait is refused. A wake is a hint, never proof: read again. This is a patch-level
   addition.
+
+### Changed
+
+- **A prefix matches on a segment boundary** (ledger #5175). `Mount`, a prefix `Limit` and
+  an alias prefix rule (`AliasTable::prefix`, `prefix_at_root`) matched a name with a raw
+  `starts_with`, so a prefix written without a trailing separator also took sibling names:
+  `Mount::new("urn:notebook:person:alice", …)` answered `urn:notebook:person:alicex:notes`,
+  and a `Limit` on that prefix carved it out. A name is now under a prefix when it equals
+  the prefix or continues it after a `:`, `/`, `#` or `?` (the prefix's last character or
+  the next one of the name). So a hash namespace such as `http://ex.org/ns#` still covers
+  `http://ex.org/ns#Thing`, and `urn:a` covers its fragment and query forms `urn:a#x` and
+  `urn:a?x`. A prefix that ends in one of these four characters matches exactly as before,
+  and so does the empty prefix. Delegation grants keep their own rule, `:` and `/` only:
+  they decide authority, and their reach does not change.
+  Outside this repository, a code search of `ikigai-rs` found literal prefixes without a
+  separator in one test file only (`ikigai-throttle`). A level mounted under a
+  prefix may seal only names under it on the same boundary; otherwise the kernel refuses it
+  with `SealError::OutsideNamespace`. The vocabulary's `ik:Mount` and `ik:prefix` comments
+  say so.
+
+  **Upgrade from older versions.** A host whose prefix ends in `:`, `/`, `#` or `?` sees no
+  change. A host with a prefix such as `urn:a` keeps `urn:a`, `urn:a:…`, `urn:a/…`,
+  `urn:a#…` and `urn:a?…`, but a name such as `urn:ab:…` no longer reaches the mount, is
+  no longer limited, and is no longer rewritten by the alias rule. A later member of the arrangement answers it, or it is
+  unresolved. If a host relied on the old reach, it binds that sibling itself, for example
+  with a second `Mount` at `urn:ab`. A level that sealed a sibling of its mount's prefix is
+  refused when the kernel is built. Nothing persisted changes.
+
+### Fixed
+
+- **The prefix shadow no longer counts a share against an entry the cache would not serve**
+  (ledger #5171). With `Kernel::with_prefix_shadow(true)`, `PrefixShadowCounts::shared`
+  counted a kept answer as *would share* against an earlier whole-chain key even after a
+  cut had invalidated that entry. It now asks the cache (`Cache::probe`), so an earlier
+  entry that was cut, expired by time or evicted for capacity stops a share. The `shared`
+  count, and the `would share` figure on the `urn:kernel:cache` text face, can drop: the
+  `notebook_prefix` example goes from 636 to 560 with the leaf key off and from 497 to 421
+  with it on. Nothing is served differently. With the shadow on, each kept answer costs
+  about 64–118 ns more on that workload; with it off (the default), nothing changes.
 
 ## 0.5.18
 

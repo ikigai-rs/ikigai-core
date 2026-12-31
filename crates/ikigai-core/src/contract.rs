@@ -122,6 +122,8 @@ fn uses_v2(spec: &ActionSpec) -> bool {
         || spec.existence_sensitive
         || spec.resend.is_some()
         || spec.resend_window_secs.is_some()
+        || (spec.verb == Verb::Source && spec.sharing.is_some())
+        || spec.refuses_undeclared
         || !spec.groups.is_empty()
         || !spec.arguments.is_closed()
         || spec.output_from.is_some()
@@ -742,6 +744,21 @@ impl ActionSpec {
         if self.verb == Verb::Source && self.append_only {
             feed_u8(&mut h, 7);
         }
+        // The sharing level (ledger #5016) is fed ONLY when declared and only for `Source`,
+        // the one verb the kernel honors it on, as the byte `9` and then one byte for the
+        // level (`0` for scope-set), as resend feeds `5` and its case: an action that
+        // declares nothing keeps its digest, and `9` is no earlier tail's byte.
+        if self.verb == Verb::Source {
+            if let Some(level) = self.sharing {
+                feed_u8(&mut h, 9);
+                feed_u8(
+                    &mut h,
+                    match level {
+                        crate::describe::Sharing::ScopeSet => 0,
+                    },
+                );
+            }
+        }
         // The scopes an input adds when given (ledger #4814) are fed ONLY when there are any,
         // after everything else, as the byte `8` and the set of `name` NUL `scope` pairs: an
         // action whose inputs declare none keeps its digest, and `8` is no earlier tail's byte.
@@ -753,6 +770,14 @@ impl ActionSpec {
         if !gated.is_empty() {
             feed_u8(&mut h, 8);
             feed_set(&mut h, &gated);
+        }
+        // The author's opt-in to refusing undeclared arguments (ledger #5328) is fed ONLY
+        // when set, after everything else, as the byte `10`: an action that does not opt
+        // in keeps its digest, and `10` is no earlier tail's byte (`9` is the sharing
+        // level). A kernel that refuses by its own setting states that outside the
+        // contract, so it never moves an IRI.
+        if self.refuses_undeclared {
+            feed_u8(&mut h, 10);
         }
         ContentId::from_hasher(h)
     }

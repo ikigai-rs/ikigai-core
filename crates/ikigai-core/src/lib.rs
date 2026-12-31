@@ -179,7 +179,10 @@ pub use capability::{
     is_deny_scope, principal_scope, Capability, PrincipalError, MAX_PRINCIPAL_LEN,
     PRINCIPAL_SCOPE_PREFIX,
 };
-pub use check::{ProposedArgs, Violation, ViolationKind, ViolationPath, GIVEN_TWICE};
+pub use check::{
+    AcceptedBy, ProposedArgs, TransportArguments, Undeclared, Violation, ViolationKind,
+    ViolationPath, GIVEN_TWICE, UNDECLARED_LISTED,
+};
 pub use confine::Confine;
 pub use content::{ContentHasher, ContentId, ContentIdError};
 pub use content_store::{ContentHandle, ContentStore, MemoryContentStore};
@@ -194,7 +197,7 @@ pub use declare::{
 pub use describe::{
     ActionSpec, ArgSpec, Arguments, ContractCaching, DefaultValue, Delegation, Description,
     EndpointKind, Failures, GroupKind, InputGroup, InputSource, ListSeparator, OutputFrom, Resend,
-    Transreption, ValueNote,
+    Sharing, Transreption, ValueNote,
 };
 pub use dynamic::{
     DynamicRefusal, DynamicSpace, DynamicStatus, SpaceCheck, SwapEvent, SwapObserver, SwapStatus,
@@ -221,7 +224,7 @@ pub use kernel::{
     ENTERED_NOTE, FAILED_NOTE, FAILURE_CACHED_NOTE, GRANTED_FOR_NOTE, GRANTED_NOTE, KEPT_NOTE,
     LEAF_NOTE, LEAF_VARIES_NOTE, LEVEL_NOTE, LIMITED_NOTE, META_LOSSY_ARG, PREFIX_NOTE,
     REVALIDATED_NOTE, SCOPE_CLOCK_NOTE, SCOPE_MISS_NOTE, SCOPE_NOTE, SEALED_NOTE, UNCACHED_NOTE,
-    UNDECLARED_FAILURE_NOTE, VERB_NOTE,
+    UNDECLARED_FAILURE_NOTE, UNDECLARED_NOTE, VERB_NOTE,
 };
 pub use leaf::{ContextReads, LeafIdentity};
 pub use listen::{

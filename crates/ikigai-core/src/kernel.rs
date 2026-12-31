@@ -897,6 +897,52 @@ pub const DEFAULTED_NOTE: &str = "defaulted";
 /// was collected, so a trace tells a streamed stage from a buffered one.
 pub const COLLECTED_NOTE: &str = "collected";
 
+/// The trace-note key naming, comma-joined in name order (a request keeps its arguments
+/// sorted) and with a control character written as an escape, the arguments a request
+/// gave that its action does not accept, on a kernel built with
+/// [`Undeclared::Warn`](crate::Undeclared::Warn) (ledger #5329): `("undeclared",
+/// "if_digst,priorty")`. The request ran as it would have without the note; a kernel that
+/// refused by default would have refused it, naming the same arguments. Decided by the rule
+/// the opt-in refusal uses ([`ActionSpec::undeclared_on`](crate::ActionSpec::undeclared_on)
+/// with the kernel's transport names), so `as`, a blank `content` on a write and a
+/// registered transport name are never named. Absent when nothing is undeclared, under
+/// [`Undeclared::Ignore`](crate::Undeclared::Ignore), and for an action that opted in,
+/// which refuses instead.
+///
+/// ```
+/// use std::sync::{Arc, Mutex};
+/// use futures::executor::block_on;
+/// use ikigai_core::{
+///     ActionSpec, ArgRef, ArgSpec, Capability, Description, EndpointSpace, Exact, FnEndpoint,
+///     Iri, Kernel, ReprType, Representation, Request, TraceEvent, Tracer, Undeclared, Verb,
+///     UNDECLARED_NOTE,
+/// };
+///
+/// struct Collect(Mutex<Vec<TraceEvent>>);
+/// impl Tracer for Collect {
+///     fn record(&self, event: TraceEvent) {
+///         self.0.lock().unwrap().push(event);
+///     }
+/// }
+///
+/// let write = FnEndpoint::new("item", |_| Ok(Representation::new(ReprType::new("text/plain"), b"ok".to_vec())))
+///     .with_description(Description::new("item").action(
+///         ActionSpec::new(Verb::Sink).input(ArgSpec::new("if_digest").optional()),
+///     ));
+/// let kernel = Kernel::new(Arc::new(EndpointSpace::new().bind(Exact::new("urn:item"), write)))
+///     .with_undeclared_arguments(Undeclared::Warn);
+/// let tracer = Arc::new(Collect(Mutex::new(Vec::new())));
+/// let typo = Request::new(Verb::Sink, Iri::parse("urn:item").unwrap())
+///     .with_arg("if_digst", ArgRef::Inline(b"sha256:00".to_vec()))
+///     .with_arg("as", ArgRef::Inline(b"text/plain".to_vec()));
+/// // It still runs…
+/// assert!(block_on(kernel.issue_traced(typo, &Capability::root(), tracer.clone())).is_ok());
+/// // …and the trace names what a refusing kernel would refuse, and nothing else.
+/// let events = tracer.0.lock().unwrap();
+/// assert!(events[0].notes.contains(&(UNDECLARED_NOTE.to_string(), "if_digst".to_string())));
+/// ```
+pub const UNDECLARED_NOTE: &str = "undeclared";
+
 /// The [`TraceEvent::notes`] key under which the kernel reports the **chain's
 /// clock** — the instant a temporal corridor's derived clock
 /// ([`Scope::with_named_at`]) read as the event was recorded, in milliseconds since
@@ -1194,6 +1240,10 @@ pub struct Kernel {
     /// The content store `ArgRef::Content` resolves through (ledger #2240), when the host
     /// installed one ([`with_content_store`](Self::with_content_store)).
     content: Option<Arc<dyn crate::ContentStore>>,
+    /// The argument names the host's doors add, accepted on every endpoint the kernel
+    /// checks for undeclared arguments (ledger #5328):
+    /// [`with_transport_arguments`](Self::with_transport_arguments).
+    transport_arguments: Arc<crate::TransportArguments>,
     /// The spill facility `urn:stream:spill` writes through (ledger #2372), when the host
     /// installed one ([`with_spill`](Self::with_spill)).
     spill: Option<Arc<dyn crate::Spill>>,
@@ -1294,6 +1344,11 @@ pub(crate) struct Floor {
     /// part of the description is: what [`conceals`](Self::conceals) reads.
     sensitive: Vec<Verb>,
     any_sensitive: bool,
+    /// The verbs that DECLARE [`Sharing::ScopeSet`](crate::Sharing::ScopeSet) (ledger
+    /// #5016), `Source` only. A declaration is honored per request, not here: see
+    /// [`FloorMemo::admit`], which shares a request only when the principal-free capability
+    /// itself passes this floor.
+    shared: Vec<Verb>,
     /// Each declared verb's by-value inputs read as a body (ledger #2402): those declared
     /// [`reads_body`](crate::ArgSpec::reads_body), and an incremental transreptor's
     /// `content` on `Source` (ledger #2239). An attached body reaches one of these as it
@@ -1324,6 +1379,26 @@ pub(crate) struct Floor {
     /// verb of a description that declares none. Every non-`Meta` request it concerns is
     /// refused with the sentence ([`malformed`](Self::malformed)).
     malformed: Vec<(Option<Verb>, String, String)>,
+    /// Each declared verb whose action's argument set is not open, with that action: what
+    /// [`checked`](Self::checked) reads, the actions the undeclared-argument rule applies
+    /// to (ledger #5328, #5329). The ones that opted in
+    /// ([`ActionSpec::refuses_undeclared`](crate::ActionSpec::refuses_undeclared)) refuse;
+    /// the others are noted under [`Undeclared::Warn`](crate::Undeclared::Warn).
+    checked: Vec<(Verb, Arc<crate::ActionSpec>)>,
+    /// Whether any of [`checked`](Self::checked) opted in, so a kernel under
+    /// [`Undeclared::Ignore`](crate::Undeclared::Ignore) skips the scan for an endpoint
+    /// none of whose actions did.
+    any_refusing: bool,
+}
+
+/// An argument's value as text, for the undeclared-argument rule's blank `content`
+/// (ledger #5328): an inline UTF-8 value, and `None` for anything else (a reference, a
+/// content id, bytes that are not text), which is never blank.
+pub(crate) fn arg_text(arg: &crate::arg::ArgRef) -> Option<&str> {
+    match arg {
+        crate::arg::ArgRef::Inline(bytes) => std::str::from_utf8(bytes).ok(),
+        _ => None,
+    }
 }
 
 /// The names of one verb's inputs read as a body, shared like [`Defaults`].
@@ -1484,6 +1559,10 @@ impl Endpoint for SettleReferences {
         self.inner.meta_failure()
     }
 
+    fn checks_arguments_remotely(&self) -> bool {
+        self.inner.checks_arguments_remotely()
+    }
+
     fn confinement(&self) -> Option<crate::topology::Topology> {
         self.inner.confinement()
     }
@@ -1547,6 +1626,16 @@ impl Floor {
             .map(|spec| spec.verb)
             .collect();
         let any_sensitive = !sensitive.is_empty() || description.hides_existence();
+        let shared: Vec<Verb> = specs
+            .iter()
+            // No textual filter on the floor's scopes here: whatever spelling a requirement
+            // takes (the action's, a given input's, a family form), the per-request rule in
+            // `FloorMemo::admit` is the guard.
+            .filter(|spec| {
+                spec.sharing == Some(crate::Sharing::ScopeSet) && spec.verb == Verb::Source
+            })
+            .map(|spec| spec.verb)
+            .collect();
         let incremental = description
             .transreption()
             .is_some_and(crate::describe::Transreption::is_incremental);
@@ -1609,6 +1698,12 @@ impl Floor {
             .iter()
             .map(|spec| (spec.verb, gated_of(&spec.inputs)))
             .collect();
+        let checked: Vec<(Verb, Arc<crate::ActionSpec>)> = specs
+            .iter()
+            .filter(|spec| !matches!(spec.arguments, crate::Arguments::Open(_)))
+            .map(|spec| (spec.verb, Arc::new(spec.clone())))
+            .collect();
+        let any_refusing = checked.iter().any(|(_, spec)| spec.refuses_undeclared);
         let mut malformed: Vec<(Option<Verb>, String, String)> = Vec::new();
         let mut check = |verb: Option<Verb>, inputs: &[crate::ArgSpec]| {
             for input in inputs {
@@ -1675,6 +1770,7 @@ impl Floor {
             binding_defaults,
             sensitive,
             any_sensitive,
+            shared,
             body_readers,
             name_inputs,
             value_inputs,
@@ -1683,7 +1779,34 @@ impl Floor {
             gated,
             every_gated,
             malformed,
+            checked,
+            any_refusing,
         }
+    }
+
+    /// The action a request with `verb` is checked against for undeclared arguments
+    /// (ledger #5328, #5329): the verb's own, `Source`'s for an undeclared `Exists` (the
+    /// floor's rule), and none for `Meta`, which the kernel answers without entering the
+    /// endpoint, for any other undeclared verb, or for an open set. Returned when the
+    /// action opted in to refusing, or when `warn` asks for every checked action
+    /// ([`Undeclared::Warn`](crate::Undeclared::Warn)); whether it refuses is
+    /// [`ActionSpec::refuses_undeclared`](crate::ActionSpec::refuses_undeclared). ONE
+    /// selection for the refusal and the note, so the two never disagree.
+    pub(crate) fn checked(&self, verb: Verb, warn: bool) -> Option<Arc<crate::ActionSpec>> {
+        if !(warn || self.any_refusing) || verb == Verb::Meta {
+            return None;
+        }
+        let declares = |v: Verb| self.declared.iter().any(|(d, _)| *d == v);
+        let row = match verb {
+            Verb::Exists if !declares(Verb::Exists) => Verb::Source,
+            _ => verb,
+        };
+        self.checked
+            .iter()
+            .find(|(declared, _)| *declared == row)
+            .map(|(_, spec)| spec)
+            .filter(|spec| warn || spec.refuses_undeclared)
+            .cloned()
     }
 
     /// The sentence refusing a request with `verb` because the description declares
@@ -1808,6 +1931,22 @@ impl Floor {
             (Verb::Exists, None) => own(Verb::Source).unwrap_or_else(|| Readers::from(Vec::new())),
             _ => Readers::from(Vec::new()),
         }
+    }
+
+    /// Whether `verb` DECLARES [`Sharing::ScopeSet`](crate::Sharing::ScopeSet) (ledger
+    /// #5016). Whether a given request is shared is decided per request in
+    /// [`FloorMemo::admit`].
+    pub(crate) fn shared_by_scope_set(&self, verb: Verb) -> bool {
+        self.shared.contains(&verb)
+    }
+
+    /// Select the shared partition only when both the caller and its principal-free
+    /// capability satisfy the floor for the original, given arguments.
+    fn shared_capability(&self, request: &Request, capability: &Capability) -> Option<Capability> {
+        (self.shared_by_scope_set(request.verb)
+            && self.unsatisfied(request, capability).0.is_empty())
+        .then(|| capability.without_principal())
+        .filter(|stripped| self.unsatisfied(request, stripped).0.is_empty())
     }
 
     /// Whether `capability` is refused `verb` here in a way that must answer as a name
@@ -1968,6 +2107,10 @@ struct Admission {
     /// The input and the sentence of a declaration the kernel cannot honor for this
     /// request's verb ([`Floor::malformed`]): the request is refused with it.
     malformed: Option<(String, String)>,
+    /// The action this request's arguments are checked against for undeclared ones, when
+    /// it opted in to refusing them or the kernel warns, and this kernel checks the
+    /// endpoint ([`Floor::checked`], [`Endpoint::checks_arguments_remotely`]).
+    checked: Option<Arc<crate::ActionSpec>>,
     /// Whether the refusal (or, for a `Meta`, the description) must answer as a name
     /// bound nowhere: see [`Floor::conceals`].
     conceal: bool,
@@ -1985,6 +2128,13 @@ struct Admission {
     /// The endpoint's constraint-totals row (ledger #4096), kept beside its floor;
     /// [`NO_ROW`](crate::constraint::NO_ROW) when the memo was not asked to assign one.
     row: u32,
+    /// The principal-free capability this request is keyed and invoked under, when it is
+    /// shared by scope set (ledger #5016): the action declares the level AND that capability
+    /// itself passes the floor, with the same given inputs. `None` keeps the per-capability
+    /// key and the caller's own capability, as for an undeclared action.
+    shared: Option<Capability>,
+    /// The declaring floor retained for the read-only probe, including input gates.
+    probe_floor: Option<Arc<Floor>>,
 }
 
 /// How long a contract read from a description may be kept, from its
@@ -2088,12 +2238,15 @@ impl Keep {
 #[derive(Default)]
 struct FloorMemo {
     entries: RwLock<HashMap<usize, FloorEntry>>,
+    /// Whether the kernel was built with [`Undeclared::Warn`](crate::Undeclared::Warn)
+    /// (ledger #5329): every checked action's row is admitted, not only an opted-in one's.
+    warn_undeclared: bool,
 }
 
 struct FloorEntry {
     /// Reserves the key's address for as long as the entry lives; see [`FloorMemo`].
     endpoint: Weak<dyn Endpoint>,
-    floor: Floor,
+    floor: Arc<Floor>,
     /// When the description's [`ContractCaching`] bound runs out, on the kernel's
     /// clock; `None` for a static contract, kept until the bindings change.
     until: Option<Time>,
@@ -2146,14 +2299,31 @@ impl FloorMemo {
         now: Option<Time>,
         assign: Option<&dyn Fn(&str) -> u32>,
     ) -> Admission {
-        let admission = |floor: &Floor, keep: Keep, row: u32| -> Admission {
+        let admission = |floor: &Arc<Floor>, keep: Keep, row: u32| -> Admission {
             let (lacking, lacking_input) = floor.unsatisfied(request, capability);
+            // ★ SHARED ONLY WHEN THE PRINCIPAL-FREE CAPABILITY ITSELF PASSES THE FLOOR
+            // (ledger #5016). The shared partition is the caller's scope set without its
+            // principal scopes; it may hold an entry only when every holder of that scope
+            // set, with any principal or none, passes the floor for this request. So the
+            // floor is judged again on the stripped capability with the same given inputs,
+            // whatever spelling a requirement takes (the action's `requires`, a given
+            // input's, a family form such as `urn:cap:principal*`). Otherwise the request
+            // keeps the per-capability key and the caller's own capability. Computed only
+            // for an action that declares the level, so an undeclared one pays nothing.
+            let shared = floor.shared_capability(request, capability);
             Admission {
                 lacking_input,
                 malformed: floor
                     .malformed(request.verb)
                     .map(|(input, sentence)| (input.to_string(), sentence.to_string())),
+                checked: floor
+                    .checked(request.verb, self.warn_undeclared)
+                    .filter(|_| !endpoint.checks_arguments_remotely()),
                 row,
+                shared,
+                probe_floor: floor
+                    .shared_by_scope_set(request.verb)
+                    .then(|| Arc::clone(floor)),
                 declared: floor.declared_defaults(request.verb).cloned(),
                 readers: floor.body_readers(request.verb),
                 references: floor.references(request.verb),
@@ -2205,7 +2375,7 @@ impl FloorMemo {
             }
         }
         let description = endpoint.describe();
-        let floor = Floor::of(&description);
+        let floor = Arc::new(Floor::of(&description));
         let keep = Keep::of(description.contract_caching, now);
         let row = assign.map_or(crate::constraint::NO_ROW, |assign| assign(&description.id));
         let lacking = admission(&floor, keep, row);
@@ -2316,12 +2486,15 @@ struct ProbeEntry {
     /// The name a space reported rewriting this one to ([`Resolved::canonical`]), which
     /// the entry is stored under (ledger #2503); `None` when no space rewrote it.
     canonical: Option<Iri>,
+    /// A sharing declaration needs the original floor to judge each probe's arguments.
+    floor: Option<Arc<Floor>>,
     keep: Keep,
 }
 
 /// What [`ProbeMemo::lookup`] knows of a name: the defaults it was prefilled with
-/// (`None` where no contract states one) and the canonical a space rewrote it to.
-type Probed = (Option<Defaults>, Option<Iri>);
+/// (`None` where no contract states one), the canonical a space rewrote it to,
+/// and the floor when the action declares sharing.
+type Probed = (Option<Defaults>, Option<Iri>, Option<Arc<Floor>>);
 
 impl ProbeEntry {
     fn is(&self, verb: Verb, scope: u64) -> bool {
@@ -2341,12 +2514,18 @@ impl ProbeMemo {
         scope: u64,
         declared: Option<&Defaults>,
         canonical: Option<&Iri>,
+        floor: Option<&Arc<Floor>>,
         keep: Keep,
         now: Option<Time>,
         generation: u64,
     ) {
         let same = |entry: &ProbeEntry| {
             entry.keep == keep
+                && match (&entry.floor, floor) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                }
                 && entry.canonical.as_ref() == canonical
                 && match (&entry.declared, declared) {
                     (None, None) => true,
@@ -2403,6 +2582,7 @@ impl ProbeMemo {
             scope,
             declared: declared.cloned(),
             canonical: canonical.cloned(),
+            floor: floor.cloned(),
             keep,
         };
         let entries = names.entry(target.to_string()).or_default();
@@ -2423,10 +2603,13 @@ impl ProbeMemo {
     fn lookup(&self, target: &str, verb: Verb, scope: u64, now: Option<Time>) -> Option<Probed> {
         let names = self.names.read().expect("probe memo lock");
         let entry = names.get(target)?.iter().find(|e| e.is(verb, scope))?;
-        entry
-            .keep
-            .fresh_at(now)
-            .then(|| (entry.declared.clone(), entry.canonical.clone()))
+        entry.keep.fresh_at(now).then(|| {
+            (
+                entry.declared.clone(),
+                entry.canonical.clone(),
+                entry.floor.clone(),
+            )
+        })
     }
 
     fn clear(&self) {
@@ -2587,9 +2770,15 @@ struct Prepared<'f> {
     references: Option<Arc<References>>,
     row: u32,
     defaulted: Vec<String>,
+    /// The arguments the request's action does not accept, noted under
+    /// [`Undeclared::Warn`](crate::Undeclared::Warn) ([`UNDECLARED_NOTE`], ledger #5329).
+    undeclared: Vec<String>,
     /// The bindings with their declared defaults filled in, when any was; `None` reads
     /// the resolved ones as they are.
     filled: Option<Bindings>,
+    /// The principal-free capability the request is keyed and invoked under when it is
+    /// shared by scope set ([`Admission::shared`], ledger #5016).
+    shared: Option<Capability>,
 }
 
 /// What [`Kernel::store_computed`] finishes: a computed answer and the facts of the
@@ -2772,6 +2961,7 @@ impl Kernel {
             memory: crate::run::MemoryLimits::default(),
             streams: Arc::new(crate::stream::space()),
             content: None,
+            transport_arguments: Arc::new(crate::TransportArguments::default()),
             spill: None,
             spill_limits: crate::run::SpillLimits::default(),
             floors: FloorMemo::default(),
@@ -3300,6 +3490,59 @@ impl Kernel {
         // unresolved on the issue path: describing a hole would reveal it.
         crate::select::probe(&self.described(), iri.clone())
             .map(|resolved| resolved.endpoint.describe())
+    }
+
+    /// Every action this kernel's bindings declare a [`Sharing`](crate::Sharing) level on
+    /// (ledger #5016, R4), as `(pattern, endpoint id, verb, level)` in binding order: the
+    /// list a host's conformance check reads, to see that each endpoint it asserts shares
+    /// its answer is the one that does, and that nothing else does. Reads descriptions as
+    /// the catalog does; it grants nothing and enters no endpoint.
+    ///
+    /// The list is every `Source` declaration the kernel can honor for some request. The
+    /// kernel honors the level PER REQUEST: an action is shared only for the requests whose
+    /// principal-free capability passes its floor (with the inputs each gives), and keyed
+    /// per capability for the rest. So a listed action may be one
+    /// [`Description::validate`](crate::Description::validate) refuses for an input (it is
+    /// shared for the requests that omit that input), and may be one whose floor no
+    /// principal-free capability passes (a family spelling such as `urn:cap:principal*`),
+    /// which then shares nothing. Never the reverse: no action shares that is not listed.
+    /// Left out are a declaration on another verb (the kernel honors the level only on
+    /// `Source`) and one whose own `requires` names a scope under `urn:cap:principal:`,
+    /// whose floor no principal-free capability can pass.
+    ///
+    /// `None` when the root space cannot enumerate its bindings, as [`entries`](Self::entries)
+    /// answers: a partial list would read as "nothing else declares", which this kernel
+    /// cannot say.
+    pub fn shared_actions(&self) -> Option<Vec<(String, String, Verb, crate::Sharing)>> {
+        // The root decides, as `entries` does: the composed space below adds the kernel's
+        // own operations and could answer a list for a root that cannot.
+        self.root.entries()?;
+        let space = self.described();
+        let mut found = Vec::new();
+        for entry in space.entries()? {
+            let Some(described) = crate::select::describe_entry(&space, &entry) else {
+                continue;
+            };
+            for spec in described.description.action_specs() {
+                // Leave out only an action whose own `requires` names a principal scope: no
+                // principal-free capability passes that floor, so none of its requests is
+                // shared. One `validate` refuses for an input is shared for the requests that
+                // omit the input, so it is listed: leaving out an action that shares would
+                // understate, and listing one that never shares is the safe direction.
+                if let (Some(level), Verb::Source) = (spec.sharing, spec.verb) {
+                    if crate::describe::sharing_own_principal_scope(&spec).is_some() {
+                        continue;
+                    }
+                    found.push((
+                        entry.pattern.clone(),
+                        described.description.id.clone(),
+                        spec.verb,
+                        level,
+                    ));
+                }
+            }
+        }
+        Some(found)
     }
 
     /// Every bound door whose endpoint's `Description::id` is `id`, with its pattern and
@@ -4150,6 +4393,75 @@ impl Kernel {
     pub fn with_stream_memory(mut self, base: u64, ceiling: u64) -> Self {
         self.memory = crate::run::MemoryLimits::new(base, ceiling);
         self
+    }
+
+    /// Register the argument names the host's doors add to the requests they issue
+    /// (builder, ledger #5328): a web door's `received` on every write, a stamped
+    /// `principal`. Call it once per door; each call adds to the registry. A registered
+    /// name is accepted on every endpoint whose action refuses undeclared arguments
+    /// ([`ActionSpec::refuses_undeclared`](crate::ActionSpec::refuses_undeclared)), is
+    /// still handed to the endpoint, and is reported by `urn:kernel:validate` as accepted,
+    /// naming its owner. No endpoint declares these.
+    ///
+    /// ```
+    /// use ikigai_core::{Kernel, EndpointSpace, TransportArguments, Verb};
+    /// use std::sync::Arc;
+    ///
+    /// let kernel = Kernel::new(Arc::new(EndpointSpace::new()))
+    ///     .with_transport_arguments(TransportArguments::new("web door").on_writes(["received"]));
+    /// assert_eq!(kernel.transport_arguments().owner("received", Verb::Sink), Some("web door"));
+    /// ```
+    pub fn with_transport_arguments(mut self, names: crate::TransportArguments) -> Self {
+        let merged = (*self.transport_arguments).clone().and(names);
+        self.transport_arguments = Arc::new(merged);
+        self
+    }
+
+    /// The argument names the host's doors add ([`with_transport_arguments`](Self::with_transport_arguments)).
+    pub fn transport_arguments(&self) -> &crate::TransportArguments {
+        &self.transport_arguments
+    }
+
+    /// What this kernel does with an argument an action does not accept, when the action
+    /// did not opt in to refusing it (builder, ledger #5329, step 2 of
+    /// `docs/design/undeclared-arguments.md`). [`Undeclared::Ignore`](crate::Undeclared::Ignore),
+    /// the default, runs the request and says nothing.
+    /// [`Undeclared::Warn`](crate::Undeclared::Warn) runs it too, and adds the trace note
+    /// [`UNDECLARED_NOTE`] naming every such argument, so a host or a module author finds,
+    /// through the [`Tracer`] they already have, each request a kernel that refused by
+    /// default would refuse. An action that opted in
+    /// ([`ActionSpec::refuses_undeclared`](crate::ActionSpec::refuses_undeclared)) refuses
+    /// in either mode. Set it before the first request: the floor memo reads it.
+    ///
+    /// ```
+    /// use ikigai_core::{EndpointSpace, Kernel, Undeclared};
+    /// use std::sync::Arc;
+    ///
+    /// let kernel = Kernel::new(Arc::new(EndpointSpace::new()));
+    /// assert_eq!(kernel.undeclared_arguments(), Undeclared::Ignore);
+    /// let kernel = kernel.with_undeclared_arguments(Undeclared::Warn);
+    /// assert_eq!(kernel.undeclared_arguments(), Undeclared::Warn);
+    /// ```
+    pub fn with_undeclared_arguments(mut self, mode: crate::Undeclared) -> Self {
+        self.floors.warn_undeclared = mode == crate::Undeclared::Warn;
+        // A floor admitted under the other mode is not kept: rows are chosen per request,
+        // but drop the memo so the switch is total whenever it is made.
+        self.floors
+            .entries
+            .write()
+            .expect("floor memo lock")
+            .clear();
+        self
+    }
+
+    /// What this kernel does with an undeclared argument an action did not opt in to
+    /// refusing ([`with_undeclared_arguments`](Self::with_undeclared_arguments)).
+    pub fn undeclared_arguments(&self) -> crate::Undeclared {
+        if self.floors.warn_undeclared {
+            crate::Undeclared::Warn
+        } else {
+            crate::Undeclared::Ignore
+        }
     }
 
     /// Install the **content store** an [`ArgRef::Content`] argument resolves through
@@ -5135,7 +5447,15 @@ impl Kernel {
         // simply not holding. Carrying the hop on the denial event is what stops
         // that from being invisible.
         let mut notes = vec![(DENIED_NOTE.to_string(), lacking.to_string())];
-        notes.extend(provenance_notes(trace, alias, answered, levels, &[], &[]));
+        notes.extend(provenance_notes(
+            trace,
+            alias,
+            answered,
+            levels,
+            &[],
+            &[],
+            &[],
+        ));
         notes.extend(scope_notes(scope));
         let event = TraceEvent {
             target: request.target.as_str().to_string(),
@@ -5179,7 +5499,15 @@ impl Kernel {
             return;
         };
         let mut notes = vec![(FAILED_NOTE.to_string(), error.kind().to_string())];
-        notes.extend(provenance_notes(trace, alias, answered, levels, &[], &[]));
+        notes.extend(provenance_notes(
+            trace,
+            alias,
+            answered,
+            levels,
+            &[],
+            &[],
+            &[],
+        ));
         notes.extend(scope_notes(scope));
         let event = TraceEvent {
             target: request.target.as_str().to_string(),
@@ -5307,7 +5635,15 @@ impl Kernel {
             LIMITED_NOTE.to_string(),
             request.target.as_str().to_string(),
         )];
-        notes.extend(provenance_notes(trace, alias, answered, levels, &[], &[]));
+        notes.extend(provenance_notes(
+            trace,
+            alias,
+            answered,
+            levels,
+            &[],
+            &[],
+            &[],
+        ));
         notes.extend(scope_notes(scope));
         let event = TraceEvent {
             target: request.target.as_str().to_string(),
@@ -6368,7 +6704,9 @@ impl Kernel {
             references,
             row,
             defaulted,
+            undeclared,
             filled,
+            shared,
         } = {
             let mut prepared = None;
             let mut listener = None;
@@ -6386,6 +6724,22 @@ impl Kernel {
         let answered = resolved.answered_by.as_ref();
         let levels = resolved.levels();
         let bindings = filled.as_ref().unwrap_or(&resolved.bindings);
+
+        // ★ AN ACTION SHARED BY SCOPE SET IS KEYED AND INVOKED WITHOUT THE PRINCIPAL
+        // (ledger #5016; `docs/design/shared-answers-by-scope.md` in the `ikigai-gonk`
+        // repository). The floor above has already judged the caller's FULL capability.
+        // The entry is keyed by the same scope set with every principal scope removed
+        // (under a tag of its own: see `shared_key`), and the endpoint and everything below
+        // it run under that principal-free capability, `invoked_as`, so none of them can
+        // read who asked. Every other scope stays, in the key and in the capability;
+        // equality of the whole key is the only guard on a hit. Everything the kernel itself records or charges for THIS request
+        // (its trace events, a hit's budget) stays under `capability`, the caller's own.
+        // Shared only when the principal-free capability itself passed the floor
+        // (`FloorMemo::admit`): then every holder of this key passes it too.
+        let (invoked_as, partition) = match shared.as_ref() {
+            Some(stripped) => (stripped, shared_key(stripped)),
+            None => (capability, capability_key(capability)),
+        };
 
         // ★ AN ATTACHED BODY REACHES ONLY A DECLARED BODY READER (ledger #2402). A body a
         // host attached to an argument this endpoint does not declare `reads_body` is
@@ -6417,7 +6771,7 @@ impl Kernel {
         // boundary only when the corridors consulted are the same on both sides.
         // The whole chain's fingerprint guarantees that (over-partitioned, sound);
         // the empty chain's is 0, so this key is unchanged for plain `issue`.
-        let key = CacheKey::new(id, capability_key(capability)).in_scope(scope.fingerprint());
+        let key = CacheKey::new(id, partition).in_scope(scope.fingerprint());
         // ★ THE LEAF KEY, opt-in (ledger #4844): a `Source` answer computed without a
         // sub-request is keyed by its endpoint instance instead of the chain, with the
         // route's threads attached to each delivery rather than stored (`crate::leaf`).
@@ -6464,7 +6818,7 @@ impl Kernel {
                 capability,
                 (&trace, &scope, &run),
                 (span, parent, started, row, depth, buffer),
-                (alias, answered, levels, &defaulted, &collected),
+                (alias, answered, levels, &defaulted, &collected, &undeclared),
                 (consulted_at, entered.as_deref()),
                 incoming.as_ref(),
                 &mut miss,
@@ -6539,7 +6893,7 @@ impl Kernel {
             let invocation = self.invocation_for(
                 &request,
                 bindings,
-                capability,
+                invoked_as,
                 run,
                 (span, &trace, &scope, levels, depth),
                 (confined_hit, probed_as.as_ref(), answering.as_ref()),
@@ -6611,14 +6965,14 @@ impl Kernel {
                         &resolved.endpoint,
                         &request,
                         capability,
-                        (key, id, row, cacheable_verb),
+                        (key, id, row, cacheable_verb, shared.is_some()),
                         (taken, started, span, parent),
                         incoming.as_ref(),
                         failed,
                         &trace,
                         &scope,
                         &miss.offer,
-                        (alias, answered, levels, &defaulted, &collected),
+                        (alias, answered, levels, &defaulted, &collected, &undeclared),
                     ));
                 }
             };
@@ -6645,7 +6999,7 @@ impl Kernel {
                 incoming.as_ref(),
                 &mut why,
                 &trace,
-                (alias, answered, levels, &defaulted, &collected),
+                (alias, answered, levels, &defaulted, &collected, &undeclared),
             )?;
             trace_notes = notes;
             nothing_written = wrote_nothing;
@@ -6654,7 +7008,15 @@ impl Kernel {
         if request.verb == Verb::Meta {
             // Meta does not invoke the described endpoint, so it skips the note-merging
             // above; the rewrite and the answerer still have to show on the event.
-            trace_notes = provenance_notes(&trace, alias, answered, levels, &defaulted, &collected);
+            trace_notes = provenance_notes(
+                &trace,
+                alias,
+                answered,
+                levels,
+                &defaulted,
+                &collected,
+                &undeclared,
+            );
         }
 
         // Store an idempotent result unless it's volatile (`Always`). A time-based
@@ -7117,6 +7479,7 @@ impl Kernel {
             lacking,
             lacking_input,
             malformed,
+            checked,
             conceal,
             defaults,
             binding_defaults,
@@ -7125,6 +7488,8 @@ impl Kernel {
             readers,
             references,
             row,
+            shared,
+            probe_floor,
         } = self.floors.admit(
             &resolved.endpoint,
             &request,
@@ -7186,6 +7551,7 @@ impl Kernel {
                 scope.fingerprint(),
                 declared.as_ref(),
                 probed_as.as_ref().map(|_| &request.target),
+                probe_floor.as_ref(),
                 keep,
                 started,
                 probe_generation,
@@ -7242,6 +7608,45 @@ impl Kernel {
                 self.denial_message(first, lacking_input.as_deref(), &request, capability, alias);
             return Err(Error::Denied(Denial::lacking(message, lacking)));
         }
+        // ★ AN UNDECLARED ARGUMENT, for an action that opted in (ledger #5328,
+        // `docs/design/undeclared-arguments.md` section 1): refused AFTER the floor, so a
+        // caller without the authority still hears `Denied` first, and BEFORE the endpoint
+        // is entered and before any cache lookup, so nothing is written, nothing issued,
+        // and nothing stored (an `InvalidArgument` states no expiry). The prefill above
+        // adds only declared names, so every name refused is one the caller sent. The one
+        // rule is `ActionSpec::undeclared`, the one `urn:kernel:validate` reports.
+        // ★ AND UNDER `Undeclared::Warn` (ledger #5329, step 2): the same rule, on every
+        // action whose set is not open, names what a refusing kernel would refuse in the
+        // `undeclared` trace note, and the request runs as it would have. An action that
+        // opted in still refuses. Nothing is allocated unless a name is undeclared.
+        let mut undeclared_names: Vec<String> = Vec::new();
+        if let Some(spec) = checked {
+            // Judged by the row's inputs (`Source`'s for an undeclared `Exists`), but
+            // with the REQUEST's verb: the names the doors add on it, and the word the
+            // sentence says.
+            let undeclared = spec.undeclared_on(
+                request.verb,
+                request
+                    .args
+                    .iter()
+                    .map(|(name, arg)| (name.as_str(), arg_text(arg))),
+                Some(&self.transport_arguments),
+            );
+            if !undeclared.is_empty() {
+                if spec.refuses_undeclared {
+                    return Err(crate::check::undeclared_refusal(
+                        &spec,
+                        request.verb,
+                        request.target.as_str(),
+                        &undeclared,
+                    ));
+                }
+                undeclared_names = undeclared
+                    .into_iter()
+                    .map(crate::check::printable)
+                    .collect();
+            }
+        }
 
         // ★ A META THE ENDPOINT CANNOT ANSWER (ledger #4079): `Endpoint::meta_failure`. An
         // endpoint that knows it cannot state its contract (a mount whose peer is down)
@@ -7288,7 +7693,9 @@ impl Kernel {
             references,
             row,
             defaulted,
+            undeclared: undeclared_names,
             filled,
+            shared,
         });
         Ok(None)
     }
@@ -7373,10 +7780,11 @@ impl Kernel {
             u32,
             bool,
         ),
-        (alias, answered, levels, defaulted, collected): (
+        (alias, answered, levels, defaulted, collected, undeclared): (
             Option<&AliasHop>,
             Option<&Iri>,
             &LevelPath,
+            &[String],
             &[String],
             &[String],
         ),
@@ -7399,6 +7807,7 @@ impl Kernel {
             levels,
             defaulted,
             collected,
+            undeclared,
             row,
             consulted_at,
             entered,
@@ -7523,10 +7932,11 @@ impl Kernel {
         incoming: Option<&Provenance>,
         why: &mut Uncached,
         trace: &Option<TraceScope>,
-        (alias, answered, levels, defaulted, collected): (
+        (alias, answered, levels, defaulted, collected, undeclared): (
             Option<&AliasHop>,
             Option<&Iri>,
             &LevelPath,
+            &[String],
             &[String],
             &[String],
         ),
@@ -7611,7 +8021,9 @@ impl Kernel {
         if trace.is_some() {
             // The rewrite and the answering space lead the endpoint's own notes.
             // No tracer means no notes to drain and no reason to take their lock.
-            notes = provenance_notes(trace, alias, answered, levels, defaulted, collected);
+            notes = provenance_notes(
+                trace, alias, answered, levels, defaulted, collected, undeclared,
+            );
             notes.append(&mut invocation.take_trace_notes());
         }
         // ★ AN OPEN-ENDED BODY ENDS AT THE RUN'S DEADLINE (ledger #2237). A one-shot
@@ -7663,7 +8075,13 @@ impl Kernel {
         endpoint: &Arc<dyn Endpoint>,
         request: &Request,
         capability: &Capability,
-        (key, id, row, cacheable_verb): (CacheKey, crate::request::RequestId, u32, bool),
+        (key, id, row, cacheable_verb, shared): (
+            CacheKey,
+            crate::request::RequestId,
+            u32,
+            bool,
+            bool,
+        ),
         (taken, started, span, parent): (
             crate::cache::CutSnapshot,
             Option<Time>,
@@ -7675,17 +8093,20 @@ impl Kernel {
         trace: &Option<TraceScope>,
         scope: &Scope,
         offer: &Option<Arc<Offer>>,
-        (alias, answered, levels, defaulted, collected): (
+        (alias, answered, levels, defaulted, collected, undeclared): (
             Option<&AliasHop>,
             Option<&Iri>,
             &LevelPath,
+            &[String],
             &[String],
             &[String],
         ),
     ) -> Error {
         let (depended, stored_threads) = self.failed_dependencies(
             invocation,
-            cacheable_verb.then_some((key, row)),
+            // ★ A REFUSAL IS NEVER STORED UNDER THE PRINCIPAL-FREE KEY (ledger #5016, R3): an
+            // answer cached there is served to every caller of the scope set.
+            (cacheable_verb && !shared).then_some((key, row)),
             &error,
             taken,
             incoming,
@@ -7729,7 +8150,7 @@ impl Kernel {
                 ));
             }
             notes.extend(provenance_notes(
-                trace, alias, answered, levels, defaulted, collected,
+                trace, alias, answered, levels, defaulted, collected, undeclared,
             ));
             notes.append(&mut invocation.take_trace_notes());
             self.trace_record(
@@ -7968,7 +8389,9 @@ impl Kernel {
         // would have shared. Recorded, never read for serving.
         if let Some(shadow) = self.prefix_shadow.as_deref() {
             if tally.stored {
-                shadow.record(key, &scope, consulted, !self.grants.is_empty());
+                shadow.record(key, &scope, consulted, !self.grants.is_empty(), |whole| {
+                    self.cache.probe(whole, self.now())
+                });
             }
         }
         // How deep this computation went, for the invocation that issued it (ledger #3792).
@@ -8315,13 +8738,19 @@ impl Kernel {
     ///
     /// **Authority.** Requires [`CAP_LISTEN`] (`urn:cap:kernel:listen`), refused with
     /// [`Error::Denied`] otherwise. The root authority hears every matching cut. Any
-    /// other hears a cut only when some entry computed under **that same capability**
-    /// depends on the thread — a name its own reads were already handed — and its
-    /// events list only those entries; so a listener learns only names it could read.
-    /// "The same capability" is the cache key's partition, the fingerprint of the
-    /// whole scope set: register with the capability the host's reads are issued
-    /// under (holding `urn:cap:kernel:listen` too), or the listener and the reads it
-    /// cares about sit in different partitions and it hears nothing.
+    /// other hears a cut only when some entry in its own partition depends on the
+    /// thread, or, for an action shared by scope set
+    /// ([`Sharing::ScopeSet`](crate::Sharing::ScopeSet), ledger #5016), some entry in its
+    /// scope set's shared partition does — entries another principal with the same scopes
+    /// read included — and its events list only those entries. Every one of them is an
+    /// entry its own capability could read: the kernel keys a request in the shared
+    /// partition only when the principal-free capability itself passes the action's floor
+    /// for it, so every holder of that scope set passes it too, whatever spelling a
+    /// requirement takes. So a listener learns only names it could read. "Its own partition" is the
+    /// cache key's partition, the fingerprint of the whole scope set; the shared one is
+    /// that scope set without the principal: register with the capability the host's
+    /// reads are issued under (holding `urn:cap:kernel:listen` too), or the listener and
+    /// the reads it cares about sit in different partitions and it hears nothing.
     ///
     /// **What the host does with it** is its own decision: re-issue an invalidated
     /// read under the registrant's capability, so the next reader is served from the
@@ -8335,7 +8764,12 @@ impl Kernel {
         let hearing = if capability.is_root() {
             Hearing::Everything
         } else {
-            Hearing::OwnReads(capability_key(capability))
+            // Its own partition, and the principal-free one a declared read of its scope set
+            // is served from (ledger #5016): the same scopes without the principal.
+            Hearing::OwnReads(
+                capability_key(capability),
+                shared_key(&capability.without_principal()),
+            )
         };
         Ok(self.listeners.register(spec, hearing))
     }
@@ -8344,6 +8778,14 @@ impl Kernel {
     /// [`BINDINGS_THREAD`], so the catalog, the action manifold, validation reports,
     /// every `Meta` answer and the per-endpoint floor memo are recomputed on their
     /// next read instead of describing a root that no longer exists.
+    ///
+    /// **Answers that selected** (ledger #5409): an answer whose run called
+    /// [`Invocation::select_transreptor`](crate::Invocation::select_transreptor),
+    /// [`select_transreptor_with`](crate::Invocation::select_transreptor_with) or
+    /// [`select_action`](crate::Invocation::select_action) hangs from [`BINDINGS_THREAD`]
+    /// too, because what a selection finds ("nothing" included) is a function of the
+    /// whole binding set. This call drops every such answer, wherever in the chain the
+    /// change was; an answer whose run made no selection is not dropped by it.
     ///
     /// **When to call it.** After any change to what a name resolves to: a space with
     /// interior mutability took a new binding (a discovery mount table gained a peer,
@@ -8920,6 +9362,8 @@ impl Kernel {
                     seals: &self.seals,
                     aliases: self.aliases.as_deref(),
                     now: self.now_stamp(),
+                    transport: &self.transport_arguments,
+                    undeclared: self.undeclared_arguments(),
                 })
             }
             // Inspect the host scheduler (backend, threads, live task counts). Both
@@ -9305,11 +9749,17 @@ impl Kernel {
                         ))
                     }
                 };
-                let Some(spec) = description
-                    .action_specs()
-                    .into_iter()
-                    .find(|a| a.verb == verb)
-                else {
+                // An `Exists` the description does not declare is judged by `Source`'s
+                // contract, as dispatch judges it (`Floor::refusing`, ledger #5328), so the
+                // pre-flight and the call agree; the request's verb still decides which
+                // names the core and the doors add.
+                let specs = description.action_specs();
+                let declared = |v: Verb| specs.iter().find(|a| a.verb == v).cloned();
+                let found = match verb {
+                    Verb::Exists => declared(Verb::Exists).or_else(|| declared(Verb::Source)),
+                    _ => declared(verb),
+                };
+                let Some(spec) = found else {
                     return Err(Error::Endpoint(format!(
                         "validate: `{}` declares no {verb:?} action",
                         description.id
@@ -9319,7 +9769,14 @@ impl Kernel {
                 // The focus node is the contract checked, and resultPath joins to the
                 // catalog's input nodes, which every contract owns under its own IRI.
                 let action_iri = spec.contract_iri(&description.id);
-                let report = validation_report(&action_iri, &spec, proposed, capability);
+                let report = validation_report(
+                    &action_iri,
+                    &spec,
+                    verb,
+                    proposed,
+                    capability,
+                    &self.transport_arguments,
+                );
                 Ok(Representation::new(
                     ReprType::new("text/turtle").with_param("charset", "utf-8"),
                     report.into_bytes(),
@@ -9504,6 +9961,7 @@ impl Kernel {
         // spending budget (a `RateLimit` never limits self-description), through the
         // same per-endpoint memo the floor reads. A `Meta` is never prefilled.
         let now = self.now_stamp();
+        let mut shared = None;
         match kernel_op(probed.target.as_str()) {
             Some(op) => {
                 if let Some(description) = crate::kernel_ops::description(op) {
@@ -9518,7 +9976,8 @@ impl Kernel {
                 scope.fingerprint(),
                 now,
             ) {
-                Some((declared, canonical)) => {
+                Some((declared, canonical, floor)) => {
+                    shared = floor.and_then(|floor| floor.shared_capability(&probed, capability));
                     if let Some(canonical) = canonical {
                         probed.target = canonical;
                     }
@@ -9537,18 +9996,16 @@ impl Kernel {
                             probed.target = canonical;
                         }
                         if !resolved.endpoint.is_limiter() {
-                            let defaults = self
-                                .floors
-                                .admit(
-                                    &resolved.endpoint,
-                                    &probed,
-                                    &resolved.bindings,
-                                    capability,
-                                    now,
-                                    None,
-                                )
-                                .defaults;
-                            prefill(&mut probed, &defaults);
+                            let admission = self.floors.admit(
+                                &resolved.endpoint,
+                                &probed,
+                                &resolved.bindings,
+                                capability,
+                                now,
+                                None,
+                            );
+                            shared = admission.shared;
+                            prefill(&mut probed, &admission.defaults);
                         }
                     }
                 }
@@ -9560,7 +10017,10 @@ impl Kernel {
         // serve. Keyed by capability too, so the probe answers "cached *for this
         // authority*" — consistent with what issuing under it would actually serve.
         // Does not evict — eviction happens on the serving path.
-        let mut key = CacheKey::new(id, capability_key(capability)).in_scope(scope.fingerprint());
+        let partition = shared
+            .as_ref()
+            .map_or_else(|| capability_key(capability), shared_key);
+        let mut key = CacheKey::new(id, partition).in_scope(scope.fingerprint());
         // A probe has no issuer: it asks after the answer a top-level request is served,
         // which for `urn:kernel:grant` is the one keyed by no grant (ledger #4856).
         if kernel_op(probed.target.as_str()) == Some("grant") {
@@ -9776,6 +10236,21 @@ fn grant_keyed(capability: u64, grant: Option<&crate::grant::Grant>) -> u64 {
     u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8-byte prefix"))
 }
 
+/// The cache partition of an answer shared by scope set (ledger #5016): the fingerprint of
+/// `stripped`, a capability already without its principal scopes, under a tag of its own.
+/// The tag separates it from the partition of a capability that holds the same scopes and
+/// asks an undeclared endpoint as well as any two 64-bit BLAKE3 truncations are separated:
+/// two different inputs share a value with probability 2^-64, and among `n` partitions in
+/// one cache the chance of any collision is at most about n^2 / 2^65 (the birthday bound),
+/// the same bound every `capability_key` partition already rests on.
+pub(crate) fn shared_key(stripped: &Capability) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    crate::hashing::feed_str(&mut hasher, "urn:kernel:sharing:scope-set");
+    hasher.update(&capability_key(stripped).to_le_bytes());
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8-byte prefix"))
+}
+
 pub(crate) fn capability_key(capability: &Capability) -> u64 {
     let mut hasher = blake3::Hasher::new();
     match capability.scopes() {
@@ -9826,6 +10301,8 @@ struct Hit<'x> {
     levels: &'x LevelPath,
     defaulted: &'x [String],
     collected: &'x [String],
+    /// The arguments noted under `Undeclared::Warn` ([`UNDECLARED_NOTE`], ledger #5329).
+    undeclared: &'x [String],
     /// The resolved endpoint's constraint-totals row (ledger #4096): what a hit on an
     /// entry that names no computing row (one the host stored itself) credits.
     row: u32,
@@ -9845,6 +10322,7 @@ impl Hit<'_> {
             self.levels,
             self.defaulted,
             self.collected,
+            self.undeclared,
         )
     }
 }
@@ -9856,6 +10334,7 @@ fn provenance_notes(
     levels: &LevelPath,
     defaulted: &[String],
     collected: &[String],
+    undeclared: &[String],
 ) -> Vec<(String, String)> {
     if trace.is_none() {
         return Vec::new();
@@ -9867,6 +10346,9 @@ fn provenance_notes(
     }
     notes.extend(defaulted_note(defaulted));
     notes.extend(collected_note(collected));
+    if !undeclared.is_empty() {
+        notes.push((UNDECLARED_NOTE.to_string(), undeclared.join(",")));
+    }
     notes
 }
 
@@ -10088,8 +10570,10 @@ pub(crate) fn parse_verb(name: &str) -> Result<Verb> {
 fn validation_report(
     action_iri: &str,
     spec: &crate::describe::ActionSpec,
+    verb: Verb,
     proposed: &str,
     capability: &Capability,
+    transport: &crate::TransportArguments,
 ) -> String {
     // Every character Turtle's short string forbids raw — CR and LF too, which a
     // message quoting caller input can carry (`args` splits on `&` and LF only).
@@ -10132,22 +10616,60 @@ fn validation_report(
             }
         }
     }
-    for violation in spec.check(&given) {
+    for violation in spec.check_declared(&given) {
         violations.push((
             violation.message.clone(),
             violation.path.as_ref().map(|p| p.node_iri(action_iri)),
             Some(violation.kind.component()),
         ));
     }
+    // The names the action does not declare (ledger #5328), decided BY NAME with the one
+    // rule dispatch refuses by, `ActionSpec::undeclared_on`, for the request's verb: each
+    // the kernel refuses is an `Unknown` violation, and each it accepts anyway (`as`, a
+    // blank `content` on a write, a name a door registered) is not a violation but a
+    // comment naming who accepts it, so a client tells "declared" from "accepted because
+    // the door adds it".
+    let pairs = || given.pairs().map(|(n, v)| (n, Some(v)));
+    let refused: std::collections::HashSet<&str> = spec
+        .undeclared_on(verb, pairs(), Some(transport))
+        .into_iter()
+        .collect();
+    let mut accepted: Vec<String> = Vec::new();
+    for name in spec.undeclared_on(verb, pairs(), None) {
+        if refused.contains(name) {
+            let violation = crate::check::unknown_violation(name);
+            violations.push((violation.message, None, Some(violation.kind.component())));
+            continue;
+        }
+        let who = match transport.accepted_by(name, given.get(name), verb) {
+            Some(crate::AcceptedBy::Transport(owner)) => {
+                format!("the transport `{owner}` adds it")
+            }
+            _ => "the core accepts it on this verb".to_string(),
+        };
+        accepted.push(format!(
+            "`{name}` is accepted though this action does not declare it: {who}"
+        ));
+    }
 
     let mut ttl = String::from("@prefix sh: <http://www.w3.org/ns/shacl#> .\n\n");
+    let comments: String = accepted
+        .iter()
+        .map(|note| {
+            format!(
+                " ;\n    <http://www.w3.org/2000/01/rdf-schema#comment> \"{}\"",
+                escape(note)
+            )
+        })
+        .collect();
     if violations.is_empty() {
-        ttl.push_str(
-            "<urn:ikigai:validation:report> a sh:ValidationReport ;\n    sh:conforms true .\n",
-        );
+        ttl.push_str(&format!(
+            "<urn:ikigai:validation:report> a sh:ValidationReport ;\n    sh:conforms true{comments} .\n",
+        ));
         return ttl;
     }
     ttl.push_str("<urn:ikigai:validation:report> a sh:ValidationReport ;\n    sh:conforms false");
+    ttl.push_str(&comments);
     for (message, path, component) in &violations {
         // Both the focus node and the result path carry an endpoint id (and the path an
         // argument name) that nothing validated — encode, never interpolate raw.
@@ -10320,6 +10842,10 @@ impl Endpoint for Revalidate {
 
     fn meta_failure(&self) -> Option<Error> {
         self.inner.meta_failure()
+    }
+
+    fn checks_arguments_remotely(&self) -> bool {
+        self.inner.checks_arguments_remotely()
     }
 }
 
@@ -10654,6 +11180,10 @@ impl Issuer for Kernel {
         self.content_store(id)?
             .get_for(id, capability)
             .ok_or_else(|| content_not_held(id))
+    }
+
+    fn transport_arguments(&self) -> Option<&crate::TransportArguments> {
+        Some(&self.transport_arguments)
     }
 
     fn spill(&self, capability: &Capability) -> Result<(Arc<dyn crate::Spill>, u64)> {
@@ -17570,6 +18100,9 @@ mod tests {
             fn meta_failure(&self) -> Option<Error> {
                 Some(Error::Unavailable("down".into()))
             }
+            fn checks_arguments_remotely(&self) -> bool {
+                true
+            }
         }
         let inner: Arc<dyn Endpoint> = Arc::new(Down);
         let projected = crate::forward::Projected {
@@ -17595,6 +18128,12 @@ mod tests {
                 matches!(wrapper.meta_failure(), Some(Error::Unavailable(_))),
                 "{kind} hides the inner endpoint's Meta failure"
             );
+            // And `Endpoint::checks_arguments_remotely` (ledger #5328): a wrapped mount is
+            // still checked by its peer, never by this kernel against a stale copy.
+            assert!(
+                wrapper.checks_arguments_remotely(),
+                "{kind} hides that the inner endpoint's arguments are checked remotely"
+            );
         }
         // And over an endpoint that can describe itself, each answers `None`.
         let fine: Arc<dyn Endpoint> = Arc::new(crate::builtins::echo());
@@ -17604,6 +18143,12 @@ mod tests {
         }
         .meta_failure()
         .is_none());
+        let fine: Arc<dyn Endpoint> = Arc::new(crate::builtins::echo());
+        assert!(!SettleReferences {
+            inner: fine,
+            pending: Vec::new()
+        }
+        .checks_arguments_remotely());
     }
 }
 
@@ -17705,8 +18250,8 @@ mod overlapping_miss_tests {
         let _first_gate = gate(&gates);
         let _second_gate = gate(&gates);
         let cap = Capability::root();
-        let mut first = Box::pin(kernel.issue(request("a"), &cap));
-        let mut second = Box::pin(kernel.issue(request("a"), &cap));
+        let mut first = std::pin::pin!(kernel.issue(request("a"), &cap));
+        let mut second = std::pin::pin!(kernel.issue(request("a"), &cap));
         pending(first.as_mut());
         pending(second.as_mut());
         let counts = kernel.cache.counts();

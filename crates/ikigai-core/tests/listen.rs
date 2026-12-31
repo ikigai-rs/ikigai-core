@@ -304,7 +304,7 @@ fn a_waiting_host_is_woken_by_the_cut() {
     let flag = Arc::new(Flag(AtomicBool::new(false)));
     let waker = Waker::from(Arc::clone(&flag));
     let mut cx = Context::from_waker(&waker);
-    let mut wait = Box::pin(listener.wait());
+    let mut wait = std::pin::pin!(listener.wait());
 
     assert!(wait.as_mut().poll(&mut cx).is_pending());
     assert!(!flag.0.load(Ordering::SeqCst));

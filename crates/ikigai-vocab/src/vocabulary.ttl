@@ -47,7 +47,7 @@
 <https://ikigai-rs.dev/ns#> a owl:Ontology ;
     rdfs:label "ikigai endpoint vocabulary" ;
     rdfs:comment "Self-description vocabulary for ikigai resource-oriented endpoints, and the process vocabulary that makes a plan (a DAG of requests) a resource in the same graph." ;
-    owl:versionInfo "0.5.19" .
+    owl:versionInfo "0.5.20" .
 
 #
 # Classes
@@ -353,6 +353,11 @@ ik:resendWindow a rdf:Property ;
     rdfs:label "resendWindow" ;
     rdfs:comment "On an ik:Action node that says ik:resendKey: how long the endpoint remembers a call under its idempotency key. A repeat within the window, with the same request apart from the key, answers the first answer byte for byte and writes nothing; one with a different request is refused as an invalid argument; one after the window is a new request. At least 24 hours (PT86400S). Written only when declared; absent, the endpoint does not say how long, so a client must not rely on a late resend. Part of the contract: a declared window is a different content-addressed contract, and one that declares none keeps its IRI (ledger #4056)." .
 
+ik:refusesUndeclared a rdf:Property ;
+    rdfs:range xsd:boolean ;
+    rdfs:label "refusesUndeclared" ;
+    rdfs:comment "On an ik:Action node: the action's author opted in to having the kernel REFUSE an argument the action does not declare, so a guard a client sends is honored or refused, never silently dropped. The refusal is one invalid-argument error naming every undeclared argument, after the capability floor and before the endpoint runs. Accepted beside the declared inputs: every name when the argument set is open, `as` on every verb, a blank `content` on a Sink or Delete, and the names a host registered for its doors. Written only when true; absent, the action states nothing, and a host may still ignore an undeclared argument. Part of the contract: an action that opts in is a different content-addressed contract, and one that does not keeps its IRI (ledger #5328)." .
+
 ik:FailureClass a rdfs:Class ;
     rdfs:label "FailureClass" ;
     rdfs:comment "Who may repeat a failure, and when: one of seven closed classes, each a retry rule. An error's class is a pure function of its kind (ikigai_core::Error::class). The value of ik:mayFail." .
@@ -460,7 +465,7 @@ ik:Fallback a rdfs:Class ;
 ik:Mount a rdfs:Class ;
     rdfs:subClassOf ik:Space ;
     rdfs:label "Mount" ;
-    rdfs:comment "A prefix-guarded import: a request whose target starts with ik:prefix is delegated to the ik:space it mounts. No rewrite — the mounted space's patterns are already full identifiers." .
+    rdfs:comment "A prefix-guarded import: a request whose target is under ik:prefix (equal to it, or continuing it after a \":\", \"/\", \"#\" or \"?\") is delegated to the ik:space it mounts. No rewrite — the mounted space's patterns are already full identifiers." .
 
 ik:Rewrite a rdfs:Class ;
     rdfs:subClassOf ik:Space ;
@@ -559,7 +564,7 @@ ik:namespace a rdf:Property ;
 ik:prefix a rdf:Property ;
     rdfs:range xsd:string ;
     rdfs:label "prefix" ;
-    rdfs:comment "The identifier prefix an ik:Mount admits: only a request whose target starts with it reaches the mounted space." .
+    rdfs:comment "The identifier prefix an ik:Mount admits: only a request whose target equals it, or continues it after a \":\", \"/\", \"#\" or \"?\" (the prefix's last character or the next one of the target), reaches the mounted space; a sibling name that merely shares its spelling does not." .
 
 ik:family a rdf:Property ;
     rdfs:range xsd:string ;

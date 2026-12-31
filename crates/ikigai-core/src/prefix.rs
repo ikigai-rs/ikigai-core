@@ -111,7 +111,10 @@ pub struct PrefixShadowCounts {
     /// selection, a `Meta`, a sub-answer that was EXACT or could not say.
     pub exact: u64,
     /// Kept answers whose prefix key had already been recorded under ANOTHER whole-chain
-    /// key: an answer a key on the consulted prefix would have shared.
+    /// key whose entry the cache would still serve: an answer a key on the consulted prefix
+    /// would have shared (ledger #5171). The check is the cache's own probe, so an earlier
+    /// entry that a cut invalidated, that expired by time or that was evicted for capacity
+    /// stops a share.
     pub shared: u64,
     /// The sum over kept answers of the members their answer was a function of (`R`;
     /// the whole chain for an EXACT one).
@@ -157,7 +160,20 @@ impl PrefixShadow {
     /// request was issued in, `grants` whether the kernel declared host grants (then
     /// the prefix key also holds whether the chain is confined; see
     /// [`Scope::prefix_fingerprint`]).
-    pub(crate) fn record(&self, key: CacheKey, scope: &Scope, reached: Reached, grants: bool) {
+    ///
+    /// `live` says whether the cache would still serve the entry under a whole-chain key
+    /// (ledger #5171): the cache's own judgment, so a cut that invalidated the answer, or
+    /// the lazy eviction that followed it, makes the record stale, and so does an entry
+    /// that expired by time or was evicted for capacity. A prefix record whose answer a
+    /// serving cache would have dropped is not a share.
+    pub(crate) fn record(
+        &self,
+        key: CacheKey,
+        scope: &Scope,
+        reached: Reached,
+        grants: bool,
+        live: impl Fn(&CacheKey) -> bool,
+    ) {
         let length = scope.member_count();
         let (r, prefix) = if reached.exact {
             // An EXACT answer's prefix is its whole chain: its own key, apart from every
@@ -186,7 +202,16 @@ impl PrefixShadow {
         if wholes.is_empty() {
             state.counts.prefix_keys += 1;
         }
-        if wholes.iter().any(|whole| *whole != key.scope) {
+        let live = |whole: u64| {
+            live(&CacheKey {
+                scope: whole,
+                ..key
+            })
+        };
+        if wholes
+            .iter()
+            .any(|whole| *whole != key.scope && live(*whole))
+        {
             state.counts.shared += 1;
         }
         if !wholes.contains(&key.scope) {
@@ -665,6 +690,46 @@ mod tests {
             kernel.prefix_reached(&get("urn:x"), &cap, &chain),
             Some(Reached { r: 2, exact: false })
         );
+    }
+
+    // ---- A cut stales a prefix record (ledger #5171) ----
+
+    /// THE SHADOW DOES NOT COUNT SHARES AGAINST A STALE RECORD (ledger #5171). `p` reads a
+    /// leaf that hangs from `urn:note:edit`; both are answered in A, so `p` in ⟨A, C1⟩ and
+    /// in ⟨A, C2⟩ share the prefix ⟨A⟩. With nothing cut, `p` and its leaf are both shares. With the
+    /// thread cut between the two, the first's entry is invalid and a serving cache could
+    /// not have given its answer to the second: no share.
+    #[test]
+    fn a_cut_leaves_no_share_against_the_record_it_made_stale() {
+        let shared = |cut: bool| {
+            let leaf = FnEndpoint::new("leaf", |inv| {
+                inv.depends_on("urn:note:edit");
+                Ok(text("leaf"))
+            });
+            let a = space(vec![
+                ("urn:p", Arc::new(sourcing("urn:leaf"))),
+                ("urn:leaf", Arc::new(leaf)),
+            ]);
+            let kernel = Kernel::new(space(vec![])).with_prefix_shadow(true);
+            let cap = Capability::root();
+            let chain = |corridor: &str| {
+                crate::Scope::empty()
+                    .with_named(iri(corridor), space(vec![]))
+                    .with_named(iri("urn:ctx:a"), Arc::clone(&a))
+            };
+            block_on(kernel.issue_in(get("urn:p"), &cap, chain("urn:ctx:c1"))).unwrap();
+            if cut {
+                kernel.cut("urn:note:edit");
+            }
+            block_on(kernel.issue_in(get("urn:p"), &cap, chain("urn:ctx:c2"))).unwrap();
+            kernel.prefix_shadow_counts().unwrap().shared
+        };
+        assert_eq!(
+            shared(false),
+            2,
+            "without a cut `p` and its leaf both share"
+        );
+        assert_eq!(shared(true), 0, "a cut makes the first record stale");
     }
 
     // ---- A leaf hit (ledger #4991) ----

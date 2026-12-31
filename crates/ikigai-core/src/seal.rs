@@ -282,7 +282,7 @@ impl Seals {
         for level in &found.levels {
             for prefix in &level.seals {
                 match &level.namespace {
-                    Some(ns) if !ns.is_empty() && prefix.starts_with(ns.as_str()) => {}
+                    Some(ns) if !ns.is_empty() && crate::space::under_prefix(ns, prefix) => {}
                     namespace => {
                         return Err(SealError::OutsideNamespace {
                             level: level.name.clone(),

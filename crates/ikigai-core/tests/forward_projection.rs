@@ -554,3 +554,93 @@ fn absent_and_limited_targets_keep_view_and_named_request_on_both_faces() {
         "{catalog}"
     );
 }
+
+/// A named request over a target shared by scope set (ledger #5016): the forwarder is
+/// keyed per capability, so its projected description drops the level, while reads
+/// through it under two principals with equal scopes still evaluate the target once.
+#[test]
+fn a_named_request_over_a_shared_target_omits_sharing_and_still_shares_the_target() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const SHARED_READ: &str = "urn:cap:example:ledger:read";
+    let runs = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&runs);
+    let target = FnEndpoint::new("shared", move |inv| {
+        let run = counted.fetch_add(1, Ordering::SeqCst) + 1;
+        let who = inv.capability.principal().unwrap_or("nobody");
+        Ok(Representation::new(
+            ReprType::new("text/plain"),
+            format!("{who} #{run}").into_bytes(),
+        )
+        .cacheable())
+    })
+    .with_description(
+        Description::new("shared").verb(Verb::Source).action(
+            ikigai_core::ActionSpec::new(Verb::Source)
+                .requires(SHARED_READ)
+                .input(ArgSpec::new("graph"))
+                .shared_by_scope_set(),
+        ),
+    );
+    let doors = EndpointSpace::new().bind(Exact::new("urn:example:shared"), target);
+    let names = AliasTable::new()
+        .with_rule(
+            TopologyRule::named_request("urn:example:shared-count", "urn:example:shared")
+                .verb(Verb::Source)
+                .fixing(FixedArgument::value("graph", "urn:example:graph")),
+        )
+        .unwrap();
+    let views = Alias::new(Arc::new(names), Arc::new(EndpointSpace::new()));
+    let root: Arc<dyn Space> = Arc::new(Fallback::new(vec![Arc::new(doors), Arc::new(views)]));
+    let kernel = Kernel::with_meta_renderer(root, Arc::new(Renderer));
+
+    // The target says the level; the forwarder, on Source and on the Exists projected from
+    // it, does not.
+    let target_json = serde_json::to_value(meta(&kernel, "urn:example:shared")).unwrap();
+    assert!(target_json
+        .to_string()
+        .contains("\"sharing\":\"scope-set\""));
+    let projected = meta(&kernel, "urn:example:shared-count");
+    assert_eq!(projected.forward_target, Some(iri("urn:example:shared")));
+    let actions = projected.action_specs();
+    assert!(actions.iter().any(|a| a.verb == Verb::Source));
+    assert!(actions.iter().all(|a| a.sharing.is_none()), "{actions:?}");
+    let json = serde_json::to_value(&projected).unwrap().to_string();
+    assert!(!json.contains("sharing"), "{json}");
+
+    let person = |who: &str| {
+        Capability::scoped([SHARED_READ])
+            .with_principal(who)
+            .unwrap()
+    };
+    let through = |cap: &Capability| {
+        block_on(kernel.issue(
+            Request::new(Verb::Source, iri("urn:example:shared-count")),
+            cap,
+        ))
+        .unwrap()
+        .bytes
+    };
+    let alice_cap = person("urn:example:person:alice");
+    let bob_cap = person("urn:example:person:bob");
+    let view = Request::new(Verb::Source, iri("urn:example:shared-count"));
+    let alice = through(&alice_cap);
+    assert!(kernel.is_cached(&view, &alice_cap));
+    assert!(!kernel.is_cached(&view, &bob_cap));
+    let bob = through(&bob_cap);
+    assert!(kernel.is_cached(&view, &bob_cap));
+    let corridor = ikigai_core::Scope::empty()
+        .with_named(iri("urn:example:corridor"), Arc::new(EndpointSpace::new()));
+    assert!(!kernel.is_cached_in(&view, &alice_cap, &corridor));
+    block_on(kernel.issue_in(view.clone(), &alice_cap, corridor.clone())).unwrap();
+    let before = kernel.cache_counts();
+    assert!(kernel.is_cached_in(&view, &alice_cap, &corridor));
+    assert!(!kernel.is_cached_in(&view, &bob_cap, &corridor));
+    assert_eq!(kernel.cache_counts(), before);
+    assert_eq!(alice, b"nobody #1");
+    assert_eq!(bob, alice);
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        2,
+        "the target evaluated once per chain"
+    );
+}

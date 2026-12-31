@@ -467,6 +467,20 @@
     sh:nodeKind sh:IRI ;
     sh:message "ik:needs names another input node of the same contract" .
 
+# ---- an action's opt-in to refusing undeclared arguments (ledger #5328) ------------------
+
+<urn:ikigai:shape:refusesUndeclared> a sh:NodeShape ;
+    rdfs:comment "A subject that says ik:refusesUndeclared says it once, and only as true: absence is the statement that the action does not opt in." ;
+    sh:targetSubjectsOf ik:refusesUndeclared ;
+    sh:property <urn:ikigai:shape:refusesUndeclared:value> .
+
+<urn:ikigai:shape:refusesUndeclared:value> a sh:PropertyShape ;
+    sh:path ik:refusesUndeclared ;
+    sh:maxCount 1 ;
+    sh:datatype xsd:boolean ;
+    sh:in ( true ) ;
+    sh:message "ik:refusesUndeclared is written once, as true" .
+
 # ---- a host's published practices (docs/design/host-practices.md, ledger #4561) -
 # Every version, statement and check is a named IRI, never a blank node, so two answers
 # diff and a reader can cite one statement. Each shape also targets the subjects of the

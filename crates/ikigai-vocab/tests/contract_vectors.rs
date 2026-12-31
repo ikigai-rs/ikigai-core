@@ -781,3 +781,57 @@ fn resend_vectors_pin_the_tail_and_the_action_triples() {
 fn regenerate_the_shared_contract_vectors() {
     std::fs::write(VECTORS, compute()).expect("write contract_vectors.json");
 }
+
+/// Ledger #5328: the opt-in to refusing undeclared arguments is the ONLY thing that moves a
+/// contract IRI. Every committed vector whose action does not opt in (every one that
+/// existed before the opt-in) is recomputed byte for byte, and opting the same action in
+/// gives a different IRI, so the tail is fed exactly when the author set it.
+#[test]
+fn every_contract_that_does_not_opt_in_keeps_its_iri() {
+    let committed: Value =
+        serde_json::from_str(&std::fs::read_to_string(VECTORS).expect("read the vectors"))
+            .expect("the vectors are JSON");
+    let mut kept = 0;
+    for vector in committed["contracts"].as_array().expect("contracts") {
+        let id = str_field(vector, "id");
+        let spec: ActionSpec =
+            serde_json::from_value(vector["action"].clone()).expect("a contract's action");
+        let recorded = str_field(vector, "contract");
+        assert_eq!(spec.contract_iri(id), recorded, "{}", vector["name"]);
+        if spec.refuses_undeclared {
+            continue;
+        }
+        kept += 1;
+        assert!(vector["action"].get("undeclared").is_none());
+        assert_ne!(
+            spec.clone().refuses_undeclared().contract_iri(id),
+            recorded,
+            "{}: opting in must give a new IRI",
+            vector["name"]
+        );
+    }
+    for door in committed["doors"].as_array().expect("doors") {
+        let d: Description = serde_json::from_value(door["description"].clone()).unwrap();
+        for (spec, vector) in d
+            .action_specs()
+            .iter()
+            .zip(door["actions"].as_array().unwrap())
+        {
+            assert!(!spec.refuses_undeclared);
+            assert_eq!(spec.contract_iri(&d.id), str_field(vector, "contract"));
+            kept += 1;
+        }
+    }
+    assert!(kept > 100, "only {kept} contracts checked");
+    // The pair added for the opt-in: the same Sink, with and without it.
+    let find = |name: &str| {
+        committed["contracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("no contract case {name}"))["contract"]
+            .clone()
+    };
+    assert_ne!(find("undeclared/not-set"), find("undeclared/refused"));
+}

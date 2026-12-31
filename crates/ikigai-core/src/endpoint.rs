@@ -282,6 +282,14 @@ pub trait Issuer: Send + Sync {
         }
     }
 
+    /// The argument names the host's doors add (ledger #5328,
+    /// [`Kernel::with_transport_arguments`](crate::Kernel::with_transport_arguments)): what
+    /// [`Invocation::transport_arguments`] reads. The default, for an issuer that is not a
+    /// kernel, registers none.
+    fn transport_arguments(&self) -> Option<&crate::TransportArguments> {
+        None
+    }
+
     /// The issuer's spill facility and how many bytes `capability` may write to it in one
     /// spill (ledger #2372): the seam `urn:stream:spill` reaches the kernel's
     /// ([`Kernel::with_spill`](crate::Kernel::with_spill),
@@ -2318,6 +2326,15 @@ impl<'a> Invocation<'a> {
             .await
     }
 
+    /// The argument names the host's doors add, as the kernel running this invocation
+    /// registered them (ledger #5328,
+    /// [`Kernel::with_transport_arguments`](crate::Kernel::with_transport_arguments)).
+    /// `None` when detached or under an issuer that registers none. A mount reads it to
+    /// drop its own host's door names that the peer does not declare before it forwards.
+    pub fn transport_arguments(&self) -> Option<&crate::TransportArguments> {
+        self.issuer.and_then(|issuer| issuer.transport_arguments())
+    }
+
     /// The spill facility and the bytes this invocation's capability may write to it
     /// ([`Issuer::spill`]), for `urn:stream:spill` (ledger #2372). Detached, there is none.
     pub(crate) fn spill(&self) -> Result<(Arc<dyn crate::Spill>, u64)> {
@@ -2651,6 +2668,19 @@ impl<'a> Invocation<'a> {
             .await
     }
 
+    /// Record that this run read its resolution chain through selection: it reached out,
+    /// it needs its whole chain (ledger #4984), and its answer hangs from
+    /// [`BINDINGS_THREAD`](crate::BINDINGS_THREAD) (ledger #5409). What a selection finds,
+    /// "nothing" included, is a function of the set of bindings, so a change to that set
+    /// (a cut of the thread) drops the answer; and a failure the endpoint answers after
+    /// selecting carries the thread to the composite that catches it, as
+    /// [`depends_on`](Self::depends_on) does.
+    fn record_selection(&self) {
+        self.recorded.reached_out.store(true, Ordering::Relaxed);
+        self.recorded.selected.store(true, Ordering::Relaxed);
+        self.depends_on(crate::kernel::BINDINGS_THREAD);
+    }
+
     /// Plan a transreptor chain converting media type `from` → `to` over what
     /// **this invocation's resolution chain** can resolve — the same chain its
     /// sub-requests run in — or `None` if there's no kernel
@@ -2665,9 +2695,16 @@ impl<'a> Invocation<'a> {
     /// inside a [`confine`](Self::confine) the plan names only transreptors the
     /// severed chain reaches, and under a host-injected corridor a transreptor the
     /// corridor shadows is the one named — exactly what the step would resolve to.
+    ///
+    /// **What the answer then depends on** (ledger #5409): the selection's result,
+    /// "no plan" included, is a function of every binding the chain holds, so the answer
+    /// this invocation returns hangs from [`BINDINGS_THREAD`](crate::BINDINGS_THREAD), as
+    /// every `Meta` answer does. A binding change ([`Swappable::swap`](crate::Swappable::swap),
+    /// a dynamic space's install, [`Kernel::bindings_changed`](crate::Kernel::bindings_changed))
+    /// drops it, and a `NotFound` or `Unresolved` answered after selecting carries the
+    /// thread to the composite that catches it.
     pub fn select_transreptor(&self, from: &str, to: &str) -> Option<Vec<TransreptionStep>> {
-        self.recorded.reached_out.store(true, Ordering::Relaxed);
-        self.recorded.selected.store(true, Ordering::Relaxed);
+        self.record_selection();
         self.issuer?.select_transreptor_in(from, to, &self.scope)
     }
 
@@ -2675,14 +2712,21 @@ impl<'a> Invocation<'a> {
     /// [`TransreptionPolicy`] — how an endpoint that has its caller's consent (an
     /// `lossy=allow` argument of its own, say) plans through a declared projection.
     /// The plan reports each lossy step; the endpoint decides what to tell its caller.
+    ///
+    /// **What the answer then depends on** (ledger #5409): the selection's result,
+    /// "no plan" included, is a function of every binding the chain holds, so the answer
+    /// this invocation returns hangs from [`BINDINGS_THREAD`](crate::BINDINGS_THREAD), as
+    /// every `Meta` answer does. A binding change ([`Swappable::swap`](crate::Swappable::swap),
+    /// a dynamic space's install, [`Kernel::bindings_changed`](crate::Kernel::bindings_changed))
+    /// drops it, and a `NotFound` or `Unresolved` answered after selecting carries the
+    /// thread to the composite that catches it.
     pub fn select_transreptor_with(
         &self,
         from: &str,
         to: &str,
         policy: &TransreptionPolicy,
     ) -> Option<Vec<TransreptionStep>> {
-        self.recorded.reached_out.store(true, Ordering::Relaxed);
-        self.recorded.selected.store(true, Ordering::Relaxed);
+        self.record_selection();
         self.issuer?
             .select_transreptor_in_with(from, to, &self.scope, policy)
     }
@@ -2695,9 +2739,16 @@ impl<'a> Invocation<'a> {
     /// can surface "what you can do with what's on the canvas," then issue the chosen
     /// one — and inside a [`confine`](Self::confine) the list never names a root-only
     /// action the confined sub-request could not then resolve.
+    ///
+    /// **What the answer then depends on** (ledger #5409): the selection's result,
+    /// "an empty list" included, is a function of every binding the chain holds, so the answer
+    /// this invocation returns hangs from [`BINDINGS_THREAD`](crate::BINDINGS_THREAD), as
+    /// every `Meta` answer does. A binding change ([`Swappable::swap`](crate::Swappable::swap),
+    /// a dynamic space's install, [`Kernel::bindings_changed`](crate::Kernel::bindings_changed))
+    /// drops it, and a `NotFound` or `Unresolved` answered after selecting carries the
+    /// thread to the composite that catches it.
     pub fn select_action(&self, present: &[&str]) -> Vec<ActionMatch> {
-        self.recorded.reached_out.store(true, Ordering::Relaxed);
-        self.recorded.selected.store(true, Ordering::Relaxed);
+        self.record_selection();
         match self.issuer {
             Some(issuer) => issuer.select_action_in(present, &self.scope),
             None => Vec::new(),
@@ -3391,6 +3442,21 @@ pub trait Endpoint: Send + Sync {
     /// ```
     fn meta_failure(&self) -> Option<crate::Error> {
         None
+    }
+
+    /// Whether this endpoint's arguments are checked by another kernel, not this one
+    /// (ledger #5328): a mount that forwards each request to a peer, whose own kernel
+    /// checks it against its live contract. `false`, the default, for every endpoint this
+    /// kernel runs. When `true`, this kernel does not refuse an argument the endpoint's
+    /// described action does not declare, even when that action opted in with
+    /// [`ActionSpec::refuses_undeclared`](crate::ActionSpec::refuses_undeclared): the copy of
+    /// the peer's contract it holds may be stale, and the peer refuses anyway, in its own
+    /// words. `urn:kernel:validate` does not claim the local kernel refuses for it either.
+    ///
+    /// A wrapper that delegates [`invoke`](Self::invoke) to an inner endpoint passes this
+    /// through, as it passes [`describe`](Self::describe).
+    fn checks_arguments_remotely(&self) -> bool {
+        false
     }
 
     /// The corridor this endpoint confines its sub-requests to, when it is a
