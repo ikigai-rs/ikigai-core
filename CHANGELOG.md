@@ -77,13 +77,37 @@
   does not change: neither says yet that it is incomplete (ledger #4300).
 - **A failed description is not kept.** Both faces are uncacheable while a door's description
   or a listing fails for a passing reason, so the door is back on the next read. An adapter
-  that still answers a stand-in from `describe()` must keep marking it `contract_volatile`.
+  that answers a stand-in from `describe()` without overriding `describe_outcome` must keep
+  marking it `contract_volatile`.
 - **If you wrap a space or an endpoint:** forward `enumerate` beside `entries`, and
   `describe_outcome` beside `describe`. A wrapper that does not still works, but hides the
   inner failure. `assert_enumerate_forwarded` is the test for a space.
 
 ### Changed
 
+- **A door whose description could not be obtained is no longer floored, described or
+  rendered from a stand-in** (ledger #5554, step 5 of `docs/design/describe-outcomes.md`).
+  The capability floor now reads `Endpoint::describe_outcome`. It never remembers an
+  `Unresolved` door, and keeps an `Absent` one no longer than its `Persistence`, so a timeout
+  is no longer remembered as "requires nothing" until the bindings change. For such a door:
+  - **A door on a mount** (`Endpoint::checks_arguments_remotely`) is let through, and the
+    peer applies its own check. This host's floor, declared defaults, undeclared-argument
+    check and cache share are skipped for that request only; nothing is remembered.
+  - **Any other door is refused before it runs.** An unresolved door answers the classified
+    error, for example ``timeout: the contract of urn:… could not be obtained in time, so
+    nothing was run``, with no text from a peer. An absent door answers as a name bound
+    nowhere.
+  - **`Meta`** answers the classified error for an unresolved door, mounted or not, and the
+    error is not cached. An absent door answers as an unbound name. A view onto an
+    unresolved target answers the error; a view onto an absent target keeps its own
+    contract. A door hidden from the caller (a limiter, or an existence-sensitive floor
+    already remembered) answers as before.
+  - **`Kernel::describe`** answers `None`, and the new **`Kernel::describe_outcome`** says
+    why. **`Unresolved::error`** gives the classified error for a target.
+
+  A floor already remembered for a healthy door stays valid as before. Nothing persisted
+  changes. An adapter that answers a stand-in from `describe()` and does not override
+  `describe_outcome` behaves as before.
 - **`Kernel::shared_actions` answers `None` for any partial walk** (ledger #4299): a member that
   cannot enumerate beside one that can, or a door whose description could not be obtained.
   Before, only a root that could not enumerate at all did, so the list could leave out an

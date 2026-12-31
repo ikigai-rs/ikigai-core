@@ -84,6 +84,47 @@ impl Unresolved {
         }
     }
 
+    /// The error a request for `target` answers when the door's contract could not be
+    /// obtained and nothing was run (ledger #5554): of the reason's class, in the kernel's
+    /// own words, never carrying text from a peer.
+    ///
+    /// ```
+    /// use ikigai_core::{FailureClass, Iri, Unresolved, UnresolvedReason};
+    ///
+    /// let door = Iri::parse("urn:peer:door").unwrap();
+    /// let timeout = Unresolved::new(UnresolvedReason::Timeout).error(&door);
+    /// assert_eq!(
+    ///     timeout.to_string(),
+    ///     "timeout: the contract of urn:peer:door could not be obtained in time, so nothing was run"
+    /// );
+    /// let failed = Unresolved::new(UnresolvedReason::Failed(FailureClass::Permanent));
+    /// assert_eq!(failed.error(&door).class(), FailureClass::Permanent);
+    /// ```
+    pub fn error(&self, target: &crate::Iri) -> crate::Error {
+        use crate::Error;
+        let detail =
+            || format!("the contract of {target} could not be obtained, so nothing was run");
+        match self.reason {
+            UnresolvedReason::Timeout => Error::Timeout(format!(
+                "the contract of {target} could not be obtained in time, so nothing was run"
+            )),
+            UnresolvedReason::Failed(FailureClass::Transient) => Error::Unavailable(detail()),
+            UnresolvedReason::Failed(FailureClass::RetryAfter) => Error::RetryAfter {
+                delay: None,
+                detail: detail(),
+            },
+            UnresolvedReason::Failed(FailureClass::OverBudget) => {
+                Error::OverBudget { detail: detail() }
+            }
+            UnresolvedReason::Failed(FailureClass::Denied) => Error::Denied(detail().into()),
+            UnresolvedReason::Failed(FailureClass::Refused) => Error::Refused(detail()),
+            UnresolvedReason::Failed(FailureClass::Unknown) => Error::Endpoint(detail()),
+            UnresolvedReason::Failed(FailureClass::Permanent) | UnresolvedReason::Unprobeable => {
+                Error::Conflict(detail())
+            }
+        }
+    }
+
     /// The tighter of the stated bound and the reason's own: `persistence` is a public
     /// field, and an adapter cannot use it to keep a transient failure.
     pub(crate) fn caching(&self) -> ContractCaching {

@@ -182,24 +182,42 @@ inventing a zero-verb `Description`. `describe_entry` keeps its signature as
 ### What an `Endpoint::describe` that cannot fail keeps
 
 `describe()` stays, unchanged and infallible. It remains the contract for every path that
-already has one request in flight for one target and can fail *that request*: the
-capability floor, `Meta` on a single IRI, forwarding projection (`select::probe` describing
-a forwarder's target), and `urn:kernel:validate`'s id lookup. It also keeps compatibility:
+already has one request in flight for one target and can fail *that request*: forwarding
+projection (`select::probe` describing a forwarder's target) and `urn:kernel:validate`'s id
+lookup. The capability floor, `Meta` on a single IRI and `Kernel::describe` read
+`describe_outcome` since step 5 (below). It also keeps compatibility:
 every endpoint written so far compiles and behaves as today, because the default
 `describe_outcome` wraps it. What `describe()` loses is the walk. No enumerating face reads
 it directly once the shared walk (follow-up 3) lands.
 
-Two paths keep the infallible call but must stop trusting a stand-in. They are follow-ups,
-not designed here:
+Three paths read one request's contract and must not trust a stand-in. Step 5 (ledger
+#5554) moved them to `describe_outcome`:
 
-- **The capability floor** memoizes `describe()` until the bindings change
+- **The capability floor** memoizes a door's contract until the bindings change
   (`the_floor_describes_an_endpoint_once_until_the_bindings_change`). A stand-in with no
-  `requires` would be memoized as "requires nothing". The floor must consult
-  `describe_outcome` and never memoize an `Unresolved`. What it enforces for an unresolved
-  door (refuse, or defer to the peer's own check) is a separate decision.
-- **`Meta` on an unresolved door** should answer the classified error (`Error::Timeout`, or
-  the failure's class) rather than render a stand-in. As an error with a transient class, it
-  is not negatively cached.
+  `requires` would be memoized as "requires nothing". The floor reads `describe_outcome`,
+  never memoizes an `Unresolved`, and keeps an `Absent` no longer than its `Persistence`.
+  The binding defaults, the undeclared-argument check and the cache share it reads from
+  the same memo follow the same rule: an undescribed door has none of them. The owner
+  decided what such a door gets (2026-12-31). A door on a mount
+  (`Endpoint::checks_arguments_remotely`, which every core wrapper forwards, so a wrapper
+  turns neither kind into the other) is let through, and its peer applies its own check;
+  this host's floor is skipped for that one request, since nothing is remembered. Any other
+  door is refused before it runs: an unresolved one with the classified error
+  (`Unresolved::error`), and an absent one as a name bound nowhere. A floor already
+  remembered for a healthy door stays valid.
+- **`Meta` on an unresolved door** answers the classified error (`Error::Timeout`, or the
+  failure's class), mounted or not, rather than render a stand-in. It carries no peer text
+  and is not cached. An absent door answers as an unbound name. A view onto an unresolved
+  target answers the error; one onto an absent target keeps its own contract. A door hidden
+  from the caller (a limiter's, or an existence-sensitive one whose floor is remembered)
+  answers as before.
+- **`Kernel::describe`** answers `None` for such a door, and `Kernel::describe_outcome`
+  says why.
+
+The kernel cannot tell an existence-sensitive door from any other while its contract is
+unknown, so a caller the contract would refuse and one it would admit get the same answer:
+the classified error for a local door, the peer's answer for a mounted one.
 
 ### Enumeration completeness
 
@@ -335,9 +353,9 @@ today; the persistence of every unresolved entry; and the persistence of every g
   fingerprint. Completeness does not depend on the capability, but the rendered diagnostic
   may (disclosure item), so it stays inside the capability-keyed entry.
 - **Other caches derived from `describe()`**: the floor memo (above), `Meta` answers, and
-  `Kernel::describe` / `describe_pattern`. These must apply the same rule before an adapter
-  stops sending stand-ins. Until they do, an adapter should keep marking its stand-in
-  `contract_volatile`, as `describe_timeout.rs` does.
+  `Kernel::describe` / `describe_pattern` apply the same rule since step 5. An adapter that
+  overrides `describe_outcome` no longer needs to mark its stand-in `contract_volatile`; one
+  that does not override it should keep marking it, as `describe_timeout.rs` does.
 
 The two faces are requested independently, so they may still observe different
 snapshots. One shared walk makes each answer internally consistent. It does not make the
@@ -402,9 +420,12 @@ callers. Items 4 to 6 change what readers see.
    manifold's incomplete statement, the plain face's fact on the response-metadata channel
    or its refusal, and who may see a named row. It must review existence-sensitive spaces
    before rendering anything. Its message text follows [ACCESSIBILITY.md](../../ACCESSIBILITY.md).
-5. **core: the floor, `Meta` and `Kernel::describe` on an unresolved door.** The floor never
-   memoizes an `Unresolved`. Decide what the floor enforces for one. `Meta` answers the
-   classified error.
+5. **core: the floor, `Meta` and `Kernel::describe` on an unresolved door** (ledger #5554).
+   The floor reads `describe_outcome`, never memoizes an `Unresolved`, and keeps an `Absent`
+   no longer than its persistence. A mounted door is let through to its peer's check; any
+   other is refused with the classified error, or as unbound when absent. `Meta` answers the
+   classified error, uncached. `Kernel::describe` answers `None`, and
+   `Kernel::describe_outcome` says why. Tests: `crates/ikigai-core/tests/describe_floor.rs`.
 6. **mount adapter: report outcomes, not stand-ins.** Override `describe_outcome` and
    `enumerate` in the peer adapter (outside this repository; the text for that project's item
    is drafted in this note's pull request). Add an integration test with the real Turtle
