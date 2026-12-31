@@ -142,7 +142,7 @@ fn distinct_probe_outcomes_keep_the_legacy_none_projection() {
         EntryOutcome::Absent(Absence::Malformed, Persistence::UntilRebind),
         EntryOutcome::Absent(Absence::Unbound, Persistence::UntilRebind),
         EntryOutcome::Absent(Absence::Limited, Persistence::UntilRebind),
-        EntryOutcome::Absent(Absence::Unbound, Persistence::UntilRebind),
+        EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable)),
         EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable)),
     ]) {
         assert_eq!(describe_entry_outcome(&space, entry), expected);
@@ -583,4 +583,69 @@ fn an_answer_that_selected_over_a_timeout_still_stands_until_a_rebind() {
     assert_eq!(text(&read(&kernel, "urn:test:menu")), "0", "the gap");
     kernel.bindings_changed();
     assert_eq!(text(&read(&kernel, "urn:test:menu")), "1");
+}
+
+/// A listed template that refuses the probe name may still answer other names, so the walk
+/// cannot say what it offers; an exact name IS the name asked, so a miss settles it. The same
+/// holds when the refusal comes from a peer, which also says how long its answer holds.
+#[test]
+fn a_template_that_refuses_the_probe_leaves_the_walk_incomplete_and_a_missed_name_does_not() {
+    struct Listed(&'static str);
+    impl Space for Listed {
+        fn resolve(&self, _: &Request, _: &Scope) -> Resolution {
+            Resolution::Miss
+        }
+        fn entries(&self) -> Option<Vec<SpaceEntry>> {
+            Some(vec![SpaceEntry::new(self.0, "door")])
+        }
+    }
+    let walk = |space: &dyn Space| {
+        let entry = space.entries().unwrap().remove(0);
+        let walk = select_actions_walk(space, &ActionQuery::default());
+        assert!(walk.matches.is_empty());
+        (
+            describe_entry_outcome(space, &entry),
+            walk.complete,
+            walk.caching,
+        )
+    };
+    assert_eq!(
+        walk(&Listed("urn:test:{id}")),
+        (
+            EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable)),
+            false,
+            ContractCaching::UntilRebind
+        )
+    );
+    assert_eq!(
+        walk(&Listed("urn:test:name")),
+        (
+            EntryOutcome::Absent(Absence::Unbound, Persistence::UntilRebind),
+            true,
+            ContractCaching::UntilRebind
+        )
+    );
+
+    let bound = ContractCaching::MaxAge(std::time::Duration::from_secs(7));
+    let missing = || {
+        Peer(Arc::new(Mutex::new(DescribeOutcome::Absent(
+            Absence::Unbound,
+            Persistence::For(bound),
+        ))))
+    };
+    let mut refused = Unresolved::new(UnresolvedReason::Unprobeable);
+    refused.persistence = Persistence::For(bound);
+    let template = UriTemplate::parse("urn:peer:{id}").unwrap();
+    assert_eq!(
+        walk(&EndpointSpace::new().bind(template, missing())),
+        (EntryOutcome::Unresolved(refused), false, bound)
+    );
+    assert_eq!(
+        walk(&EndpointSpace::new().bind(Exact::new("urn:peer:name"), missing())),
+        (
+            EntryOutcome::Absent(Absence::Unbound, Persistence::For(bound)),
+            true,
+            bound
+        )
+    );
 }

@@ -101,7 +101,8 @@ pub enum UnresolvedReason {
     Timeout,
     /// A classified failure other than a timeout or confirmed miss.
     Failed(FailureClass),
-    /// The probe cannot establish which contract the pattern offers.
+    /// The probe cannot establish which contract the pattern offers: the template refused
+    /// the probe name, or the name reached another door.
     Unprobeable,
 }
 
@@ -119,7 +120,8 @@ impl UnresolvedReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Absence {
-    /// No binding at this exact name.
+    /// No binding at this exact name. A listed template that misses the probe name is
+    /// [`Unprobeable`](UnresolvedReason::Unprobeable) instead: it may answer other names.
     Unbound,
     /// A limiter removed the name.
     Limited,

@@ -513,7 +513,8 @@ fn describe_hit(space: &dyn Space, hit: &Resolved, remaining: usize) -> Describe
 }
 
 /// Describe one enumerated door through the binding resolution actually reaches.
-/// A probe miss is absent; a template that cannot be formed is unprobeable.
+/// An exact name that is missed is absent: it is the name that was asked. A listed template
+/// that refuses the probe name, here or at a peer, is unprobeable: it may answer others.
 /// Only a confirmed contract can supply the identity for a template match.
 pub fn describe_entry_outcome(root: &dyn Space, entry: &SpaceEntry) -> EntryOutcome {
     let unprobeable = EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable));
@@ -536,9 +537,19 @@ pub fn describe_entry_outcome(root: &dyn Space, entry: &SpaceEntry) -> EntryOutc
         };
         (iri, Some(vars))
     };
+    // A miss proves an exact name absent. For a template it says only that the probe name was
+    // refused, so what the template offers stays unknown, as long as the miss itself stands.
+    let missed = |reason: Absence, persistence: Persistence| {
+        if template_vars.is_some() && reason == Absence::Unbound {
+            let mut refused = Unresolved::new(UnresolvedReason::Unprobeable);
+            refused.persistence = persistence;
+            return EntryOutcome::Unresolved(refused);
+        }
+        EntryOutcome::Absent(reason, persistence)
+    };
     let hit = match resolve_probe(root, iri) {
         Ok(hit) => hit,
-        Err(reason) => return EntryOutcome::Absent(reason, Persistence::UntilRebind),
+        Err(reason) => return missed(reason, Persistence::UntilRebind),
     };
     let outcome = describe_hit(root, &hit, crate::forward::MAX_FORWARDS);
     if template_vars.is_some()
@@ -558,7 +569,7 @@ pub fn describe_entry_outcome(root: &dyn Space, entry: &SpaceEntry) -> EntryOutc
             template_vars,
         }),
         DescribeOutcome::Unresolved(failure) => EntryOutcome::Unresolved(failure),
-        DescribeOutcome::Absent(reason, persistence) => EntryOutcome::Absent(reason, persistence),
+        DescribeOutcome::Absent(reason, persistence) => missed(reason, persistence),
     }
 }
 
@@ -2006,8 +2017,10 @@ mod tests {
         );
         assert_eq!(
             describe_entry_outcome(&validating, &validating.entries().unwrap()[0]),
-            EntryOutcome::Absent(Absence::Unbound, Persistence::UntilRebind)
+            EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable)),
+            "a refused placeholder is not a door that is not there"
         );
+        assert!(!select_actions_walk(&validating, &ActionQuery::default()).complete);
         // …and still resolves a name that validates: invisible, not unbound.
         assert!(probe(&validating, Iri::parse("urn:n:42").unwrap()).is_some());
         assert!(probe(&validating, Iri::parse("urn:n:probe").unwrap()).is_none());

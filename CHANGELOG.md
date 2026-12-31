@@ -64,6 +64,10 @@
   `Absent`, each with how long it may stand; the default wraps `describe()`. `Space::enumerate`
   answers the entries and the gaps in them; the default reads `entries()`, and a space that
   cannot list is one gap. No existing `Endpoint` or `Space` needs a change.
+- **A template that refuses the probe name is "could not tell"**, not "not there": a grammar
+  that accepts only digits, say, leaves the walk incomplete, whether it is bound here or at a
+  peer. An exact name that is missed is "not there", and the walk stays complete. Match the
+  shape in `Grammar::match_iri` and validate in the endpoint, and the door is listed.
 - **`select_actions_walk`** (a function, and a `Kernel` method) answers the matches of
   `select_actions` with `complete` and the walk's cache bound. `describe_entry_outcome` is
   `describe_entry` with the reason. The text of `urn:kernel:catalog` and `urn:kernel:actions`

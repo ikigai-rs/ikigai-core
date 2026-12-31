@@ -50,7 +50,8 @@ pub trait Grammar: Send + Sync {
     /// variable and resolving `Meta` on the result. A grammar whose `match_iri`
     /// refuses that capture (`{n}` must be digits, say) makes its own endpoint
     /// undescribable: it drops out of the catalog and the manifold, while still
-    /// resolving for a caller who already knows a valid name. Accept any capture the
+    /// resolving for a caller who already knows a valid name, and it leaves
+    /// [`select_actions_walk`](crate::select_actions_walk) incomplete. Accept any capture the
     /// pattern admits, and let the endpoint refuse a bad value when it runs.
     fn match_iri(&self, iri: &Iri) -> Option<Bindings>;
 

@@ -115,7 +115,8 @@ pub enum UnresolvedReason {
 
 #[non_exhaustive]
 pub enum Absence {
-    /// The probe missed. Locally, nothing is bound. From a peer, the peer said "not found".
+    /// An exact name's probe missed. Locally, nothing is bound. From a peer, the peer said
+    /// "not found".
     Unbound,
     /// The probe hit a limiter's ⊥.
     Limited,
@@ -140,13 +141,20 @@ Classification of today's `None`s, so no case is dropped silently:
 | Today in `describe_entry` | Proposed outcome |
 |---|---|
 | not an IRI, not a template; a template with no variables | `Absent(Malformed)` |
-| probe misses | `Absent(Unbound)` |
+| an exact name's probe misses | `Absent(Unbound)` |
 | probe hits ⊥ | `Absent(Limited)` |
-| template expansion fails, or the grammar refuses the placeholder | `Unresolved(Unprobeable)` |
+| template expansion fails, or a listed template misses the probe name (its grammar refused the placeholder) | `Unresolved(Unprobeable)` |
 | template probe lands on another binding (identity guard) | `Unresolved(Unprobeable)` |
 | peer's `Meta` times out (today a stand-in `Description`) | `Unresolved(Timeout)` |
 | peer's `Meta` fails otherwise | `Unresolved(Failed(class))` |
-| peer's `Meta` answers not found | `Absent(Unbound)`, `Persistence::For(..)` |
+| peer's `Meta` answers not found, for an exact name | `Absent(Unbound)`, `Persistence::For(..)` |
+| peer's `Meta` answers not found, for a template's probe name | `Unresolved(Unprobeable)`, `Persistence::For(..)` |
+
+A grammar's refusal reaches the walk as an ordinary miss, so the walk decides by what was
+listed (Brian, 2026-12-31). An exact name is the name asked, and a miss settles it. A listed
+template that misses the probe name has almost always refused that one value, so the walk
+"could not tell" and is incomplete. A template that truly cannot be reached is marked the
+same way, which is the safe direction.
 
 An unprobeable template is classed *unresolved*, not absent. Today's rule, "better invisible
 than misdescribed", still holds: the row is never misdescribed. But the door is bound and
