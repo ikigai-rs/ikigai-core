@@ -89,7 +89,8 @@ pub enum EntryOutcome {
     /// The entry names a door, and its contract was not obtained in this walk.
     Unresolved(Unresolved),
     /// The walk established that this pattern offers nothing a caller can reach.
-    Absent(Absence),
+    /// The reason, and how long it stands: a peer's "not found" is bounded by the peer.
+    Absent(Absence, Persistence),
 }
 
 #[non_exhaustive]
@@ -172,7 +173,7 @@ fn describe_outcome(&self) -> DescribeOutcome {
 ```
 
 `DescribeOutcome` is the endpoint-level half (`Described(Description)`,
-`Unresolved(Unresolved)`, `Absent(Absence)`). The walk adds the probe-level classification
+`Unresolved(Unresolved)`, `Absent(Absence, Persistence)`). The walk adds the probe-level classification
 from the table and the template variables. A mount adapter's forwarder overrides
 `describe_outcome`: when the peer times out it returns `Unresolved(Timeout)` instead of
 inventing a zero-verb `Description`. `describe_entry` keeps its signature as
@@ -247,7 +248,7 @@ can only answer `None`, which is indistinguishable from "does not enumerate", or
 | `Limit` | empty, complete (today `Some(vec![])`) | a probe on ⊥ is `Absent(Limited)`, not a gap |
 | `Fallback` | concatenation; gaps are the **union** of every member's | first hit wins, as in resolution |
 | `ChainView` | first-binding dedup as today; gaps are the union of consulted members' | first hit wins |
-| `Alias` | the inner's plus root rules; the inner's gaps kept | a root rule is described by its target, so the target's outcome |
+| `Alias` | the inner's plus root rules; the inner's gaps kept | a root rule is described by its target, so the target's outcome; a target that is absent, here or at its peer, leaves the rule its own contract and its row, for as long as that answer stands |
 | `DynamicSpace` | the current version's, gaps included | the current version's |
 | an overlay outside core | default from its `entries()`; **should forward `enumerate`** as it forwards `entries` and `topology` | **should forward `describe_outcome`** |
 

@@ -28,8 +28,9 @@
 //!   target's input never drops a scope; an optional input keeps them on the input;
 //! - **outputs, failures, the action's requires, existence sensitivity**: the target's for that verb —
 //!   declared = enforced holds transitively, since the forward is checked at the target;
-//! - a target that resolves to nothing, or lies past `MAX_FORWARDS`: the forwarder's own
-//!   contract, saying so in its summary, never an error that empties the catalog.
+//! - a target that resolves to nothing, whose peer says it is not there, or that lies past
+//!   `MAX_FORWARDS`: the forwarder's own contract, saying so in its summary, never an error
+//!   that empties the catalog. A peer's answer bounds it for as long as the peer said.
 //!
 //! Computed live from the probe, so it is never staler than the description memo already
 //! allows, and that memo is cut by `urn:kernel:bindings` (a target rebind, a dynamic

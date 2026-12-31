@@ -68,6 +68,9 @@
   that accepts only digits, say, leaves the walk incomplete, whether it is bound here or at a
   peer. An exact name that is missed is "not there", and the walk stays complete. Match the
   shape in `Grammar::match_iri` and validate in the endpoint, and the door is listed.
+- **A view onto a name its peer says is missing keeps its row**, as a view onto a name missing
+  here does: its own contract, saying that the target resolves to nothing, for as long as the
+  peer's answer stands. A view onto a door whose description FAILED still has no row.
 - **`select_actions_walk`** (a function, and a `Kernel` method) answers the matches of
   `select_actions` with `complete` and the walk's cache bound. `describe_entry_outcome` is
   `describe_entry` with the reason. The text of `urn:kernel:catalog` and `urn:kernel:actions`

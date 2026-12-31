@@ -489,7 +489,8 @@ fn resolve_probe(space: &dyn Space, iri: Iri) -> Result<Resolved, Absence> {
 }
 
 // The infallible probe also serves single-target lookups. During enumeration,
-// project only confirmed contracts and pass failures through every forward.
+// project only confirmed contracts and pass failures through every forward. A target that
+// is not there is an answer, not a failure: the forwarder keeps its own contract.
 fn describe_hit(space: &dyn Space, hit: &Resolved, remaining: usize) -> DescribeOutcome {
     let own = hit.endpoint.describe_outcome();
     let DescribeOutcome::Described(description) = own else {
@@ -508,8 +509,19 @@ fn describe_hit(space: &dyn Space, hit: &Resolved, remaining: usize) -> Describe
     let Some((target, left)) = next else {
         return DescribeOutcome::Described(crate::forward::project(&forward, description, None));
     };
-    describe_hit(space, &target, left)
-        .map(|target| crate::forward::project(&forward, description, Some(&target)))
+    match describe_hit(space, &target, left) {
+        // A name its peer says is missing is a name that is missing: the same row, for as
+        // long as the peer's answer stands.
+        DescribeOutcome::Absent(_, persistence) => {
+            let caching = description.contract_caching;
+            let mut kept = crate::forward::project(&forward, description, None);
+            kept.contract_caching = caching.most_restrictive(persistence.caching());
+            DescribeOutcome::Described(kept)
+        }
+        outcome => {
+            outcome.map(|target| crate::forward::project(&forward, description, Some(&target)))
+        }
+    }
 }
 
 /// Describe one enumerated door through the binding resolution actually reaches.

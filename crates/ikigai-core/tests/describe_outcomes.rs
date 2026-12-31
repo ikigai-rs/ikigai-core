@@ -246,14 +246,21 @@ fn a_shadowed_success_cannot_replace_a_failed_binding_or_its_alias() {
     assert!(!walk.complete && walk.matches.is_empty());
     let bound = ContractCaching::MaxAge(std::time::Duration::from_secs(7));
     *state.lock().unwrap() = DescribeOutcome::Absent(Absence::Unbound, Persistence::For(bound));
-    for entry in &entries {
+    // The peer's doors are not there; the view onto one is bound here, so it keeps its row.
+    let (view, doors) = entries.split_last().unwrap();
+    for entry in doors {
         assert_eq!(
             describe_entry_outcome(&alias, entry),
             EntryOutcome::Absent(Absence::Unbound, Persistence::For(bound))
         );
     }
+    let kept = describe_entry(&alias, view).expect("a bound view keeps its row");
+    assert_eq!(kept.description.id, "alias-view");
+    assert_eq!(kept.description.contract_caching, bound);
     let walk = select_actions_walk(&alias, &ActionQuery::default());
-    assert!(walk.complete && walk.matches.is_empty());
+    assert!(walk.complete);
+    assert!(walk.matches.iter().all(|m| m.endpoint == "urn:test:view"));
+    assert!(!walk.matches.is_empty());
     assert_eq!(walk.caching, bound);
     for class in FailureClass::ALL {
         let reason = UnresolvedReason::Failed(class);
@@ -648,4 +655,74 @@ fn a_template_that_refuses_the_probe_leaves_the_walk_incomplete_and_a_missed_nam
             bound
         )
     );
+}
+
+/// A view, and a view onto that view, keep their rows while a peer says the name at the end
+/// is not there: described as a view onto a name missing HERE is, for as long as the peer
+/// said, and by the peer's contract at the first read after that.
+#[test]
+fn a_view_onto_a_name_its_peer_says_is_missing_keeps_its_row_for_the_peers_time() {
+    struct Hands(Arc<Mutex<u64>>);
+    impl ikigai_core::Clock for Hands {
+        fn now(&self) -> ikigai_core::Time {
+            ikigai_core::Time::from_millis(*self.0.lock().unwrap())
+        }
+    }
+    let view = |from: &str, to: &str, inner: Arc<dyn Space>| -> Arc<dyn Space> {
+        Arc::new(Alias::new(
+            Arc::new(AliasTable::new().exact_at_root(from, to)),
+            inner,
+        ))
+    };
+    let views = |inner: Arc<dyn Space>| {
+        let inner = view("urn:test:view", "urn:peer:door", inner);
+        view("urn:test:outer", "urn:test:view", inner)
+    };
+    let bound = ContractCaching::MaxAge(std::time::Duration::from_secs(7));
+    let state = Arc::new(Mutex::new(DescribeOutcome::Absent(
+        Absence::Unbound,
+        Persistence::For(bound),
+    )));
+    let space = views(Arc::new(
+        EndpointSpace::new().bind(Exact::new("urn:peer:door"), Peer(state.clone())),
+    ));
+    let bare = views(Arc::new(EndpointSpace::new()));
+
+    for name in ["urn:test:view", "urn:test:outer"] {
+        let entry = SpaceEntry::new(name, "alias-view");
+        let missing_there = describe_entry(&*space, &entry).unwrap().description;
+        assert_eq!(missing_there.contract_caching, bound, "{name}");
+        assert!(missing_there.summary.contains("resolves to nothing here"));
+        // Equality leaves the cache bound out: the two differ in nothing else.
+        let missing_here = describe_entry(&*bare, &entry).unwrap().description;
+        assert_eq!(missing_there, missing_here, "{name}");
+    }
+
+    let now = Arc::new(Mutex::new(1_000));
+    let kernel = Kernel::with_meta_renderer(space, Arc::new(IdRenderer))
+        .with_clock(Arc::new(Hands(now.clone())));
+    let faces = || {
+        ["urn:kernel:catalog", "urn:kernel:actions"].map(|target| {
+            let answer = read(&kernel, target);
+            (answer.expiry, text(&answer))
+        })
+    };
+    let until = Expiry::At(ikigai_core::Time::from_millis(8_000));
+    let [catalog, actions] = faces();
+    assert_eq!((catalog.0, actions.0), (until, until));
+    assert!(catalog.1.contains("alias-view"), "{}", catalog.1);
+    for name in ["urn:test:view", "urn:test:outer"] {
+        assert!(actions.1.lines().any(|line| line == name), "{}", actions.1);
+    }
+    assert!(!actions.1.contains("urn:peer:door"));
+
+    // The peer adds the door. Its "not found" stands until the time it gave, no longer.
+    *state.lock().unwrap() =
+        DescribeOutcome::Described(Description::new("remote-door").verb(Verb::Source));
+    *now.lock().unwrap() = 7_999;
+    assert_eq!(faces(), [catalog, actions]);
+    *now.lock().unwrap() = 8_000;
+    let [catalog, actions] = faces();
+    assert!(!catalog.1.contains("alias-view") && catalog.1.contains("remote-door"));
+    assert!(actions.1.lines().any(|line| line == "urn:peer:door"));
 }
