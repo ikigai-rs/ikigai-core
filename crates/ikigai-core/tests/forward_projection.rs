@@ -28,7 +28,7 @@ use ikigai_core::{
     ActionQuery, Alias, AliasTable, ArgRef, ArgSpec, AsyncFnEndpoint, Body, BodyIssue, ByteStream,
     Bytes, Capability, Description, DynamicSpace, Endpoint, EndpointSpace, Exact, Fallback,
     FixedArgument, FnEndpoint, InputSource, Invocation, Iri, Kernel, Limit, MetaRenderer, Registry,
-    ReprType, Representation, Request, Result, Space, TopologyRule, Verb,
+    ReprType, Representation, Request, Result, Space, SpaceEntry, TopologyRule, Verb,
 };
 
 const READ: &str = "urn:cap:example:sparql";
@@ -643,4 +643,80 @@ fn a_named_request_over_a_shared_target_omits_sharing_and_still_shares_the_targe
         2,
         "the target evaluated once per chain"
     );
+}
+
+/// A chain of views longer than the kernel follows, and a cycle of two: each name is
+/// still bound, so each keeps a row on both faces, described as [`Kernel::describe`] does.
+#[test]
+fn a_chain_past_the_forward_bound_and_a_cycle_keep_their_rows_on_both_faces() {
+    // Ten views in a row onto one door, and two that forward to each other. One overlay
+    // each: a single table composes its own rules, and refuses a chain past its own bound.
+    let mut views: Vec<(String, String)> = (0..9)
+        .map(|hop| {
+            (
+                format!("urn:test:hop:{hop}"),
+                format!("urn:test:hop:{}", hop + 1),
+            )
+        })
+        .collect();
+    views.push(("urn:test:hop:9".into(), "urn:example:shout".into()));
+    views.push(("urn:test:ring:a".into(), "urn:test:ring:b".into()));
+    views.push(("urn:test:ring:b".into(), "urn:test:ring:a".into()));
+    let door = EndpointSpace::new().bind(
+        Exact::new("urn:example:shout"),
+        FnEndpoint::new("shout", |_| {
+            Ok(Representation::new(ReprType::new("text/plain"), Vec::new()))
+        })
+        .with_description(
+            Description::new("shout")
+                .summary("The door at the end.")
+                .verb(Verb::Source),
+        ),
+    );
+    let root = views
+        .iter()
+        .fold(Arc::new(door) as Arc<dyn Space>, |inner, (from, to)| {
+            let table = AliasTable::new().exact_at_root(from.as_str(), to.as_str());
+            Arc::new(Alias::new(Arc::new(table), inner))
+        });
+    let kernel = Kernel::with_meta_renderer(Arc::clone(&root), Arc::new(Renderer));
+    let read = |name: &str| {
+        let answer =
+            block_on(kernel.issue(Request::new(Verb::Source, iri(name)), &Capability::root()))
+                .unwrap();
+        String::from_utf8(answer.bytes).unwrap()
+    };
+    let (actions, catalog) = (read("urn:kernel:actions"), read("urn:kernel:catalog"));
+
+    for (name, _) in &views {
+        assert_eq!(meta(&kernel, name).id, *name);
+        let described = kernel.describe(&iri(name)).unwrap();
+        // Eight forwards reach the door from the third view on; the first two views and
+        // the cycle stop at a forwarder that speaks for itself, and says so.
+        let reaches = described.summary.contains("The door at the end.");
+        assert_eq!(
+            reaches,
+            !["urn:test:hop:0", "urn:test:hop:1"].contains(&name.as_str())
+                && !name.contains("ring"),
+            "{name}: {}",
+            described.summary
+        );
+        assert_eq!(
+            described.summary.contains("resolves to nothing here"),
+            !reaches,
+            "{name}: {}",
+            described.summary
+        );
+        let listed = ikigai_core::describe_entry(&*root, &SpaceEntry::new(name, "alias-view"));
+        assert_eq!(listed.map(|row| row.description), Some(described), "{name}");
+        assert!(
+            actions.lines().any(|line| line == name.as_str()),
+            "{name}: {actions}"
+        );
+        assert!(
+            catalog.contains(&format!("<urn:ikigai:endpoint:{name}>")),
+            "{name}: {catalog}"
+        );
+    }
+    assert!(kernel.select_actions_walk(&ActionQuery::default()).complete);
 }

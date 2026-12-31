@@ -498,14 +498,15 @@ fn describe_hit(space: &dyn Space, hit: &Resolved, remaining: usize) -> Describe
     let Some(forward) = hit.endpoint.forwards() else {
         return DescribeOutcome::Described(description);
     };
-    let Some(left) = remaining.checked_sub(1) else {
-        return DescribeOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable));
-    };
-    let target = match resolve_probe(space, forward.target.clone()) {
-        Ok(target) => target,
-        Err(_) => {
-            return DescribeOutcome::Described(crate::forward::project(&forward, description, None))
-        }
+    // A target past the bound and one that resolves to nothing are the same to a reader:
+    // the forwarder is bound either way, so it keeps its own contract and its row, as it
+    // does in `probe_within`.
+    let next = remaining.checked_sub(1).and_then(|left| {
+        let target = resolve_probe(space, forward.target.clone()).ok()?;
+        Some((target, left))
+    });
+    let Some((target, left)) = next else {
+        return DescribeOutcome::Described(crate::forward::project(&forward, description, None));
     };
     describe_hit(space, &target, left)
         .map(|target| crate::forward::project(&forward, description, Some(&target)))
