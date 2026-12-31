@@ -58,9 +58,36 @@
   kernel then does not check its arguments; the peer does. Every core wrapper (`Confine`,
   `Threaded`'s hit, a dynamic space's hit, a forwarder's projection, reference settling,
   revalidation) passes it through.
+- **A space can say why a listed door has no description** (ledger #4299, steps 1 to 3 of
+  `docs/design/describe-outcomes.md`). `Endpoint::describe_outcome` answers `Described`,
+  `Unresolved` (a timeout, another classified failure, or a template no probe can identify) or
+  `Absent`, each with how long it may stand; the default wraps `describe()`. `Space::enumerate`
+  answers the entries and the gaps in them; the default reads `entries()`, and a space that
+  cannot list is one gap. No existing `Endpoint` or `Space` needs a change.
+- **A template that refuses the probe name is "could not tell"**, not "not there": a grammar
+  that accepts only digits, say, leaves the walk incomplete, whether it is bound here or at a
+  peer. An exact name that is missed is "not there", and the walk stays complete. Match the
+  shape in `Grammar::match_iri` and validate in the endpoint, and the door is listed.
+- **A view onto a name its peer says is missing keeps its row**, as a view onto a name missing
+  here does: its own contract, saying that the target resolves to nothing, for as long as the
+  peer's answer stands. A view onto a door whose description FAILED still has no row.
+- **`select_actions_walk`** (a function, and a `Kernel` method) answers the matches of
+  `select_actions` with `complete` and the walk's cache bound. `describe_entry_outcome` is
+  `describe_entry` with the reason. The text of `urn:kernel:catalog` and `urn:kernel:actions`
+  does not change: neither says yet that it is incomplete (ledger #4300).
+- **A failed description is not kept.** Both faces are uncacheable while a door's description
+  or a listing fails for a passing reason, so the door is back on the next read. An adapter
+  that still answers a stand-in from `describe()` must keep marking it `contract_volatile`.
+- **If you wrap a space or an endpoint:** forward `enumerate` beside `entries`, and
+  `describe_outcome` beside `describe`. A wrapper that does not still works, but hides the
+  inner failure. `assert_enumerate_forwarded` is the test for a space.
 
 ### Changed
 
+- **`Kernel::shared_actions` answers `None` for any partial walk** (ledger #4299): a member that
+  cannot enumerate beside one that can, or a door whose description could not be obtained.
+  Before, only a root that could not enumerate at all did, so the list could leave out an
+  action that shares.
 - **`urn:kernel:listener` refuses by its declared contract.** Its hand-written allow-list is
   gone; its actions opt in, so their contract IRIs change, and an unknown name is refused with the
   kernel's sentence (``Sink on urn:kernel:listener does not take `x`, so nothing was run. …``)

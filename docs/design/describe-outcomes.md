@@ -1,6 +1,6 @@
 # Per-entry describe outcomes and enumeration completeness
 
-**Status: design only (ledger #4353). Nothing in this note is implemented.** It follows
+**Accepted design (ledger #4353). Core implementation in ledger #4299.** It follows
 [`describe-timeouts.md`](describe-timeouts.md) (ledger #409), which recommended a classified
 unresolved catalog entry and a separate incomplete-manifold diagnostic. This note specifies
 the two signals that recommendation needs, and how they move through every space combinator
@@ -9,10 +9,23 @@ it, is the follow-up named "Specify diagnostic faces and disclosure" in that not
 references that item and does not design it. The code it describes is core main at
 `41d76f6`.
 
-## Evidence: what the walk does today
+## Implementation boundary and version
 
-`crates/ikigai-core/tests/describe_outcomes.rs` pins four gaps, each of them today's
-behavior. Every assertion is meant to flip when the matching follow-up lands:
+Ledger #4299 implements steps 1–3 below for the next additive 0.5.x release
+(target 0.5.20, after 0.5.19). Existing implementations compile without edits.
+Forwarding spaces must pass through `enumerate`, and endpoint wrappers must pass
+through `describe_outcome` to preserve a wrapped adapter's failures. The legacy
+`entries` and infallible `describe` methods remain available. The evidence below
+describes the baseline before those steps.
+
+These steps change aggregate expiry. They leave the rendered formats, disclosure
+policy, single-request Meta, and capability floor to their respective follow-ups.
+Adapters still need their in-flight contract until those paths are covered.
+
+## Evidence: the original walk
+
+Before ledger #4299, `crates/ikigai-core/tests/describe_outcomes.rs` pinned four gaps.
+The original test names and observations follow for comparison.
 
 - `an_opaque_member_vanishes_beside_an_enumerable_one`. `Fallback::entries` answers `None`
   only when no member enumerates. A member that cannot enumerate, beside one that can, is
@@ -76,7 +89,8 @@ pub enum EntryOutcome {
     /// The entry names a door, and its contract was not obtained in this walk.
     Unresolved(Unresolved),
     /// The walk established that this pattern offers nothing a caller can reach.
-    Absent(Absence),
+    /// The reason, and how long it stands: a peer's "not found" is bounded by the peer.
+    Absent(Absence, Persistence),
 }
 
 #[non_exhaustive]
@@ -102,7 +116,8 @@ pub enum UnresolvedReason {
 
 #[non_exhaustive]
 pub enum Absence {
-    /// The probe missed. Locally, nothing is bound. From a peer, the peer said "not found".
+    /// An exact name's probe missed. Locally, nothing is bound. From a peer, the peer said
+    /// "not found".
     Unbound,
     /// The probe hit a limiter's ⊥.
     Limited,
@@ -127,13 +142,20 @@ Classification of today's `None`s, so no case is dropped silently:
 | Today in `describe_entry` | Proposed outcome |
 |---|---|
 | not an IRI, not a template; a template with no variables | `Absent(Malformed)` |
-| probe misses | `Absent(Unbound)` |
+| an exact name's probe misses | `Absent(Unbound)` |
 | probe hits ⊥ | `Absent(Limited)` |
-| template expansion fails, or the grammar refuses the placeholder | `Unresolved(Unprobeable)` |
+| template expansion fails, or a listed template misses the probe name (its grammar refused the placeholder) | `Unresolved(Unprobeable)` |
 | template probe lands on another binding (identity guard) | `Unresolved(Unprobeable)` |
 | peer's `Meta` times out (today a stand-in `Description`) | `Unresolved(Timeout)` |
 | peer's `Meta` fails otherwise | `Unresolved(Failed(class))` |
-| peer's `Meta` answers not found | `Absent(Unbound)`, `Persistence::For(..)` |
+| peer's `Meta` answers not found, for an exact name | `Absent(Unbound)`, `Persistence::For(..)` |
+| peer's `Meta` answers not found, for a template's probe name | `Unresolved(Unprobeable)`, `Persistence::For(..)` |
+
+A grammar's refusal reaches the walk as an ordinary miss, so the walk decides by what was
+listed (Brian, 2026-12-31). An exact name is the name asked, and a miss settles it. A listed
+template that misses the probe name has almost always refused that one value, so the walk
+"could not tell" and is incomplete. A template that truly cannot be reached is marked the
+same way, which is the safe direction.
 
 An unprobeable template is classed *unresolved*, not absent. Today's rule, "better invisible
 than misdescribed", still holds: the row is never misdescribed. But the door is bound and
@@ -151,7 +173,7 @@ fn describe_outcome(&self) -> DescribeOutcome {
 ```
 
 `DescribeOutcome` is the endpoint-level half (`Described(Description)`,
-`Unresolved(Unresolved)`, `Absent(Absence)`). The walk adds the probe-level classification
+`Unresolved(Unresolved)`, `Absent(Absence, Persistence)`). The walk adds the probe-level classification
 from the table and the template variables. A mount adapter's forwarder overrides
 `describe_outcome`: when the peer times out it returns `Unresolved(Timeout)` instead of
 inventing a zero-verb `Description`. `describe_entry` keeps its signature as
@@ -226,7 +248,7 @@ can only answer `None`, which is indistinguishable from "does not enumerate", or
 | `Limit` | empty, complete (today `Some(vec![])`) | a probe on ⊥ is `Absent(Limited)`, not a gap |
 | `Fallback` | concatenation; gaps are the **union** of every member's | first hit wins, as in resolution |
 | `ChainView` | first-binding dedup as today; gaps are the union of consulted members' | first hit wins |
-| `Alias` | the inner's plus root rules; the inner's gaps kept | a root rule is described by its target, so the target's outcome |
+| `Alias` | the inner's plus root rules; the inner's gaps kept | a root rule is described by its target, so the target's outcome; a target that is absent, here or at its peer, leaves the rule its own contract and its row, for as long as that answer stands |
 | `DynamicSpace` | the current version's, gaps included | the current version's |
 | an overlay outside core | default from its `entries()`; **should forward `enumerate`** as it forwards `entries` and `topology` | **should forward `describe_outcome`** |
 
@@ -349,16 +371,17 @@ What changes in behavior:
 
 ## Tests
 
-- `crates/ikigai-core/tests/describe_outcomes.rs`, added with this note, pins the four gaps
-  above. Each test's doc comment names the gap it pins. The follow-up that closes a gap
-  flips the matching assertion in the same pull request.
+- `crates/ikigai-core/tests/describe_outcomes.rs` now tests the typed results for
+  all four original cases, forwarding through overlays and aliases, shadowing,
+  peer miss bounds, and recovery after a timeout. The chain view and a grammar
+  that refuses the probe have unit tests in `space.rs` and `select.rs`.
 - `crates/ikigai-core/tests/describe_timeout.rs` (from #409) stays as it is. Its stand-in
   is marked volatile, which is why its faces are not cached today.
 
-## Proposed follow-up items
+## Implementation sequence
 
-Each item is one reviewable pull request. They are in order, and the order matters. Items 1
-to 3 change no face's text. Item 3 changes only cache expiry and gives completeness to
+The first three steps ship together in ledger #4299. They introduce no new rendered
+diagnostic. Item 3 changes only cache expiry and gives completeness to
 callers. Items 4 to 6 change what readers see.
 
 1. **core: `Space::enumerate` and enumeration completeness.** Add `Enumeration` and `Gap`,

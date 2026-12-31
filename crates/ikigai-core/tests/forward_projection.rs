@@ -27,8 +27,8 @@ use futures::StreamExt;
 use ikigai_core::{
     ActionQuery, Alias, AliasTable, ArgRef, ArgSpec, AsyncFnEndpoint, Body, BodyIssue, ByteStream,
     Bytes, Capability, Description, DynamicSpace, Endpoint, EndpointSpace, Exact, Fallback,
-    FixedArgument, FnEndpoint, InputSource, Invocation, Iri, Kernel, MetaRenderer, Registry,
-    ReprType, Representation, Request, Result, Space, TopologyRule, Verb,
+    FixedArgument, FnEndpoint, InputSource, Invocation, Iri, Kernel, Limit, MetaRenderer, Registry,
+    ReprType, Representation, Request, Result, Space, SpaceEntry, TopologyRule, Verb,
 };
 
 const READ: &str = "urn:cap:example:sparql";
@@ -360,6 +360,18 @@ fn a_view_onto_nothing_is_described_as_the_forwarder_saying_so() {
     assert_eq!(nowhere.id, "alias-view");
     assert_eq!(nowhere.forward_target, Some(iri("urn:example:missing")));
     assert_eq!(nowhere.forward_verb, None);
+    let catalog = block_on(kernel.issue(
+        Request::new(Verb::Source, iri("urn:kernel:catalog")),
+        &Capability::root(),
+    ))
+    .unwrap();
+    let body = String::from_utf8(catalog.bytes).unwrap();
+    assert!(body.contains("<urn:ikigai:endpoint:alias-view>"), "{body}");
+    let actions = kernel.select_actions(&ActionQuery::default());
+    assert!(
+        actions.iter().any(|m| m.endpoint == "urn:example:nowhere"),
+        "{actions:?}"
+    );
     assert!(
         nowhere
             .summary
@@ -495,6 +507,54 @@ fn forwarder_reports_the_target_source_history_contract() {
     assert!(!meta(&k, "urn:example:shout").action_specs()[0].append_only);
 }
 
+#[test]
+fn absent_and_limited_targets_keep_view_and_named_request_on_both_faces() {
+    let aliases = Alias::new(
+        Arc::new(
+            AliasTable::new()
+                .exact_at_root("urn:test:view", "urn:test:missing")
+                .with_rule(
+                    TopologyRule::named_request("urn:test:named", "urn:limited:target")
+                        .verb(Verb::Source),
+                )
+                .unwrap(),
+        ),
+        Arc::new(Limit::new("urn:limited:")),
+    );
+    let kernel = Kernel::with_meta_renderer(Arc::new(aliases), Arc::new(Renderer));
+    for name in ["urn:test:view", "urn:test:named"] {
+        let description = meta(&kernel, name);
+        assert!(
+            description.summary.contains("resolves to nothing"),
+            "{description:?}"
+        );
+        let actions = block_on(kernel.issue(
+            Request::new(Verb::Source, iri("urn:kernel:actions")),
+            &Capability::root(),
+        ))
+        .unwrap();
+        let actions = String::from_utf8(actions.bytes).unwrap();
+        assert!(actions.contains(name), "{actions}");
+    }
+    let catalog = block_on(kernel.issue(
+        Request::new(Verb::Source, iri("urn:kernel:catalog")),
+        &Capability::root(),
+    ))
+    .unwrap();
+    let catalog = String::from_utf8(catalog.bytes).unwrap();
+    assert!(
+        catalog.contains("<urn:ikigai:endpoint:alias-view>"),
+        "{catalog}"
+    );
+    assert_eq!(
+        catalog
+            .matches("<urn:ikigai:endpoint:alias-view> a ")
+            .count(),
+        2,
+        "{catalog}"
+    );
+}
+
 /// A named request over a target shared by scope set (ledger #5016): the forwarder is
 /// keyed per capability, so its projected description drops the level, while reads
 /// through it under two principals with equal scopes still evaluate the target once.
@@ -583,4 +643,80 @@ fn a_named_request_over_a_shared_target_omits_sharing_and_still_shares_the_targe
         2,
         "the target evaluated once per chain"
     );
+}
+
+/// A chain of views longer than the kernel follows, and a cycle of two: each name is
+/// still bound, so each keeps a row on both faces, described as [`Kernel::describe`] does.
+#[test]
+fn a_chain_past_the_forward_bound_and_a_cycle_keep_their_rows_on_both_faces() {
+    // Ten views in a row onto one door, and two that forward to each other. One overlay
+    // each: a single table composes its own rules, and refuses a chain past its own bound.
+    let mut views: Vec<(String, String)> = (0..9)
+        .map(|hop| {
+            (
+                format!("urn:test:hop:{hop}"),
+                format!("urn:test:hop:{}", hop + 1),
+            )
+        })
+        .collect();
+    views.push(("urn:test:hop:9".into(), "urn:example:shout".into()));
+    views.push(("urn:test:ring:a".into(), "urn:test:ring:b".into()));
+    views.push(("urn:test:ring:b".into(), "urn:test:ring:a".into()));
+    let door = EndpointSpace::new().bind(
+        Exact::new("urn:example:shout"),
+        FnEndpoint::new("shout", |_| {
+            Ok(Representation::new(ReprType::new("text/plain"), Vec::new()))
+        })
+        .with_description(
+            Description::new("shout")
+                .summary("The door at the end.")
+                .verb(Verb::Source),
+        ),
+    );
+    let root = views
+        .iter()
+        .fold(Arc::new(door) as Arc<dyn Space>, |inner, (from, to)| {
+            let table = AliasTable::new().exact_at_root(from.as_str(), to.as_str());
+            Arc::new(Alias::new(Arc::new(table), inner))
+        });
+    let kernel = Kernel::with_meta_renderer(Arc::clone(&root), Arc::new(Renderer));
+    let read = |name: &str| {
+        let answer =
+            block_on(kernel.issue(Request::new(Verb::Source, iri(name)), &Capability::root()))
+                .unwrap();
+        String::from_utf8(answer.bytes).unwrap()
+    };
+    let (actions, catalog) = (read("urn:kernel:actions"), read("urn:kernel:catalog"));
+
+    for (name, _) in &views {
+        assert_eq!(meta(&kernel, name).id, *name);
+        let described = kernel.describe(&iri(name)).unwrap();
+        // Eight forwards reach the door from the third view on; the first two views and
+        // the cycle stop at a forwarder that speaks for itself, and says so.
+        let reaches = described.summary.contains("The door at the end.");
+        assert_eq!(
+            reaches,
+            !["urn:test:hop:0", "urn:test:hop:1"].contains(&name.as_str())
+                && !name.contains("ring"),
+            "{name}: {}",
+            described.summary
+        );
+        assert_eq!(
+            described.summary.contains("resolves to nothing here"),
+            !reaches,
+            "{name}: {}",
+            described.summary
+        );
+        let listed = ikigai_core::describe_entry(&*root, &SpaceEntry::new(name, "alias-view"));
+        assert_eq!(listed.map(|row| row.description), Some(described), "{name}");
+        assert!(
+            actions.lines().any(|line| line == name.as_str()),
+            "{name}: {actions}"
+        );
+        assert!(
+            catalog.contains(&format!("<urn:ikigai:endpoint:{name}>")),
+            "{name}: {catalog}"
+        );
+    }
+    assert!(kernel.select_actions_walk(&ActionQuery::default()).complete);
 }
