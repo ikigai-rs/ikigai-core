@@ -569,6 +569,18 @@ pub(crate) struct Walk {
     pub caching: ContractCaching,
 }
 
+impl Walk {
+    /// Whether a name missing from the rows is a name that is not there: every space
+    /// listed all its doors, and no listed door's contract is unknown.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.gaps.is_empty()
+            && !self
+                .rows
+                .iter()
+                .any(|(_, outcome)| matches!(outcome, EntryOutcome::Unresolved(_)))
+    }
+}
+
 pub(crate) fn walk(root: &dyn Space) -> Walk {
     let listing = root.enumerate();
     let mut caching = ContractCaching::UntilRebind;
@@ -835,19 +847,14 @@ pub struct ActionWalk {
 /// Select actions and report whether the walk had enough evidence to establish absence.
 pub fn select_actions_walk(root: &dyn Space, query: &ActionQuery) -> ActionWalk {
     let walk = walk(root);
-    let mut complete = walk.gaps.is_empty();
+    let complete = walk.is_complete();
     // Each match beside whether it was offered only because it needs nothing, which
     // ranks it last: it says nothing about the present entities.
     let mut matches: Vec<(bool, ActionMatch)> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for (entry, outcome) in walk.rows {
-        let described = match outcome {
-            EntryOutcome::Described(d) => d,
-            EntryOutcome::Absent(..) => continue,
-            EntryOutcome::Unresolved(_) => {
-                complete = false;
-                continue;
-            }
+        let Some(described) = outcome.described() else {
+            continue;
         };
         let description = described.description;
         if query.fitted_only && query.present.is_empty() {

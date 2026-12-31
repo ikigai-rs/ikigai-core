@@ -3510,17 +3510,17 @@ impl Kernel {
     /// `Source`) and one whose own `requires` names a scope under `urn:cap:principal:`,
     /// whose floor no principal-free capability can pass.
     ///
-    /// `None` when the root space cannot enumerate its bindings, as [`entries`](Self::entries)
-    /// answers: a partial list would read as "nothing else declares", which this kernel
-    /// cannot say.
+    /// `None` when the walk is partial: the root space, or any member of it, cannot
+    /// enumerate its bindings, or the contract of a listed door could not be obtained. A
+    /// partial list would read as "nothing else declares", which this kernel cannot say.
     pub fn shared_actions(&self) -> Option<Vec<(String, String, Verb, crate::Sharing)>> {
-        // The root decides, as `entries` does: the composed space below adds the kernel's
-        // own operations and could answer a list for a root that cannot.
-        self.root.entries()?;
-        let space = self.described();
+        let walk = crate::select::walk(&self.described());
+        if !walk.is_complete() {
+            return None;
+        }
         let mut found = Vec::new();
-        for entry in space.entries()? {
-            let Some(described) = crate::select::describe_entry(&space, &entry) else {
+        for (entry, outcome) in walk.rows {
+            let Some(described) = outcome.described() else {
                 continue;
             };
             for spec in described.description.action_specs() {

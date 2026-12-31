@@ -507,6 +507,47 @@ fn the_list_of_shared_actions_is_none_when_the_root_cannot_enumerate() {
     );
 }
 
+/// A partial walk answers no list: a member that cannot enumerate beside one that can, or
+/// a door whose contract could not be had, may be the one that shares.
+#[test]
+fn the_list_of_shared_actions_is_none_when_the_walk_is_partial() {
+    use ikigai_core::{DescribeOutcome, Fallback, Space, Unresolved, UnresolvedReason};
+
+    struct Slow;
+    #[async_trait::async_trait]
+    impl ikigai_core::Endpoint for Slow {
+        async fn invoke(
+            &self,
+            _: &ikigai_core::Invocation<'_>,
+        ) -> ikigai_core::Result<Representation> {
+            Ok(text("slow"))
+        }
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn describe_outcome(&self) -> DescribeOutcome {
+            DescribeOutcome::Unresolved(Unresolved::new(UnresolvedReason::Timeout))
+        }
+    }
+
+    let beside = |other: Arc<dyn Space>| {
+        let shared = FnEndpoint::new("shared", |_| Ok(text("shared"))).with_description(
+            Description::new("shared")
+                .verb(Verb::Source)
+                .action(ActionSpec::new(Verb::Source).shared_by_scope_set()),
+        );
+        let listed = EndpointSpace::new().bind(Exact::new("urn:t:shared"), shared);
+        Kernel::new(Arc::new(Fallback::new(vec![Arc::new(listed), other]))).shared_actions()
+    };
+    assert_eq!(
+        beside(Arc::new(EndpointSpace::new())).map(|l| l.len()),
+        Some(1)
+    );
+    assert_eq!(beside(Arc::new(Opaque)), None);
+    let slow = EndpointSpace::new().bind(Exact::new("urn:t:slow"), Slow);
+    assert_eq!(beside(Arc::new(slow)), None);
+}
+
 #[test]
 fn a_declared_level_changes_the_contract_iri_and_is_said_in_the_json_description() {
     let plain = ActionSpec::new(Verb::Source).requires(READ_A);
