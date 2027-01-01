@@ -764,6 +764,13 @@ pub fn to_turtle(description: &Description) -> String {
                 "ik:resendWindow \"PT{secs}S\"^^<http://www.w3.org/2001/XMLSchema#duration>"
             ));
         }
+        // Monotone facts and coordination (ledger #4211): a node per declaration under the
+        // contract IRI, the same pairs `urn:kernel:actions` says on the match row. Nothing when
+        // undeclared.
+        let (pairs, nodes) =
+            ikigai_core::consistency::turtle(&action_iri, &action.monotone, &action.coordination);
+        preds.extend(pairs);
+        extra_nodes.extend(nodes);
         for input in &action.inputs {
             let name = name_fragment(&input.name);
             let node_iri = format!("{action_iri}:input:{name}");

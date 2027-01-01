@@ -774,6 +774,119 @@ fn resend_vectors_pin_the_tail_and_the_action_triples() {
     );
 }
 
+/// Ledger #4211: monotone facts and coordination. A declared action is v2 and fed LAST, as
+/// the byte `11` and its fact sets, then `12` and its decisions with their authorities;
+/// an absent declaration (or an empty array) feeds nothing, so a contract that declares
+/// neither keeps its digest. The `core/consistency` door pins the triples: one named node
+/// per declaration on the action node, and nothing on the read.
+#[test]
+fn consistency_vectors_pin_the_tail_and_the_action_triples() {
+    let doc: Value = serde_json::from_str(&compute()).unwrap();
+    let contract = |name: &str| -> &str {
+        doc["contracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("no contract case {name}"))["contract"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(
+        contract("consistency/undeclared"),
+        contract("consistency/empty-is-undeclared (same digest as consistency/undeclared)")
+    );
+    // An undeclared contract is still the v1 form: nothing here moved it.
+    let undeclared: ActionSpec = serde_json::from_value(
+        doc["contracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "consistency/undeclared")
+            .unwrap()["action"]
+            .clone(),
+    )
+    .unwrap();
+    assert!(undeclared.monotone.is_empty() && undeclared.coordination.is_empty());
+    let distinct = [
+        "consistency/undeclared",
+        "consistency/coordinated",
+        "consistency/coordinated-by-another-authority",
+        "consistency/coordinated-for-a-part",
+        "consistency/monotone",
+        "consistency/monotone-and-coordinated",
+    ]
+    .map(contract);
+    assert_eq!(
+        distinct.iter().collect::<BTreeSet<_>>().len(),
+        distinct.len()
+    );
+
+    let door = doc["doors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "core/consistency")
+        .expect("the consistency door");
+    let of = |verb: &str| -> String {
+        door["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["verb"] == verb)
+            .unwrap_or_else(|| panic!("no {verb} action"))["contract"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let triples = door_triples(&doc, "core/consistency");
+    let subjects = |local: &str| -> Vec<String> {
+        let predicate = format!("{}{local}", ikigai_vocab::NS);
+        triples
+            .iter()
+            .filter(|t| t.predicate.as_str() == predicate)
+            .map(|t| t.subject.to_string())
+            .collect()
+    };
+    let objects = |local: &str| -> BTreeSet<Kind> {
+        let predicate = format!("{}{local}", ikigai_vocab::NS);
+        triples
+            .iter()
+            .filter(|t| t.predicate.as_str() == predicate)
+            .map(|t| kind(&t.object))
+            .collect()
+    };
+    let (sink, delete) = (of("Sink"), of("Delete"));
+    assert_eq!(subjects("monotone"), [format!("<{sink}>")]);
+    let mut coordinated = subjects("coordination");
+    coordinated.sort();
+    let mut want = vec![format!("<{sink}>"), format!("<{delete}>")];
+    want.sort();
+    assert_eq!(coordinated, want);
+    assert_eq!(
+        objects("factSet"),
+        BTreeSet::from([Kind::Literal("source-event-ids".into())])
+    );
+    assert_eq!(
+        objects("coordinationDecision"),
+        BTreeSet::from([
+            Kind::Literal("claim-epoch".into()),
+            Kind::Literal("tuple-attempt".into())
+        ])
+    );
+    assert_eq!(
+        objects("coordinationAuthority"),
+        BTreeSet::from([
+            Kind::Iri(format!("{}StoreTransaction", ikigai_vocab::NS)),
+            Kind::Iri(format!("{}LayerHost", ikigai_vocab::NS))
+        ])
+    );
+    assert_eq!(
+        objects("effectPart"),
+        BTreeSet::from([Kind::Literal("take".into())])
+    );
+}
+
 /// Regenerate `contract_vectors.json`./// Regenerate `contract_vectors.json`. Ignored so a normal run only CHECKS; run it with
 /// `-- --ignored` after editing the cases.
 #[test]

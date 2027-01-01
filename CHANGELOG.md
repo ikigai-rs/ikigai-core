@@ -4,6 +4,27 @@
 
 ### Added
 
+- **Monotone-facts and coordination declarations on an action** (ledger #4211,
+  `docs/design/action-consistency.md`). `ActionSpec::monotone` names a registered fact set
+  the action keeps monotone, and `ActionSpec::coordination` names a registered decision and
+  the authority that serializes it (`store-transaction`, `layer-host` or
+  `endpoint-instance`). Either may cover a named part of the effect only. Both are optional,
+  and no declaration means no promise. They round-trip through the JSON contract
+  (`"monotone"`, `"coordination"`), the Turtle Meta face (new terms `ik:monotone`,
+  `ik:MonotoneFacts`, `ik:factSet`, `ik:coordination`, `ik:CoordinationPoint`,
+  `ik:coordinationDecision`, `ik:coordinationAuthority`, `ik:effectPart`,
+  `ik:CoordinationAuthority`, `ik:StoreTransaction`, `ik:LayerHost`, `ik:EndpointInstance`)
+  and the `ik:ActionMatch` rows of `urn:kernel:actions`, under its existing capability filter
+  (`ActionWalk::consistency`). No live lock or holder is disclosed. The new
+  `ikigai_core::consistency` module holds the registry (`FACT_SETS`: `source-event-ids`;
+  `DECISIONS`: `claim-epoch`, `tuple-attempt`) and says how a module registers an
+  identifier. `Description::validate` refuses an unregistered or duplicate identifier, a
+  blank part, and a declaration on a read. A declaration enters the contract digest as a
+  fresh tail (bytes `11` and `12`), so an action that declares neither keeps its IRI:
+  `contract_vectors.json` gains seven contract cases and one door, and no existing line
+  changes. The four faces that mirror the contract digest must copy the new vectors. The
+  vocabulary change needs a vocab publish and an `/ns` redeploy.
+
 - Shared handler capability vectors computed through the kernel pin the caller view and
   reference path ACL for the Python and TypeScript faces (ledger #4393).
 

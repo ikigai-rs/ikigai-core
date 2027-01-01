@@ -52,6 +52,13 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   `` validate: `<action>` is ambiguous: doors with id `<id>` run under different scopes; name
   one by its match IRI: <match IRIs> `` (for a contract IRI, "doors that carry this contract"):
   one sentence that says what to do next and lists every choice as plain text.
+- **Consistency declaration refusals** (ledger #4211): `Description::validate` answers
+  ``invalid argument `monotone` `` or `` `coordination` `` with one sentence naming the
+  endpoint and the identifier, control characters escaped, and the next step: that the fact
+  set or decision is not registered (pointing at `ikigai_core::consistency::FACT_SETS` or
+  `DECISIONS`), that it is declared twice, that a part is blank, or that a read makes no
+  transition. The `urn:kernel:actions` Turtle rows and the vocabulary's prose for the new
+  `ik:` terms say the same declarations as data and words.
 - **Listener refusals**: `src/listener.rs` names values that must be inline, nonblank bodies, unsupported faces, and the bounds on listener requests. When a
   run deadline ends a waiting drain, the message is `timeout: the listener run's deadline passed`;
   an ordinary elapsed wait with no cuts answers `cuts 0` instead.
@@ -180,3 +187,4 @@ technology, if you are comfortable sharing them. Anything security-sensitive goe
 | 2026-12-31 | Document when an endpoint can cache a count or size refusal (ledger #5677). Runtime error text is unchanged. Documentation comprehension and assistive technology checks remain blocked. |
 | 2026-12-31 | List the chain as text, and the `+` that marks a corridor that crosses a mount in the trace's scope note and in `explain` (ledger #5659). |
 | 2027-01-01 | List the narrowed space: its refusal is the floor's sentence, `explain`'s kind word `narrow`, and the `ik:Narrow` and `ik:narrowsTo` prose (ledger #5674). Second round: the `validate` ambiguity sentence for doors that narrow differently, and the corrected `ik:Narrow` comment for an empty list. Third round: no new text; the chain line is stated not to name a level's narrowing. |
+| 2027-01-01 | List the refusals for monotone-facts and coordination declarations, and the prose of their `ik:` terms (ledger #4211). No existing text changes. |

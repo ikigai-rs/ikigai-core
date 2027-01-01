@@ -9815,7 +9815,10 @@ impl Kernel {
                 };
                 // Kept no longer than the tightest contract the walk read (ledger #1579).
                 let crate::ActionWalk {
-                    matches, caching, ..
+                    matches,
+                    caching,
+                    consistency,
+                    ..
                 } = self.select_actions_walk(&query);
                 let expiry = caching.expiry_at(self.now_stamp());
                 if turtle {
@@ -9832,6 +9835,9 @@ impl Kernel {
                     // The input nodes a caller's missing scopes are said on (ledger #4814),
                     // once each: matches that share a contract share its input nodes.
                     let mut lacks: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                    // The declaration nodes (ledger #4211), once each: matches that share a
+                    // contract share them.
+                    let mut declaration_nodes: BTreeSet<String> = BTreeSet::new();
                     for m in &matches {
                         let named = if Iri::parse(&m.endpoint).is_ok() {
                             format!("ik:endpoint <{}>", m.endpoint)
@@ -9899,7 +9905,25 @@ impl Kernel {
                                 body.push_str(" ;\n    ik:resendSafe false");
                             }
                         }
+                        // Monotone facts and coordination (ledger #4211), as the catalog's
+                        // contract node says them: which decision, never who holds it now.
+                        // Only an offered match has an entry, so the capability filter
+                        // that hides the row hides these too.
+                        if let Some(declared) = consistency.get(&m.action) {
+                            let (pairs, nodes) = crate::consistency::turtle(
+                                &m.action,
+                                &declared.monotone,
+                                &declared.coordination,
+                            );
+                            for pair in pairs {
+                                body.push_str(&format!(" ;\n    {pair}"));
+                            }
+                            declaration_nodes.extend(nodes);
+                        }
                         body.push_str(" .\n");
+                    }
+                    for node in &declaration_nodes {
+                        body.push_str(&format!("\n{node}\n"));
                     }
                     for (node, scopes) in &lacks {
                         body.push_str(&format!("\n<{}>", crate::escape_iri_fragment(node)));
