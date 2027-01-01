@@ -35,6 +35,12 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   face. The line names the arguments and says, in words, whether the kernel would refuse, note
   or ignore them, or why it does not check them. A control character in a name is shown escaped
   on that line.
+- **The chain as text** (the `Display` of `Scope`, `src/space.rs`): the trace's `scope` note
+  (`SCOPE_NOTE`) and the `chain` line of `urn:kernel:explain` print the chain in the order it is
+  consulted, space-separated, ending in the word `root` or `severed`. A corridor marked as
+  crossing a mount (ledger #5659) is prefixed with `+` (`+urn:ctx:tenant:7 root`), so a
+  marked chain and an unmarked one, two cache keys, never print alike. The mark is a plain
+  character, not color, and an unmarked chain prints as before.
 - **Listener refusals**: `src/listener.rs` names values that must be inline, nonblank bodies, unsupported faces, and the bounds on listener requests. When a
   run deadline ends a waiting drain, the message is `timeout: the listener run's deadline passed`;
   an ordinary elapsed wait with no cuts answers `cuts 0` instead.
@@ -160,3 +166,4 @@ technology, if you are comfortable sharing them. Anything security-sensitive goe
 | 2026-10-31 | First version. |
 | 2026-11-12 | Record checks as Pass, Fail or Blocked with scope and evidence; rerun text tests and anchor checks on main, inspect SVG structure, and correct the PDF title limitation. |
 | 2026-11-28 | List the practice text face of `ikigai_vocab::practices` and record its test (ledger #4562). |
+| 2026-12-31 | List the chain as text, and the `+` that marks a corridor that crosses a mount in the trace's scope note and in `explain` (ledger #5659). |

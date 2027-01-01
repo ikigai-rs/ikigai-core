@@ -13,7 +13,12 @@
   corridor bound the name, so `Kernel::cut(name)` drops it; such an answer is keyed by the chain
   and never takes the leaf key. Marking is part of the chain's fingerprint only when a corridor
   is marked: a chain with none keeps its cache key byte for byte (pinned in
-  `tests/crossing_contexts.rs`).
+  `tests/crossing_contexts.rs`). A `Meta` (rendered or transrepted) and the four kernel
+  operations whose subject is the chain (`topology`, `explain`, `validate`, `clock`) hang from
+  the marked corridors' threads too, so a redefinition under the same name is never answered
+  from the old one. The consulted-prefix shadow hashes the marked names, as it hashes the
+  pinned instant. The chain's text (the trace's `scope` note and `explain`'s `chain` line)
+  prefixes a marked corridor with `+`; an unmarked chain prints as before.
 - **An action can refuse arguments it does not declare** (ledger #5328, step 1 of
   `docs/design/undeclared-arguments.md`). `ActionSpec::refuses_undeclared()` (JSON
   `"undeclared": "refused"`, omitted when not set; `ik:refusesUndeclared true` on the contract

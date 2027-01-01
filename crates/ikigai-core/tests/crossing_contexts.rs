@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use futures::executor::block_on;
 use ikigai_core::{
-    AsyncFnEndpoint, Capability, EndpointSpace, Exact, FixedClock, FnEndpoint, Invocation, Iri,
-    Kernel, ReprType, Representation, Request, Scope, Verb,
+    ArgRef, ArgSpec, AsyncFnEndpoint, Capability, Description, EndpointSpace, Error, Exact,
+    FixedClock, FnEndpoint, Invocation, Iri, Kernel, MetaRenderer, ReprType, Representation,
+    Request, Scope, TraceEvent, Tracer, Verb, SCOPE_NOTE,
 };
 
 fn iri(s: &str) -> Iri {
@@ -33,6 +34,21 @@ fn corridor(label: &'static str) -> Arc<EndpointSpace> {
         Exact::new("urn:ctx:door"),
         FnEndpoint::new("ctx-door", move |_: &Invocation<'_>| {
             Ok(text(label.as_bytes()))
+        }),
+    ))
+}
+
+/// A space whose `urn:probe` answers the crossing names it sees, one per line.
+fn probe_space() -> Arc<EndpointSpace> {
+    Arc::new(EndpointSpace::new().bind(
+        Exact::new("urn:probe"),
+        FnEndpoint::new("probe", |inv: &Invocation<'_>| {
+            let names: Vec<String> = inv
+                .crossing_contexts()
+                .iter()
+                .map(|name| name.as_str().to_owned())
+                .collect();
+            Ok(text(names.join("\n").as_bytes()))
         }),
     ))
 }
@@ -267,4 +283,364 @@ const PINNED_CONFINED: u64 = 0xf58b076c5e42c6be;
 fn a_self_named_space_marked_under_another_name_is_refused() {
     let space = Arc::new(EndpointSpace::new().named(iri("urn:ctx:own")));
     let _ = Scope::empty().with_crossing(iri("urn:ctx:other"), space);
+}
+
+// ── Second round (ledger #5659): Meta and the chain's kernel operations ─────────────────
+
+/// Renders a description as its id, in Turtle only when `turtle_only` (so any other type is
+/// transrepted).
+struct IdRenderer {
+    turtle_only: bool,
+}
+
+impl MetaRenderer for IdRenderer {
+    fn render(
+        &self,
+        description: &Description,
+        target: &ReprType,
+    ) -> ikigai_core::Result<Representation> {
+        if self.turtle_only && target.media_type != "text/turtle" {
+            return Err(Error::Endpoint("only Turtle is rendered directly".into()));
+        }
+        Ok(Representation::new(
+            target.clone(),
+            description.id.as_bytes().to_vec(),
+        ))
+    }
+}
+
+/// A `text/turtle → text/plain` transreptor that wraps what it is given.
+fn to_plain() -> FnEndpoint {
+    FnEndpoint::new("to-plain", |inv: &Invocation<'_>| {
+        let content = inv.inline_str("content").unwrap_or("");
+        Ok(Representation::new(
+            ReprType::new("text/plain"),
+            format!("plain({content})").into_bytes(),
+        )
+        .cacheable())
+    })
+    .with_description(
+        Description::new("to-plain")
+            .verb(Verb::Source)
+            .input(ArgSpec::new("content"))
+            .input(ArgSpec::new("as"))
+            .transreptor(["text/turtle"], ["text/plain"]),
+    )
+}
+
+/// One DEFINITION of the context `urn:ctx:tenant:7`: `urn:ctx:door` described as `id`, taking
+/// the input `input`.
+fn definition(id: &'static str, input: &'static str) -> Scope {
+    let door = FnEndpoint::new(id, move |_: &Invocation<'_>| Ok(text(id.as_bytes())))
+        .with_description(
+            Description::new(id)
+                .verb(Verb::Source)
+                .input(ArgSpec::new(input)),
+        );
+    Scope::empty().with_crossing(
+        iri("urn:ctx:tenant:7"),
+        Arc::new(EndpointSpace::new().bind(Exact::new("urn:ctx:door"), door)),
+    )
+}
+
+/// A kernel with a Meta renderer, a transreptor and a composite that reads `urn:ctx:door`'s
+/// Meta.
+fn meta_kernel(turtle_only: bool) -> Kernel {
+    Kernel::with_meta_renderer(
+        Arc::new(
+            EndpointSpace::new()
+                .bind(Exact::new("urn:to-plain"), to_plain())
+                .bind(
+                    Exact::new("urn:composite"),
+                    AsyncFnEndpoint::new("composite", |inv| {
+                        Box::pin(async move {
+                            let meta = inv
+                                .issue(Request::new(Verb::Meta, iri("urn:ctx:door")))
+                                .await?;
+                            Ok(text(&meta.bytes))
+                        })
+                    }),
+                ),
+        ),
+        Arc::new(IdRenderer { turtle_only }),
+    )
+}
+
+/// The redefinition the review reproduced: read through the context, cut its name, inject
+/// another definition under the same name. Every answer computed in the chain is the new
+/// definition's.
+#[test]
+fn meta_answers_the_new_definition_rendered_transrepted_and_through_a_composite() {
+    let cap = Capability::root();
+    let cases: [(&str, bool, Request); 3] = [
+        (
+            "rendered",
+            false,
+            Request::new(Verb::Meta, iri("urn:ctx:door")),
+        ),
+        (
+            "transrepted",
+            true,
+            Request::new(Verb::Meta, iri("urn:ctx:door"))
+                .with_arg("as", ArgRef::Inline(b"text/plain".to_vec())),
+        ),
+        ("composite", false, source("urn:composite")),
+    ];
+    for (label, turtle_only, request) in cases {
+        let kernel = meta_kernel(turtle_only);
+        let old = definition("old", "x");
+        let first = body(&kernel, request.clone(), old.clone());
+        assert!(first.contains("old"), "{label}: {first}");
+        assert!(kernel.is_cached_in(&request, &cap, &old), "{label}");
+
+        kernel.cut("urn:ctx:tenant:7");
+        assert!(!kernel.is_cached_in(&request, &cap, &old), "{label}");
+        let new = definition("new", "x");
+        let second = body(&kernel, request.clone(), new);
+        assert!(second.contains("new"), "{label}: {second}");
+        assert!(!second.contains("old"), "{label}: {second}");
+    }
+}
+
+/// The four kernel operations whose subject is the chain hang from the marked context's
+/// thread; `validate` answers the new definition.
+#[test]
+fn the_chains_kernel_operations_are_cut_when_the_definition_is() {
+    let cap = Capability::root();
+    let kernel = Kernel::new(Arc::new(EndpointSpace::new()));
+    let validate = || {
+        source("urn:kernel:validate")
+            .with_arg("endpoint", ArgRef::Inline(b"urn:ctx:door".to_vec()))
+            .with_arg("verb", ArgRef::Inline(b"source".to_vec()))
+            .with_arg("args", ArgRef::Inline(b"x=1".to_vec()))
+    };
+    let explain = || {
+        source("urn:kernel:explain").with_arg("target", ArgRef::Inline(b"urn:ctx:door".to_vec()))
+    };
+    let pinned = |scope: Scope| {
+        scope.with_named_at(
+            iri("urn:ctx:time:then"),
+            Arc::new(EndpointSpace::new()),
+            Arc::new(FixedClock::at(1_000)),
+        )
+    };
+    let cases: [(&str, Request); 4] = [
+        ("validate", validate()),
+        ("explain", explain()),
+        ("topology", source("urn:kernel:topology")),
+        ("clock", source("urn:kernel:clock")),
+    ];
+    for (label, request) in cases {
+        let old = pinned(definition("old", "x"));
+        let first = body(&kernel, request.clone(), old.clone());
+        assert!(
+            kernel.is_cached_in(&request, &cap, &old),
+            "{label}: {first}"
+        );
+        // Another context's definition changes: the answer stays.
+        kernel.cut("urn:ctx:tenant:8");
+        assert!(kernel.is_cached_in(&request, &cap, &old), "{label}");
+        kernel.cut("urn:ctx:tenant:7");
+        assert!(!kernel.is_cached_in(&request, &cap, &old), "{label}");
+        if label == "validate" {
+            assert!(first.contains("sh:conforms true"), "{first}");
+            // The new definition takes `y`, required: `x=1` no longer conforms, as a fresh
+            // kernel says.
+            let new = pinned(definition("new", "y"));
+            let second = body(&kernel, request.clone(), new.clone());
+            let fresh = body(
+                &Kernel::new(Arc::new(EndpointSpace::new())),
+                request.clone(),
+                new,
+            );
+            assert!(fresh.contains("sh:conforms false"), "{fresh}");
+            assert_eq!(second, fresh);
+        }
+    }
+}
+
+// ── Second round: the consulted-prefix shadow ────────────────────────────────────────
+
+/// Two chains that differ only in an outer marked corridor give two answers: the shadow
+/// never counts them as shareable.
+#[test]
+fn the_prefix_shadow_never_shares_across_different_marked_names() {
+    let kernel = probe_kernel(Arc::new(AtomicU32::new(0))).with_prefix_shadow(true);
+    // The probe answers from the INNER corridor, consulted first: the consulted prefix is that
+    // corridor alone, which both chains share, and the marked names are all that differ.
+    let inner = Scope::empty().with_named(iri("urn:ctx:inner"), probe_space());
+    let a = Scope::empty()
+        .with_crossing(iri("urn:ctx:tenant:7"), corridor("a"))
+        .stack(&inner);
+    let b = Scope::empty()
+        .with_crossing(iri("urn:ctx:tenant:8"), corridor("b"))
+        .stack(&inner);
+    assert_eq!(body(&kernel, source("urn:probe"), a), "urn:ctx:tenant:7");
+    assert_eq!(body(&kernel, source("urn:probe"), b), "urn:ctx:tenant:8");
+    let counts = kernel.prefix_shadow_counts().unwrap();
+    assert_eq!(counts.kept, 2, "{counts:?}");
+    assert_eq!(counts.shared, 0, "{counts:?}");
+}
+
+// ── Second round: five mutations the first round's tests let pass ──────────────────────
+
+/// With the leaf key on, an endpoint that answers its names is served, under each chain, the
+/// names of that chain: never another chain's, however many rounds.
+#[test]
+fn with_the_leaf_key_each_chain_is_served_its_own_names() {
+    let kernel = probe_kernel(Arc::new(AtomicU32::new(0))).with_leaf_key(true);
+    let chains = [
+        ("", Scope::empty()),
+        (
+            "",
+            Scope::empty().with_named(iri("urn:ctx:unmarked"), corridor("u")),
+        ),
+        (
+            "urn:ctx:tenant:7",
+            Scope::empty().with_crossing(iri("urn:ctx:tenant:7"), corridor("a")),
+        ),
+        (
+            "urn:ctx:tenant:8",
+            Scope::empty().with_crossing(iri("urn:ctx:tenant:8"), corridor("b")),
+        ),
+    ];
+    for round in 0..3 {
+        for (expected, scope) in &chains {
+            assert_eq!(
+                body(&kernel, source("urn:probe"), scope.clone()),
+                *expected,
+                "round {round}, chain {scope}"
+            );
+        }
+    }
+}
+
+/// The mark's position is part of the identity, not only that there is one.
+#[test]
+fn which_corridor_is_marked_is_part_of_the_key() {
+    let kernel = probe_kernel(Arc::new(AtomicU32::new(0)));
+    let first = Scope::empty()
+        .with_crossing(iri("urn:ctx:a"), corridor("a"))
+        .with_named(iri("urn:ctx:b"), corridor("b"));
+    let second = Scope::empty()
+        .with_named(iri("urn:ctx:a"), corridor("a"))
+        .with_crossing(iri("urn:ctx:b"), corridor("b"));
+    assert_ne!(first.fingerprint(), second.fingerprint());
+    assert_eq!(body(&kernel, source("urn:probe"), first), "urn:ctx:a");
+    assert_eq!(body(&kernel, source("urn:probe"), second), "urn:ctx:b");
+    assert_eq!(kernel.cache_len(), 2);
+}
+
+/// Stacking an inner chain that carries a confinement onto an outer chain that has none
+/// puts the confined corridor BEHIND the outer chain's: each mark stays on its own name.
+#[test]
+fn stacking_past_a_confined_inner_chain_keeps_the_marks_on_their_names() {
+    let kernel = probe_kernel(Arc::new(AtomicU32::new(0)));
+    let outer = Scope::empty()
+        .with_named(iri("urn:ctx:plain:outer"), corridor("po"))
+        .with_crossing(iri("urn:ctx:tenant:7"), corridor("t"));
+    let inner = Scope::empty()
+        .with_named(iri("urn:ctx:plain:inner"), corridor("pi"))
+        .confined(iri("urn:ctx:probe"), probe_space())
+        .with_named(iri("urn:ctx:plain:after"), corridor("pa"))
+        .with_crossing(iri("urn:ctx:locale:en"), corridor("l"));
+    let stacked = outer.stack(&inner);
+    let names: Vec<&str> = stacked.crossing().map(Iri::as_str).collect();
+    assert_eq!(names, ["urn:ctx:tenant:7", "urn:ctx:locale:en"]);
+    assert_eq!(
+        stacked.to_string(),
+        "+urn:ctx:locale:en urn:ctx:plain:after urn:ctx:plain:inner +urn:ctx:tenant:7 \
+         urn:ctx:plain:outer urn:ctx:probe severed",
+    );
+    // The probe, in the confined corridor, sees the same, and no unmarked name.
+    assert_eq!(
+        body(&kernel, source("urn:probe"), stacked),
+        "urn:ctx:tenant:7\nurn:ctx:locale:en"
+    );
+}
+
+/// A cut of the SECOND marked context drops the answer too.
+#[test]
+fn a_cut_of_any_marked_context_drops_the_answer() {
+    for cut in ["urn:ctx:tenant:7", "urn:ctx:locale:en"] {
+        let kernel = probe_kernel(Arc::new(AtomicU32::new(0)));
+        let cap = Capability::root();
+        let scope = Scope::empty()
+            .with_crossing(iri("urn:ctx:tenant:7"), corridor("t"))
+            .with_crossing(iri("urn:ctx:locale:en"), corridor("l"));
+        body(&kernel, source("urn:probe"), scope.clone());
+        assert!(
+            kernel.is_cached_in(&source("urn:probe"), &cap, &scope),
+            "{cut}"
+        );
+        kernel.cut(cut);
+        assert!(
+            !kernel.is_cached_in(&source("urn:probe"), &cap, &scope),
+            "{cut}"
+        );
+    }
+}
+
+/// Severing keeps the marks: a severed chain still sends its contexts.
+#[test]
+fn a_severed_chain_keeps_its_marked_names() {
+    let kernel = probe_kernel(Arc::new(AtomicU32::new(0)));
+    let scope = Scope::empty()
+        .with_crossing(iri("urn:ctx:tenant:7"), corridor("t"))
+        .sever();
+    let names: Vec<&str> = scope.crossing().map(Iri::as_str).collect();
+    assert_eq!(names, ["urn:ctx:tenant:7"]);
+    assert_eq!(scope.to_string(), "+urn:ctx:tenant:7 severed");
+    // The probe is in the root, which a severed chain does not reach: confine the probe
+    // into the chain instead, behind the marked corridor.
+    let scope = scope.confined(iri("urn:ctx:probe"), probe_space());
+    assert_eq!(
+        body(&kernel, source("urn:probe"), scope),
+        "urn:ctx:tenant:7"
+    );
+}
+
+// ── Second round: an operator tells a marked chain from an unmarked one ─────────────────
+
+#[test]
+fn the_trace_scope_note_and_explain_show_the_mark() {
+    let marked = Scope::empty().with_crossing(iri("urn:ctx:tenant:7"), corridor("t"));
+    let unmarked = Scope::empty().with_named(iri("urn:ctx:tenant:7"), corridor("t"));
+    assert_eq!(marked.to_string(), "+urn:ctx:tenant:7 root");
+    assert_eq!(unmarked.to_string(), "urn:ctx:tenant:7 root");
+
+    let kernel = Kernel::new(Arc::new(EndpointSpace::new()));
+    let explain = |scope: Scope| {
+        body(
+            &kernel,
+            source("urn:kernel:explain")
+                .with_arg("target", ArgRef::Inline(b"urn:ctx:door".to_vec()))
+                .with_arg("as", ArgRef::Inline(b"text/plain".to_vec())),
+            scope,
+        )
+    };
+    let shown = explain(marked.clone());
+    assert!(shown.contains("+urn:ctx:tenant:7 root"), "{shown}");
+    let shown = explain(unmarked);
+    assert!(!shown.contains("+urn:ctx:tenant:7"), "{shown}");
+    assert!(shown.contains("urn:ctx:tenant:7 root"), "{shown}");
+
+    // The trace's scope note.
+    #[derive(Default)]
+    struct Collect(Mutex<Vec<TraceEvent>>);
+    impl Tracer for Collect {
+        fn record(&self, event: TraceEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+    let tracer = Arc::new(Collect::default());
+    kernel.set_tracer(tracer.clone());
+    body(&kernel, source("urn:ctx:door"), marked);
+    let events = tracer.0.lock().unwrap();
+    let note = events
+        .iter()
+        .flat_map(|event| event.notes.iter())
+        .find(|(key, _)| key == SCOPE_NOTE)
+        .map(|(_, value)| value.as_str());
+    assert_eq!(note, Some("+urn:ctx:tenant:7 root"));
 }

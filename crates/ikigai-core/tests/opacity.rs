@@ -17,6 +17,10 @@
 //! 3. and that coverage holds under one name: the chain's identity is a temporal corridor's
 //!    name AND its instant (ledger #3869), so the same name injected with and without a clock
 //!    is two keys, as `Scope::with_named_at` documents.
+//!
+//! One more fact is readable since ledger #5659: `Invocation::crossing_contexts`, the names of
+//! the corridors a host marked as crossing a mount. The key covers it (which corridors are
+//! marked, and where); `tests/crossing_contexts.rs` pins that, with the leaf key off and on.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;

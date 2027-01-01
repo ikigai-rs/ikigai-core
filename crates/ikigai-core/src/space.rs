@@ -985,6 +985,17 @@ impl Scope {
                 hasher.update(&instant.as_millis().to_le_bytes());
             }
         }
+        // The names of the corridors marked as crossing (ledger #5659), in stacking order,
+        // whenever there is one, wherever it sits: an endpoint reads them without resolving
+        // anything, as it reads the clock, so the prefix keeps them as the whole key does.
+        // Only when there is one, so a chain with none hashes the bytes it hashed before.
+        let mut crossing = self.crossing().peekable();
+        if crossing.peek().is_some() {
+            crate::hashing::feed_u8(&mut hasher, 7);
+            for name in crossing {
+                crate::hashing::feed_str(&mut hasher, name.as_str());
+            }
+        }
         let digest = hasher.finalize();
         u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"))
     }
@@ -1412,7 +1423,10 @@ impl Chain {
 /// corridor renders as `_:<n>` — a blank node, which is what a space without a
 /// name is — and a level on the stack as `@` and its name
 /// (`urn:ctx:doc:7 @urn:example:level:m root`): `@` cannot begin an IRI, so a
-/// level can never be read as a corridor. This is what the kernel puts on a trace
+/// level can never be read as a corridor. A corridor marked as crossing a mount
+/// ([`Scope::with_crossing`], ledger #5659) is prefixed with `+`
+/// (`+urn:ctx:tenant:7 root`), which cannot begin an IRI either, so the marked chain and
+/// the unmarked one, two cache keys, print apart. This is what the kernel puts on a trace
 /// event under [`SCOPE_NOTE`](crate::SCOPE_NOTE); the two terminal tokens carry no
 /// colon, so they can never be confused with a corridor's IRI.
 impl std::fmt::Display for Scope {
@@ -1426,7 +1440,13 @@ impl std::fmt::Display for Scope {
             CorridorIdentity::Anonymous(id) => write!(f, "_:{id} "),
         };
         let (behind, host) = chain.identities.split_at(chain.confined);
-        for identity in host.iter().rev() {
+        let host_crosses = &chain.crosses[chain.confined..];
+        for (identity, &crosses) in host.iter().zip(host_crosses).rev() {
+            // A corridor marked as crossing (ledger #5659) says so, so the marked chain and
+            // the unmarked one, two cache keys, do not print alike. Unmarked prints as before.
+            if crosses {
+                f.write_str("+")?;
+            }
             corridor(f, identity)?;
         }
         for level in &chain.levels.0 {
