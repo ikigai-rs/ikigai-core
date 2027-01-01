@@ -9,10 +9,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::executor::block_on;
 use ikigai_core::{
-    Absence, ArgSpec, Capability, Clock, ContractCaching, DescribeOutcome, Description, Endpoint,
-    EndpointSpace, Error, Exact, Expiry, FnEndpoint, Invocation, Iri, Kernel, Persistence,
-    ReprType, Representation, Request, Time, TraceEvent, Tracer, TransreptionPolicy, Unresolved,
-    UnresolvedReason, Verb, UNCACHED_NOTE,
+    Absence, ArgRef, ArgSpec, Capability, Clock, ContractCaching, DescribeOutcome, Description,
+    Endpoint, EndpointSpace, Enumeration, Error, Exact, Expiry, Fallback, FnEndpoint, Gap,
+    GapReason, Invocation, Iri, Issuer, Kernel, MetaRenderer, Persistence, ReprType,
+    Representation, Request, Resolution, Resolved, Scope, Space, SpaceEntry, Time, TraceEvent,
+    Tracer, TransreptionPolicy, Unresolved, UnresolvedReason, Verb, UNCACHED_NOTE,
 };
 
 const CLASS: &str = "urn:test:Class";
@@ -405,4 +406,315 @@ fn the_default_bounded_methods_report_no_bound() {
         ikigai_core::Issuer::select_transreptor_in_bounded(&Old, "text/a", "text/b", &scope),
         (None, Persistence::UntilRebind)
     );
+}
+
+// ---- Second round (ledger #5548): a Meta with no plan, template doors, and four faults. ----
+
+const RDF: &str = "application/rdf+xml";
+
+fn bounded_absence() -> DescribeOutcome {
+    DescribeOutcome::Absent(
+        Absence::Unbound,
+        Persistence::For(ContractCaching::MaxAge(Duration::from_secs(7))),
+    )
+}
+
+/// A Turtle to RDF/XML converter whose description the test sets.
+struct Converter(Arc<Mutex<DescribeOutcome>>);
+
+#[async_trait]
+impl Endpoint for Converter {
+    async fn invoke(&self, _: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        Ok(Representation::new(ReprType::new(RDF), b"rdf".to_vec()).cacheable())
+    }
+
+    fn name(&self) -> &str {
+        "converter"
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("stand-in").verb(Verb::Source)
+    }
+
+    fn describe_outcome(&self) -> DescribeOutcome {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+fn converter() -> DescribeOutcome {
+    DescribeOutcome::Described(transreption("urn:peer:ttl-rdf", "text/turtle", RDF))
+}
+
+/// Renders Turtle only, so every other face goes through a transreption plan.
+struct TurtleOnly;
+impl MetaRenderer for TurtleOnly {
+    fn render(&self, d: &Description, target: &ReprType) -> ikigai_core::Result<Representation> {
+        if target.media_type == "text/turtle" {
+            return Ok(Representation::new(
+                ReprType::new("text/turtle"),
+                format!("<{}> a <urn:test:Door> .", d.id).into_bytes(),
+            ));
+        }
+        Err(Error::NotFound(target.media_type.clone()))
+    }
+}
+
+fn meta_rdf(target: &str) -> Request {
+    Request::new(Verb::Meta, Iri::parse(target).unwrap())
+        .with_arg("as", ArgRef::Inline(RDF.as_bytes().to_vec()))
+}
+
+/// Answers the RDF/XML face of `urn:test:thing` as its own bytes.
+fn over_meta() -> ikigai_core::AsyncFnEndpoint {
+    ikigai_core::AsyncFnEndpoint::new("over-meta", |inv| {
+        Box::pin(async move {
+            let face = inv.issue(meta_rdf("urn:test:thing")).await?;
+            Ok(plain(face.repr_type.media_type.clone()))
+        })
+    })
+}
+
+fn meta_kernel(state: &Arc<Mutex<DescribeOutcome>>) -> Kernel {
+    let space = EndpointSpace::new()
+        .bind(Exact::new("urn:peer:ttl-rdf"), Converter(state.clone()))
+        .bind(
+            Exact::new("urn:test:thing"),
+            FnEndpoint::new("thing", |_| Ok(plain("thing")))
+                .with_description(Description::new("thing").verb(Verb::Source)),
+        )
+        .bind(Exact::new("urn:test:over-meta"), over_meta());
+    Kernel::with_meta_renderer(Arc::new(space), Arc::new(TurtleOnly))
+}
+
+fn meta_face(kernel: &Kernel) -> (String, Expiry) {
+    let face = block_on(kernel.issue(meta_rdf("urn:test:thing"), &Capability::root())).unwrap();
+    (face.repr_type.media_type, face.expiry)
+}
+
+/// A Meta that found no plan because its converter's description failed for 7 seconds
+/// answers the canonical Turtle for 7 seconds, not until a rebind; and so does a
+/// composite over it.
+#[test]
+fn a_meta_with_no_plan_over_a_bounded_failure_holds_for_the_bound() {
+    let state = Arc::new(Mutex::new(bounded_absence()));
+    let now = Arc::new(Mutex::new(1_000));
+    let kernel = meta_kernel(&state).with_clock(Arc::new(Hands(now.clone())));
+    let deadline = Expiry::At(Time::from_millis(8_000));
+    assert_eq!(meta_face(&kernel), ("text/turtle".into(), deadline));
+    let over = read(&kernel, "urn:test:over-meta");
+    assert_eq!(
+        (over.bytes.as_slice(), over.expiry),
+        (&b"text/turtle"[..], deadline)
+    );
+    *state.lock().unwrap() = converter();
+    *now.lock().unwrap() = 7_999;
+    assert_eq!(
+        meta_face(&kernel).0,
+        "text/turtle",
+        "served until the bound"
+    );
+    assert_eq!(text(&kernel, "urn:test:over-meta"), "text/turtle");
+    *now.lock().unwrap() = 8_000;
+    assert_eq!(meta_face(&kernel).0, RDF, "recomputed after it");
+    assert_eq!(text(&kernel, "urn:test:over-meta"), RDF);
+}
+
+/// The same with a timeout: the Turtle is not kept, and the next read after the converter
+/// recovers answers RDF/XML, directly and through a composite.
+#[test]
+fn a_meta_with_no_plan_over_a_timeout_is_not_kept() {
+    let state = Arc::new(Mutex::new(timeout()));
+    let kernel = meta_kernel(&state);
+    assert_eq!(meta_face(&kernel), ("text/turtle".into(), Expiry::Always));
+    assert_eq!(read(&kernel, "urn:test:over-meta").expiry, Expiry::Always);
+    *state.lock().unwrap() = converter();
+    assert_eq!(meta_face(&kernel).0, RDF);
+    assert_eq!(text(&kernel, "urn:test:over-meta"), RDF);
+}
+
+/// A mount that lists `n` template doors, each a transreptor behind a peer the test sets,
+/// and counts how often one is described.
+struct Templates {
+    n: usize,
+    state: Arc<Mutex<DescribeOutcome>>,
+    described: Arc<AtomicU32>,
+}
+
+struct Counted(Arc<Mutex<DescribeOutcome>>, Arc<AtomicU32>);
+
+#[async_trait]
+impl Endpoint for Counted {
+    async fn invoke(&self, _: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        Ok(plain("templated"))
+    }
+    fn name(&self) -> &str {
+        "templated"
+    }
+    fn describe(&self) -> Description {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        Description::new("stand-in").verb(Verb::Source)
+    }
+    fn describe_outcome(&self) -> DescribeOutcome {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl Space for Templates {
+    fn resolve(&self, request: &Request, _: &Scope) -> Resolution {
+        match request.target.as_str().starts_with("urn:tpl:") {
+            true => Resolution::Hit(Resolved::new(
+                Arc::new(Counted(self.state.clone(), self.described.clone())),
+                Default::default(),
+            )),
+            false => Resolution::Miss,
+        }
+    }
+    fn entries(&self) -> Option<Vec<SpaceEntry>> {
+        Some(
+            (0..self.n)
+                .map(|i| SpaceEntry::new(format!("urn:tpl:{i}:{{id}}"), "templated"))
+                .collect(),
+        )
+    }
+}
+
+fn planner() -> FnEndpoint {
+    FnEndpoint::new("planner", |inv| {
+        Ok(plain(
+            inv.select_transreptor("text/a", "text/b")
+                .map(|p| p[0].endpoint.clone())
+                .unwrap_or_else(|| "none".into()),
+        ))
+    })
+}
+
+fn template_kernel(state: DescribeOutcome, exact: bool) -> (Kernel, Arc<AtomicU32>) {
+    let described = Arc::new(AtomicU32::new(0));
+    let mut space = EndpointSpace::new().bind(Exact::new("urn:test:plan"), planner());
+    if exact {
+        space = space.bind(
+            Exact::new("urn:t:a-b"),
+            FnEndpoint::new("a-b", |_| Ok(plain(""))).with_description(transreption(
+                "urn:t:a-b",
+                "text/a",
+                "text/b",
+            )),
+        );
+    }
+    let templates = Templates {
+        n: 3,
+        state: Arc::new(Mutex::new(state)),
+        described: described.clone(),
+    };
+    let root: Vec<Arc<dyn Space>> = vec![Arc::new(space), Arc::new(templates)];
+    (Kernel::new(Arc::new(Fallback::new(root))), described)
+}
+
+/// Transreptor selection never describes a template door: it could never be a step.
+#[test]
+fn transreptor_selection_describes_no_template_door() {
+    let (kernel, described) = template_kernel(timeout(), true);
+    assert_eq!(text(&kernel, "urn:test:plan"), "urn:t:a-b");
+    assert_eq!(described.load(Ordering::SeqCst), 0);
+}
+
+/// A template door that times out does not bound a plan it could never be part of.
+#[test]
+fn a_failing_template_does_not_bound_a_plan() {
+    let (kernel, _) = template_kernel(timeout(), true);
+    let answer = read(&kernel, "urn:test:plan");
+    assert_eq!(answer.bytes, b"urn:t:a-b");
+    assert_eq!(answer.expiry, Expiry::Never);
+}
+
+/// A template transreptor that describes itself well is still never a step.
+#[test]
+fn a_template_transreptor_stays_out_of_plans() {
+    let (kernel, _) = template_kernel(
+        DescribeOutcome::Described(transreption("urn:tpl:0:{id}", "text/a", "text/b")),
+        false,
+    );
+    assert_eq!(text(&kernel, "urn:test:plan"), "none");
+}
+
+/// A space that could not list its doors (a `Gap`) bounds the answer as a timed-out
+/// description does.
+#[test]
+fn a_failed_listing_bounds_the_answer() {
+    struct PartialListing;
+    impl Space for PartialListing {
+        fn resolve(&self, _: &Request, _: &Scope) -> Resolution {
+            Resolution::Miss
+        }
+        fn entries(&self) -> Option<Vec<SpaceEntry>> {
+            Some(Vec::new())
+        }
+        fn enumerate(&self) -> Enumeration {
+            Enumeration::default().with_gap(Gap::new(
+                GapReason::Failed(UnresolvedReason::Timeout),
+                Some("private peer".into()),
+            ))
+        }
+    }
+    let runs = Arc::new(AtomicU32::new(0));
+    let menu_space = EndpointSpace::new().bind(Exact::new("urn:test:menu"), menu(runs));
+    let root: Vec<Arc<dyn Space>> = vec![Arc::new(menu_space), Arc::new(PartialListing)];
+    let kernel = Kernel::new(Arc::new(Fallback::new(root)));
+    assert_eq!(read(&kernel, "urn:test:menu").expiry, Expiry::Always);
+    assert_eq!(
+        uncached_note(&kernel, "urn:test:menu").as_deref(),
+        Some("failed urn:kernel:bindings")
+    );
+}
+
+/// The kernel reports the bound in a non-empty scope as well as in the empty one.
+#[test]
+fn select_action_in_bounded_reports_the_bound_in_a_non_empty_scope() {
+    let peer = Peer(Arc::new(Mutex::new(timeout())));
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind(Exact::new("urn:peer:door"), peer),
+    ));
+    let corridor: Arc<dyn Space> = Arc::new(EndpointSpace::new());
+    let scope = Scope::empty().with_named(Iri::parse("urn:ctx:corridor").unwrap(), corridor);
+    assert!(!scope.is_empty());
+    assert_eq!(
+        Issuer::select_action_in_bounded(&kernel, &[CLASS], &scope),
+        (Vec::new(), Persistence::ThisWalk)
+    );
+    assert_eq!(
+        Issuer::select_action_in_bounded(&kernel, &[CLASS], &Scope::empty()),
+        (Vec::new(), Persistence::ThisWalk)
+    );
+}
+
+/// A lossy plan, taken with consent, reports the bound of what its walk failed to read.
+#[test]
+fn a_lossy_plan_reports_its_bound() {
+    let state = Arc::new(Mutex::new(timeout()));
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new()
+            .bind(Exact::new("urn:peer:a-b"), Peer(state))
+            .bind(
+                Exact::new("urn:t:lossy"),
+                FnEndpoint::new("lossy", |_| Ok(plain("")))
+                    .with_description(transreption("urn:t:lossy", "text/a", "text/b").lossy()),
+            )
+            .bind(
+                Exact::new("urn:test:plan"),
+                FnEndpoint::new("plan", |inv| {
+                    let plan = inv.select_transreptor_with(
+                        "text/a",
+                        "text/b",
+                        &TransreptionPolicy::allow_lossy(),
+                    );
+                    Ok(plain(
+                        plan.map(|p| p[0].endpoint.clone()).unwrap_or_default(),
+                    ))
+                }),
+            ),
+    ));
+    let answer = read(&kernel, "urn:test:plan");
+    assert_eq!(answer.bytes, b"urn:t:lossy");
+    assert_eq!(answer.expiry, Expiry::Always);
 }

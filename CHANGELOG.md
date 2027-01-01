@@ -182,7 +182,12 @@
   methods `Issuer::select_action_in_bounded`, `select_transreptor_in_bounded` and
   `select_transreptor_in_with_bounded` return the matches beside that bound; their defaults wrap
   the existing methods and report `Persistence::UntilRebind`, so other issuers compile and behave
-  as before. `ActionWalk::failures` carries the same bound. Nothing persisted changes.
+  as before; a wrapper that forwards the selection methods must forward these too, or it loses
+  the bound. `ActionWalk::failures` carries the same bound. A `Meta` face that found no
+  transreption plan, and answered the canonical Turtle, is bounded the same way: a converter
+  whose description failed no longer leaves the Turtle standing until a rebind. Transreptor
+  selection skips template doors before describing them, as it did before, so a template is never
+  described for a plan and never bounds one. Nothing persisted changes.
 
 - **Cache probes recognize reads shared by scope set** (ledger #5492). `is_cached` and
   `is_cached_in` now choose the same partition as serving, including the floor for the

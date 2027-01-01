@@ -552,7 +552,11 @@ pub const LEVEL_NOTE: &str = "level";
 ///   miss hangs a thread instead, and does not make the result volatile), and whose
 ///   failure was not cached until a stated expiry (ledger #2657): a cached failure
 ///   holds its catcher cacheable until that expiry instead, and is listed at the end
-///   of `urn:kernel:uncached` and `urn:kernel:cache` with it.
+///   of `urn:kernel:uncached` and `urn:kernel:cache` with it. `failed urn:kernel:bindings`
+///   is the other use of this clause, and nobody requested that name: the endpoint
+///   SELECTED (`Invocation::select_action`, `select_transreptor*`) over a description or
+///   listing that failed in passing, so what it chose holds only for this walk (ledger
+///   #5548).
 /// - `+<n> more` — the three lists above name at most eight sub-requests between
 ///   them; this counts the rest, so a list that is not whole never reads as whole.
 /// - `upstream` — the piped input the stage folded in was `Always`.
@@ -3961,7 +3965,12 @@ impl Kernel {
                 }
             }
             // Nothing converts Turtle to the requested type — hand back the canonical Turtle.
-            return Ok(canonical.cacheable().into_body());
+            // The selection that found no plan may have missed a transreptor whose
+            // description failed: the Turtle holds no longer than that failure does.
+            return Ok(canonical
+                .cacheable()
+                .with_expiry(invocation.dependency_expiry())
+                .into_body());
         };
         let rendered = invocation.transrept(canonical.into_body(), &plan).await?;
         // The description's caching policy cannot outlive the steps it used.

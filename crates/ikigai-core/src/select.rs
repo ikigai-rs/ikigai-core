@@ -306,16 +306,16 @@ fn plan_over(
 /// transreption step invokes its endpoint with only `content` + `as`, so a pattern
 /// needing binding arguments to form its IRI can never be auto-invoked.
 fn collect(root: &dyn Space) -> (Vec<Candidate>, ContractCaching) {
-    let walk = walk(root);
+    // Filtered BEFORE describing: a template door is never a candidate, so it is never
+    // described (a mounted one would cost its peer a round trip), and a template that
+    // fails to describe does not bound the plan.
+    let walk = walk_where(root, |entry| Iri::parse(&entry.pattern).is_ok());
     let failures = walk.failures;
     let mut candidates = Vec::new();
     for (entry, outcome) in walk.rows {
         let Some(described) = outcome.described() else {
             continue;
         };
-        if described.template_vars.is_some() {
-            continue;
-        }
         let description = described.description;
         if let Some(t) = description.transreption() {
             if is_auto_invocable(&description) {
@@ -652,6 +652,11 @@ impl Walk {
 }
 
 pub(crate) fn walk(root: &dyn Space) -> Walk {
+    walk_where(root, |_| true)
+}
+
+/// [`walk`] over the entries `wanted` keeps; the others are never described.
+fn walk_where(root: &dyn Space, wanted: impl Fn(&SpaceEntry) -> bool) -> Walk {
     let listing = root.enumerate();
     let mut caching = ContractCaching::UntilRebind;
     for gap in &listing.gaps {
@@ -662,6 +667,7 @@ pub(crate) fn walk(root: &dyn Space) -> Walk {
     let rows = listing
         .entries
         .into_iter()
+        .filter(|entry| wanted(entry))
         .map(|entry| {
             let (outcome, narrowing) = describe_entry_narrowed(root, &entry);
             caching = caching.most_restrictive(outcome.caching());

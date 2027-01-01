@@ -401,7 +401,9 @@ pub trait Issuer: Send + Sync {
     ///
     /// The default wraps [`select_action_in`](Issuer::select_action_in) and reports no
     /// bound, so an issuer written before this method existed answers as it did. The
-    /// kernel overrides it.
+    /// kernel overrides it. A wrapper that forwards the selection methods to an inner
+    /// issuer must forward these `_bounded` forms too: otherwise the default answers for
+    /// it, and the bound of what the inner walk failed to read is lost without a word.
     fn select_action_in_bounded(
         &self,
         present: &[&str],
