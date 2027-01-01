@@ -309,7 +309,21 @@ Exact patterns go through the same `describe_entry_outcome` as templates. Then t
 catalog's exact path is covered by the same limiter and outcome rules, rather than by its
 own `probe` + `describe()`. `Absent` entries contribute nothing to either face, because
 absence after a complete walk is the honest answer. A walk is **complete** when it has no
-gap and no `Unresolved` entry.
+gap, no `Unresolved` entry and no view whose template target missed the test name.
+
+### When a view keeps its own contract (ledger #5555)
+
+A view from `urn:view:{id}` to `urn:digits:{id}` can resolve for `42` even when the
+target refuses `probe`. The walk obtained the view's own contract, so it keeps that row.
+It could not read the target's contract with the test name, so the walk is incomplete
+for the same reason as a directly listed template that refuses the probe. This holds
+even if the backing template has no separate row. The local miss lasts until rebind.
+
+A template that only uses its captures as arguments still forwards to a fixed name.
+A miss there settles that name. A peer's absence also keeps its existing lifetime.
+Neither makes the walk incomplete. The eight-forward limit counts the first forward
+and also stops cycles. At the limit the walk deliberately uses the next forwarder's
+own contract, so that row also leaves the walk complete.
 
 What each consumer does with the walk:
 

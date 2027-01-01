@@ -28,9 +28,12 @@
 //!   target's input never drops a scope; an optional input keeps them on the input;
 //! - **outputs, failures, the action's requires, existence sensitivity**: the target's for that verb —
 //!   declared = enforced holds transitively, since the forward is checked at the target;
-//! - a target that resolves to nothing, whose peer says it is not there, or that lies past
-//!   `MAX_FORWARDS`: the forwarder's own contract, saying so in its summary, never an error
-//!   that empties the catalog. A peer's answer bounds it for as long as the peer said.
+//! - **fallback** (ledger #5555): each walk counts the first forward toward the eight it
+//!   follows. The next forwarder keeps its own contract and explains the limit or possible
+//!   cycle. A missing target keeps the existing absence sentence, including a peer's
+//!   absence (for as long as it stands) and a target hidden from the caller of `Meta`.
+//!   When a template target misses the walk's test name, the view keeps its row and says
+//!   why the contract could not be read. The walk is incomplete.
 //!
 //! Computed live from the probe, so it is never staler than the description memo already
 //! allows, and that memo is cut by `urn:kernel:bindings` (a target rebind, a dynamic
@@ -54,7 +57,7 @@ use crate::topology::Topology;
 use crate::verb::Verb;
 
 /// How many forwards a description follows before it stops: a view onto a view onto … is
-/// described through at most this many, and a cycle stops here, described as unresolved.
+/// described through at most this many, and a cycle stops at the same bound.
 pub(crate) const MAX_FORWARDS: usize = 8;
 
 /// What a forwarding endpoint forwards to (ledger #2513): what
@@ -80,6 +83,10 @@ pub struct Forward {
     pub name: String,
     /// The name it forwards to.
     pub target: Iri,
+    /// The target name carries part of the name asked for: a template's captures, or the
+    /// rest of a name under a prefix. A template view can also forward to a fixed name,
+    /// using captures only as arguments.
+    pub(crate) target_from_captures: bool,
     /// The one verb it forwards beside `Exists`, or `None` for every verb.
     pub verb: Option<Verb>,
     /// The arguments it fixes, in the order it applies them. A capture names a variable
@@ -98,6 +105,7 @@ impl Forward {
         Forward {
             name: name.into(),
             target,
+            target_from_captures: false,
             verb: None,
             fixed: Vec::new(),
             captures: Vec::new(),
@@ -130,23 +138,46 @@ impl Forward {
     }
 }
 
-/// The contract `forward` presents: `target`'s, projected as the module docs say, or
-/// `own` (the forwarder's) when the target resolved to nothing.
+/// Why the forwarder speaks for itself.
+#[derive(Clone, Copy)]
+pub(crate) enum NoTarget {
+    Missing,
+    TooManyForwards,
+    Unprobeable,
+}
+
+/// Charge the forward before resolving its target, including the very first one.
+pub(crate) fn after_forward(remaining: usize) -> std::result::Result<usize, NoTarget> {
+    remaining.checked_sub(1).ok_or(NoTarget::TooManyForwards)
+}
+
+/// The target's projected contract, or the forwarder's own with the reason.
 pub(crate) fn project(
     forward: &Forward,
-    own: Description,
-    target: Option<&Description>,
+    mut own: Description,
+    target: std::result::Result<Description, NoTarget>,
 ) -> Description {
-    let Some(target) = target else {
-        let mut own = own;
-        own.forward_target = Some(forward.target.clone());
-        own.forward_verb = forward.verb;
-        own.summary.push_str(&format!(
-            " Its target <{}> resolves to nothing here, so this is the forwarder's own \
-             contract.",
-            forward.target.as_str()
-        ));
-        return own;
+    let target = match target {
+        Ok(target) => target,
+        Err(reason) => {
+            own.forward_target = Some(forward.target.clone());
+            own.forward_verb = forward.verb;
+            let why = match reason {
+                NoTarget::Missing => {
+                    format!("Its target <{}> resolves to nothing here", forward.target)
+                }
+                NoTarget::TooManyForwards => {
+                    format!("The chain is longer than {MAX_FORWARDS} forwards or contains a cycle")
+                }
+                NoTarget::Unprobeable => format!(
+                    "The test name <{}> could not be used to read the target's contract",
+                    forward.target
+                ),
+            };
+            own.summary
+                .push_str(&format!(" {why}, so this is the forwarder's own contract."));
+            return own;
+        }
     };
     let fixed_names: Vec<&str> = forward.fixed.iter().map(|a| a.name.as_str()).collect();
     let mut words: Vec<String> = Vec::new();
@@ -270,7 +301,7 @@ pub(crate) fn project(
         description = description.verb(verb).action(spec);
     }
     description = description.verb(Verb::Meta);
-    description.outputs = target.outputs.clone();
+    description.outputs = target.outputs;
     description.existence_sensitive = target.existence_sensitive;
     description.contract_caching = own
         .contract_caching

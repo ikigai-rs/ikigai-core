@@ -37,8 +37,7 @@ fn iri(s: &str) -> Iri {
     Iri::parse(s).unwrap()
 }
 
-/// JSON for `application/json`; for every other face one line naming the endpoint, so a
-/// catalog's body counts the descriptions it rendered.
+/// JSON for `application/json`; for the catalog, include the full contract in a Turtle comment.
 struct Renderer;
 
 impl MetaRenderer for Renderer {
@@ -52,8 +51,9 @@ impl MetaRenderer for Renderer {
         Ok(Representation::new(
             ReprType::new("text/turtle"),
             format!(
-                "<urn:ikigai:endpoint:{}> a <urn:t:Endpoint> .\n",
-                description.id
+                "<urn:ikigai:endpoint:{}> a <urn:t:Endpoint> . # {}\n",
+                description.id,
+                serde_json::to_string(description).unwrap()
             )
             .into_bytes(),
         ))
@@ -689,8 +689,13 @@ fn a_chain_past_the_forward_bound_and_a_cycle_keep_their_rows_on_both_faces() {
     let (actions, catalog) = (read("urn:kernel:actions"), read("urn:kernel:catalog"));
 
     for (name, _) in &views {
-        assert_eq!(meta(&kernel, name).id, *name);
         let described = kernel.describe(&iri(name)).unwrap();
+        assert_eq!(meta(&kernel, name), described, "{name}");
+        let contract = serde_json::to_string(&described).unwrap();
+        assert!(
+            catalog.lines().any(|line| line.ends_with(&contract)),
+            "{name}"
+        );
         // Eight forwards reach the door from the third view on; the first two views and
         // the cycle stop at a forwarder that speaks for itself, and says so.
         let reaches = described.summary.contains("The door at the end.");
@@ -702,7 +707,10 @@ fn a_chain_past_the_forward_bound_and_a_cycle_keep_their_rows_on_both_faces() {
             described.summary
         );
         assert_eq!(
-            described.summary.contains("resolves to nothing here"),
+            described.summary.ends_with(
+                "The chain is longer than 8 forwards or contains a cycle, so this is the \
+                 forwarder's own contract."
+            ),
             !reaches,
             "{name}: {}",
             described.summary
@@ -719,4 +727,150 @@ fn a_chain_past_the_forward_bound_and_a_cycle_keep_their_rows_on_both_faces() {
         );
     }
     assert!(kernel.select_actions_walk(&ActionQuery::default()).complete);
+}
+
+#[test]
+fn a_template_view_keeps_its_row_when_the_target_refuses_the_test_name() {
+    use ikigai_core::{Bindings, Grammar, UriTemplate};
+    struct Digits(UriTemplate);
+    impl Grammar for Digits {
+        fn match_iri(&self, iri: &Iri) -> Option<Bindings> {
+            let bindings = self.0.match_iri(iri)?;
+            let id = bindings.get("id")?;
+            (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then_some(bindings)
+        }
+        fn pattern(&self) -> String {
+            self.0.pattern()
+        }
+    }
+    // List only the view, so a separate miss on the backing door cannot make
+    // the walk incomplete on the view's behalf.
+    struct Backing(EndpointSpace);
+    impl Space for Backing {
+        fn resolve(
+            &self,
+            request: &Request,
+            scope: &ikigai_core::Scope,
+        ) -> ikigai_core::Resolution {
+            self.0.resolve(request, scope)
+        }
+        fn entries(&self) -> Option<Vec<SpaceEntry>> {
+            Some(vec![])
+        }
+    }
+    let pattern = "urn:view:{id}";
+    let target = "urn:digits:{id}";
+    let doors = EndpointSpace::new().bind(Digits(UriTemplate::parse(target).unwrap()), upper());
+    let table = AliasTable::new()
+        .with_rule(TopologyRule::named_template(pattern, target).verb(Verb::Source))
+        .unwrap();
+    let root = Alias::new(Arc::new(table), Arc::new(Backing(doors)));
+    let row = ikigai_core::describe_entry(&root, &SpaceEntry::new(pattern, "alias-view")).unwrap();
+    let kernel = Kernel::with_meta_renderer(Arc::new(root), Arc::new(Renderer));
+    assert_eq!(meta(&kernel, "urn:view:42").title, "Upper case");
+    assert_eq!(row.description.id, "alias-view");
+    assert!(!kernel.select_actions_walk(&ActionQuery::default()).complete);
+    assert!(
+        row.description.summary.ends_with(
+            "The test name <urn:digits:probe> could not be used to read the target's contract, \
+             so this is the forwarder's own contract."
+        ),
+        "{}",
+        row.description.summary
+    );
+    // A caller can also ask for the literal name "probe".
+    let concrete = meta(&kernel, "urn:view:probe");
+    assert!(concrete.summary.contains("resolves to nothing here"));
+    assert_eq!(kernel.describe(&iri("urn:view:probe")), Some(concrete));
+    let catalog = block_on(kernel.issue(
+        Request::new(Verb::Source, iri("urn:kernel:catalog")),
+        &Capability::root(),
+    ))
+    .unwrap();
+    assert!(String::from_utf8(catalog.bytes)
+        .unwrap()
+        .contains(&serde_json::to_string(&row.description).unwrap()));
+}
+
+#[test]
+fn meta_of_a_view_describes_a_hidden_target_just_like_a_missing_one() {
+    let view = "urn:view:private";
+    let target = "urn:test:private";
+    let read = |doors: EndpointSpace, bound: bool| {
+        let root = Alias::new(
+            Arc::new(AliasTable::new().exact_at_root(view, target)),
+            Arc::new(doors),
+        );
+        let kernel = Kernel::with_meta_renderer(Arc::new(root), Arc::new(Renderer));
+        if bound {
+            assert_eq!(meta(&kernel, target).id, "private");
+        }
+        let caller = Capability::scoped(["urn:cap:other"]);
+        let ask = |name| {
+            block_on(
+                kernel.issue(
+                    Request::new(Verb::Meta, iri(name))
+                        .with_arg("as", ArgRef::Inline(b"application/json".to_vec())),
+                    &caller,
+                ),
+            )
+        };
+        assert_eq!(
+            ask(target).unwrap_err(),
+            ikigai_core::Error::Unresolved(iri(target))
+        );
+        serde_json::from_slice::<Description>(&ask(view).unwrap().bytes).unwrap()
+    };
+    let private = upper().with_description(
+        Description::new("private")
+            .verb(Verb::Source)
+            .requires(READ)
+            .existence_sensitive(),
+    );
+    let hidden = read(EndpointSpace::new().bind(Exact::new(target), private), true);
+    assert_eq!(hidden, read(EndpointSpace::new(), false));
+    assert!(hidden
+        .summary
+        .contains("<urn:test:private> resolves to nothing here"));
+}
+
+#[test]
+fn a_template_view_with_a_fixed_missing_target_leaves_the_walk_complete() {
+    let pattern = "urn:view:{id}";
+    let rule = TopologyRule::named_template(pattern, "urn:missing:probe")
+        .verb(Verb::Source)
+        .fixing(FixedArgument::capture("id", "id"));
+    let table = AliasTable::new().with_rule(rule).unwrap();
+    let root = Alias::new(Arc::new(table), Arc::new(EndpointSpace::new()));
+    let kernel = Kernel::new(Arc::new(root));
+    let description = kernel.describe_pattern(pattern).unwrap();
+    assert!(description
+        .summary
+        .contains("<urn:missing:probe> resolves to nothing here"));
+    assert!(kernel.select_actions_walk(&ActionQuery::default()).complete);
+}
+
+#[test]
+fn a_template_view_onto_a_prefix_view_leaves_the_walk_incomplete_on_a_miss() {
+    // Two tables, so the prefix rule is a view of its own and not a hop of the first chain.
+    let inner = AliasTable::new().prefix_at_root("urn:family:", "urn:missing:");
+    let outer = AliasTable::new()
+        .with_rule(
+            TopologyRule::named_template("urn:view:{id}", "urn:family:{id}").verb(Verb::Source),
+        )
+        .unwrap();
+    let root = Alias::new(
+        Arc::new(outer),
+        Arc::new(Alias::new(Arc::new(inner), Arc::new(EndpointSpace::new()))),
+    );
+    let kernel = Kernel::new(Arc::new(root));
+    let description = kernel.describe_pattern("urn:view:{id}").unwrap();
+    assert!(
+        description
+            .summary
+            .contains("The test name <urn:missing:probe>"),
+        "{}",
+        description.summary
+    );
+    assert!(!kernel.select_actions_walk(&ActionQuery::default()).complete);
 }

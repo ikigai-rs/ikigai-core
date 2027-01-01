@@ -28,6 +28,7 @@
 use std::sync::Arc;
 
 use crate::describe::{Description, InputSource};
+use crate::forward::{after_forward, project, NoTarget, MAX_FORWARDS};
 use crate::grammar::{Bindings, UriTemplate};
 use crate::iri::Iri;
 use crate::media::media_types_agree;
@@ -358,19 +359,19 @@ const PROBE: &str = "probe";
 /// this same space, following at most `MAX_FORWARDS` forwards. The fallible walk
 /// uses the same projection only after obtaining both contracts.
 pub(crate) fn probe(space: &dyn Space, iri: Iri) -> Option<Resolved> {
-    probe_within(space, iri, crate::forward::MAX_FORWARDS)
+    probe_within(space, iri, MAX_FORWARDS)
 }
 
 /// [`probe`], following at most `forwards` more forwards.
 fn probe_within(space: &dyn Space, iri: Iri, forwards: usize) -> Option<Resolved> {
     let mut resolved = resolve_probe(space, iri).ok()?;
     if let Some(forward) = resolved.endpoint.forwards() {
-        let target = forwards
-            .checked_sub(1)
-            .and_then(|left| probe_within(space, forward.target.clone(), left))
-            .map(|target| target.endpoint.describe());
-        let description =
-            crate::forward::project(&forward, resolved.endpoint.describe(), target.as_ref());
+        let target = after_forward(forwards).and_then(|left| {
+            probe_within(space, forward.target.clone(), left)
+                .map(|target| target.endpoint.describe())
+                .ok_or(NoTarget::Missing)
+        });
+        let description = project(&forward, resolved.endpoint.describe(), target);
         resolved.endpoint = Arc::new(crate::forward::Projected {
             inner: resolved.endpoint,
             description,
@@ -488,10 +489,22 @@ fn resolve_probe(space: &dyn Space, iri: Iri) -> Result<Resolved, Absence> {
     }
 }
 
-// The infallible probe also serves single-target lookups. During enumeration,
-// project only confirmed contracts and pass failures through every forward. A target that
-// is not there is an answer, not a failure: the forwarder keeps its own contract.
-fn describe_hit(space: &dyn Space, hit: &Resolved, remaining: usize) -> DescribeOutcome {
+/// A concrete name uses the same fallible projection as the catalog. A limiter
+/// must be indistinguishable from a name bound nowhere on this path.
+pub(crate) fn describe_iri(space: &dyn Space, iri: &Iri) -> DescribeOutcome {
+    match resolve_probe(space, iri.clone()) {
+        Ok(hit) => describe_hit(space, &hit, MAX_FORWARDS, None),
+        Err(_) => DescribeOutcome::Absent(Absence::Unbound, Persistence::UntilRebind),
+    }
+}
+
+fn describe_hit(
+    space: &dyn Space,
+    hit: &Resolved,
+    remaining: usize,
+    // Only a name expanded by the walk can leave it incomplete on a miss.
+    template_miss: Option<&mut bool>,
+) -> DescribeOutcome {
     let own = hit.endpoint.describe_outcome();
     let DescribeOutcome::Described(description) = own else {
         return own;
@@ -499,28 +512,36 @@ fn describe_hit(space: &dyn Space, hit: &Resolved, remaining: usize) -> Describe
     let Some(forward) = hit.endpoint.forwards() else {
         return DescribeOutcome::Described(description);
     };
-    // A target past the bound and one that resolves to nothing are the same to a reader:
-    // the forwarder is bound either way, so it keeps its own contract and its row, as it
-    // does in `probe_within`.
-    let next = remaining.checked_sub(1).and_then(|left| {
-        let target = resolve_probe(space, forward.target.clone()).ok()?;
-        Some((target, left))
-    });
-    let Some((target, left)) = next else {
-        return DescribeOutcome::Described(crate::forward::project(&forward, description, None));
+    let left = match after_forward(remaining) {
+        Ok(left) => left,
+        Err(reason) => {
+            return DescribeOutcome::Described(project(&forward, description, Err(reason)))
+        }
     };
-    match describe_hit(space, &target, left) {
-        // A name its peer says is missing is a name that is missing: the same row, for as
-        // long as the peer's answer stands.
+    let template_miss = template_miss.filter(|_| forward.target_from_captures);
+    let target = match resolve_probe(space, forward.target.clone()) {
+        Ok(target) => target,
+        Err(absence) => {
+            let reason = match (absence, template_miss) {
+                (Absence::Unbound, Some(missed)) => {
+                    *missed = true;
+                    NoTarget::Unprobeable
+                }
+                _ => NoTarget::Missing,
+            };
+            return DescribeOutcome::Described(project(&forward, description, Err(reason)));
+        }
+    };
+    match describe_hit(space, &target, left, template_miss) {
+        // Keep the row for as long as the peer's answer stands.
         DescribeOutcome::Absent(_, persistence) => {
-            let caching = description.contract_caching;
-            let mut kept = crate::forward::project(&forward, description, None);
-            kept.contract_caching = caching.most_restrictive(persistence.caching());
+            let mut kept = project(&forward, description, Err(NoTarget::Missing));
+            kept.contract_caching = kept
+                .contract_caching
+                .most_restrictive(persistence.caching());
             DescribeOutcome::Described(kept)
         }
-        outcome => {
-            outcome.map(|target| crate::forward::project(&forward, description, Some(&target)))
-        }
+        outcome => outcome.map(|target| project(&forward, description, Ok(target))),
     }
 }
 
@@ -539,7 +560,7 @@ pub(crate) fn describe_entry_narrowed(
     entry: &SpaceEntry,
 ) -> (EntryOutcome, crate::narrow::Narrowing) {
     let mut narrowing = crate::narrow::Narrowing::default();
-    let outcome = describe_entry_found(root, entry, &mut narrowing);
+    let outcome = describe_entry_found(root, entry, &mut narrowing, &mut false);
     (outcome, narrowing)
 }
 
@@ -547,6 +568,7 @@ fn describe_entry_found(
     root: &dyn Space,
     entry: &SpaceEntry,
     narrowing: &mut crate::narrow::Narrowing,
+    incomplete: &mut bool,
 ) -> EntryOutcome {
     let unprobeable = EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable));
     let (iri, template_vars) = if let Ok(iri) = Iri::parse(&entry.pattern) {
@@ -583,7 +605,12 @@ fn describe_entry_found(
         Err(reason) => return missed(reason, Persistence::UntilRebind),
     };
     narrowing.clone_from(hit.narrowing());
-    let outcome = describe_hit(root, &hit, crate::forward::MAX_FORWARDS);
+    let outcome = describe_hit(
+        root,
+        &hit,
+        MAX_FORWARDS,
+        template_vars.is_some().then_some(incomplete),
+    );
     if template_vars.is_some()
         && hit.endpoint.name() != entry.endpoint
         && !matches!(&outcome, DescribeOutcome::Described(d) if d.id == entry.endpoint)
@@ -607,6 +634,8 @@ fn describe_entry_found(
 
 /// The same rows and bounds feed both consumers, before filtering or deduplication.
 pub(crate) struct Walk {
+    /// A view retained its row, but its test name missed the target.
+    unprobeable_target: bool,
     pub rows: Vec<(SpaceEntry, EntryOutcome)>,
     /// The narrowing each row's door was found under, by position (ledger #5674): empty
     /// lists, unallocated, for every door no `Narrow` encloses.
@@ -619,7 +648,8 @@ impl Walk {
     /// Whether a name missing from the rows is a name that is not there: every space
     /// listed all its doors, and no listed door's contract is unknown.
     pub(crate) fn is_complete(&self) -> bool {
-        self.gaps.is_empty()
+        !self.unprobeable_target
+            && self.gaps.is_empty()
             && !self
                 .rows
                 .iter()
@@ -633,18 +663,22 @@ pub(crate) fn walk(root: &dyn Space) -> Walk {
     for gap in &listing.gaps {
         caching = caching.most_restrictive(gap.caching());
     }
+    let mut unprobeable_target = false;
     let mut narrowings = Vec::with_capacity(listing.entries.len());
     let rows = listing
         .entries
         .into_iter()
         .map(|entry| {
-            let (outcome, narrowing) = describe_entry_narrowed(root, &entry);
+            let mut narrowing = crate::narrow::Narrowing::default();
+            let outcome =
+                describe_entry_found(root, &entry, &mut narrowing, &mut unprobeable_target);
             caching = caching.most_restrictive(outcome.caching());
             narrowings.push(narrowing);
             (entry, outcome)
         })
         .collect();
     Walk {
+        unprobeable_target,
         rows,
         narrowings,
         gaps: listing.gaps,

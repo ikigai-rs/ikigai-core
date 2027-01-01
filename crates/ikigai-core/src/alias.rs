@@ -1458,6 +1458,10 @@ impl AliasTable {
         for (place, &index) in hop.rules().iter().enumerate() {
             let rule = self.rules.get(index)?;
             let (next, captures) = rule.apply_capturing(current.as_str())?;
+            // Prefix rewrites carry the rest of the name through. A fixed
+            // exact rewrite ends any dependence on the test name.
+            forward.target_from_captures = (place == 0 || forward.target_from_captures)
+                && (rule.kind == RuleKind::Prefix || rule.request.target.is_some());
             if rule.is_named_request() {
                 if forward.verb.is_none() {
                     forward.verb = rule.request.verb;
