@@ -39,13 +39,15 @@ fn scopes(cap: &Capability) -> Option<Vec<String>> {
     cap.scopes().map(|s| s.iter().cloned().collect())
 }
 
-// Match the design note's reference implementation: compare nonempty slash-separated
-// components, with no filesystem lookup or interpretation of dot components.
+// Compare nonempty slash-separated components without resolving the path.
 fn allowed(cap: &Capability, path: &str) -> bool {
     if cap.is_root() {
         return true;
     }
     let names: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
+    if names.iter().any(|&part| matches!(part, "." | "..")) {
+        return false;
+    }
     let mut best: Option<(usize, bool)> = None;
     for scope in cap.scopes().unwrap() {
         if let Some(rule) = scope.strip_prefix(PREFIX) {
@@ -204,6 +206,22 @@ fn reference_rule_is_observed_through_the_kernel() {
         run(&capability(&json!(["urn:cap:other"])), "rules", "/home/a"),
         (Err(Error::Denied(_)), false)
     ));
+}
+
+#[test]
+fn parent_components_cannot_escape_a_grant_or_bypass_an_exclusion() {
+    let cap = capability(&json!([
+        "urn:cap:docs:read:/home",
+        "urn:cap:docs:read:-/home/secret"
+    ]));
+    let paths = ["/home/../etc/passwd", "/home/x/../secret/key"];
+    let results = paths.map(|path| run(&cap, "rules", path));
+    assert!(
+        results
+            .iter()
+            .all(|result| matches!(result, (Err(Error::Denied(_)), true))),
+        "{results:?}"
+    );
 }
 
 #[test]

@@ -34,6 +34,68 @@
     },
     {
       "capability": [
+        "urn:cap:docs:read:/home"
+      ],
+      "expect": {
+        "denied": "capability does not grant `read` on `/home/../etc/passwd`"
+      },
+      "path": "/home/../etc/passwd"
+    },
+    {
+      "capability": [
+        "urn:cap:docs:read:/home",
+        "urn:cap:docs:read:-/home/secret"
+      ],
+      "expect": {
+        "denied": "capability does not grant `read` on `/home/x/../secret/key`"
+      },
+      "path": "/home/x/../secret/key"
+    },
+    {
+      "capability": [
+        "urn:cap:docs:read:/home"
+      ],
+      "expect": {
+        "denied": "capability does not grant `read` on `/home/x/../a`"
+      },
+      "path": "/home/x/../a"
+    },
+    {
+      "capability": [
+        "urn:cap:docs:read:/home"
+      ],
+      "expect": {
+        "denied": "capability does not grant `read` on `/home/./a`"
+      },
+      "path": "/home/./a"
+    },
+    {
+      "capability": [
+        "urn:cap:docs:read:/home"
+      ],
+      "expect": {
+        "resolved": "resolved"
+      },
+      "path": "/home/..a"
+    },
+    {
+      "capability": [
+        "urn:cap:docs:read:/home"
+      ],
+      "expect": {
+        "resolved": "resolved"
+      },
+      "path": "/home/..."
+    },
+    {
+      "capability": null,
+      "expect": {
+        "resolved": "resolved"
+      },
+      "path": "/home/../etc/passwd"
+    },
+    {
+      "capability": [
         "urn:cap:docs:read:/home",
         "urn:cap:docs:read:-/home/secret"
       ],
