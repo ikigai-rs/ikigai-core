@@ -20,7 +20,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use ikigai_core::{Denial, Error, FailureClass, Iri, Verb};
+use ikigai_core::{Denial, Error, FailureClass, Iri, LoopMount, Verb};
 use serde_json::{json, Map, Value};
 
 const CASES: &str = concat!(
@@ -41,8 +41,8 @@ const ABOUT: &str = "Failure-class vectors (ledger #1546) computed from \
      the wire form), `attempts` and `elapsed_ms` (Error::attempts and Error::elapsed_millis: a \
      gave-up's attempt count and its time spent in whole milliseconds rounded DOWN, null for \
      every other kind) and `json` (Error::to_json, the JSON face Error::from_json reads back). The rest is the DECIDED table this file pins for the faces (decision 4 of \
-     ledger #1546): `wire_tag` is the wire v9 discriminant (0-8 as today, 9-14 appended; \
-     ikigai-wire owns the encoding), and `http` is the edge's answer: `status`, and \
+     ledger #1546): `wire_tag` is the wire discriminant (0-8 as today, 9-14 appended in v9, \
+     15 `looped` in v12; ikigai-wire owns the encoding), and `http` is the edge's answer: `status`, and \
      `retry_after`, the Retry-After header in delay-seconds rounded up and never 0, null when \
      no header is sent. `classes` lists every class with its vocabulary individual.";
 
@@ -95,6 +95,16 @@ fn error_of(name: &Value, spec: &Value) -> Error {
             depth: spec["depth"].as_u64().expect("a depth") as u32,
             target: Iri::parse(s("target")).expect("an IRI"),
         },
+        "looped" => Error::Looped {
+            target: Iri::parse(s("target")).expect("an IRI"),
+            hosts: spec["hosts"].as_u64().expect("a host count") as u32,
+            through: spec.get("through").map(|mount| {
+                LoopMount::new(
+                    mount["prefix"].as_str().expect("a prefix"),
+                    mount["origin"].as_str().expect("an origin"),
+                )
+            }),
+        },
         "retry-after" => Error::RetryAfter {
             delay: spec["delay_us"].as_u64().map(Duration::from_micros),
             detail: s("detail"),
@@ -137,6 +147,7 @@ fn wire_tag(error: &Error) -> u8 {
         Error::Refused(_) => 12,
         Error::Unsupported { .. } => 13,
         Error::GaveUp { .. } => 14,
+        Error::Looped { .. } => 15,
         other => panic!("no decided wire tag for `{}`", other.kind()),
     }
 }
@@ -144,7 +155,8 @@ fn wire_tag(error: &Error) -> u8 {
 /// The edge's status (decision 4): Timeout 504, OverBudget 422, Refused 502, DepthExceeded
 /// and Endpoint 500, RetryAfter 429; Unsupported 405 for a verb and 501 for a facility.
 /// GaveUp 503 (ledger #3386): the dependency stayed away through every attempt, which is
-/// what Unavailable says of one.
+/// what Unavailable says of one. Looped 508 Loop Detected (RFC 5842; ledger #5606, the
+/// mount-crossing note's section 3.1).
 fn http_status(error: &Error) -> u16 {
     match error {
         Error::Unresolved(_) | Error::NotFound(_) => 404,
@@ -160,6 +172,7 @@ fn http_status(error: &Error) -> u16 {
         Error::Unsupported { verb: Some(_), .. } => 405,
         Error::Unsupported { verb: None, .. } => 501,
         Error::Endpoint(_) | Error::DepthExceeded { .. } => 500,
+        Error::Looped { .. } => 508,
         other => panic!("no decided status for `{}`", other.kind()),
     }
 }
@@ -250,6 +263,7 @@ fn the_vectors_cover_every_kind_and_every_class() {
         "refused",
         "unsupported",
         "gave-up",
+        "looped",
     ]
     .into();
     assert_eq!(kinds, expected);
@@ -342,6 +356,21 @@ fn the_vectors_pin_the_rules_that_are_easiest_to_get_wrong() {
         once,
         json!("gave up after 1 attempt over 250 ms: unavailable: connection refused")
     );
+    // A loop refusal is its own status and wire tag, and names a mount only when one is set
+    // (ledger #5606).
+    let named = row("looped/through-a-mount-the-caller-may-list");
+    assert_eq!(named["http"], json!({"status": 508, "retry_after": null}));
+    assert_eq!(named["wire_tag"], json!(15));
+    assert_eq!(named["class"], json!("permanent"));
+    assert!(named["display"]
+        .as_str()
+        .unwrap()
+        .contains("change the mount urn:shared: on this host (to b.sock)"));
+    let unnamed = row("looped/no-mount-named");
+    assert!(unnamed["display"].as_str().unwrap().contains(
+        ", 1 host later. A mount sends it round; change a mount on a host this request passed."
+    ));
+    assert_eq!(unnamed["json"].get("through"), None);
     // Every other kind carries no numbers of a give-up.
     assert_eq!(row("unavailable")["attempts"], json!(null));
     assert_eq!(row("timeout")["elapsed_ms"], json!(null));

@@ -18,7 +18,7 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
 
 - **Error messages**: the `Display` of `Error` (`crates/ikigai-core/src/error.rs`), which every
   host prints or serves, for example ``missing required argument `name` ``, ``invalid argument
-  `as`: …``, `no endpoint resolved for urn:…`, `denied: …`, `not found: …`, `gone: …`, `gave up after 9 attempts over 120000 ms: …`; and the
+  `as`: …``, `no endpoint resolved for urn:…`, `denied: …`, `not found: …`, `gone: …`, `gave up after 9 attempts over 120000 ms: …`, `loop: the request for urn:… came back to a host it had already passed, 2 hosts later. …`; and the
   `Display` of the smaller error types (`AliasRefusal` and `AliasParseError` in `alias.rs`,
   `DeclarationError` in `declare.rs`, `TemplateError` in `grammar.rs`, `CacheConfigError`,
   `ContentIdError`, `PrincipalError`, `DynamicRefusal`, and `IdempotencyKeyError` and
@@ -86,8 +86,15 @@ that remain blocked:
 
 - An error names what it is about: a missing or invalid argument by its name, an unresolved
   target and a depth refusal by the IRI, a retry that gave up by its attempts and its time in
-  milliseconds (since 2026-11-10). The first words say the kind of failure in words (`denied:`,
-  `not found:`, `gone:`, `conflict:`, `timeout:`, `refused:`, `gave up`), never a code alone.
+  milliseconds (since 2026-11-10), a loop refusal by the target, the number of hosts it passed
+  and, where the caller may list it, the mount to change (since 2027-01-01, ledger #5606). The
+  first words say the kind of failure in words (`denied:`, `not found:`, `gone:`, `conflict:`,
+  `timeout:`, `refused:`, `gave up`, `loop:`), never a code alone.
+- A loop refusal says in whole words what happened and what to change: the request came back
+  to a host it had already passed, a mount sends it round, which mount to change when the caller
+  may know it (or "a mount on a host this request passed" when not), and that each mount stays as
+  it is until someone does. It says `1 host`, not `1 hosts`. Its meaning is never in the 508
+  status or the `looped` kind word alone.
 - A kernel operation asked for a face it does not serve refuses with a sentence that names the
   face it was asked for, the operation, and the faces it does serve.
 - Keep built-in messages and `text/plain` faces readable without color, terminal escapes or
@@ -179,4 +186,5 @@ technology, if you are comfortable sharing them. Anything security-sensitive goe
 | 2026-11-28 | List the practice text face of `ikigai_vocab::practices` and record its test (ledger #4562). |
 | 2026-12-31 | Document when an endpoint can cache a count or size refusal (ledger #5677). Runtime error text is unchanged. Documentation comprehension and assistive technology checks remain blocked. |
 | 2026-12-31 | List the chain as text, and the `+` that marks a corridor that crosses a mount in the trace's scope note and in `explain` (ledger #5659). |
+| 2027-01-01 | List the loop refusal `Error::Looped` (ledger #5606): its sentence in both forms, the `loop:` first word, `1 host` in the singular, and the `ik:hostsPassed` prose. Its exact text is tested (`crates/ikigai-core/tests/mount_path.rs`, `the_loop_refusal_reads_as_the_note_drafted_it`, and the shared vectors). Comprehension and assistive technology checks remain blocked. |
 | 2027-01-01 | List the narrowed space: its refusal is the floor's sentence, `explain`'s kind word `narrow`, and the `ik:Narrow` and `ik:narrowsTo` prose (ledger #5674). Second round: the `validate` ambiguity sentence for doors that narrow differently, and the corrected `ik:Narrow` comment for an empty list. Third round: no new text; the chain line is stated not to name a level's narrowing. |

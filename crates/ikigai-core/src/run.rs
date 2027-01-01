@@ -711,6 +711,30 @@ pub struct IssueContext {
     /// Crate-private, as `with_grant` is: an endpoint that could set it could read
     /// another endpoint's delegation.
     pub(crate) issuer_grant: Option<Arc<crate::grant::Grant>>,
+    /// What a host carries with the run (ledger #5606): the depth of the issuer it arrives
+    /// from and the host's opaque path value. One pointer, so a run that carries neither
+    /// costs the resolution path's frames nothing beyond it (`tests/nesting_stack.rs`).
+    host: Option<Arc<HostCarry>>,
+}
+
+/// What [`IssueContext::with_depth`] and [`IssueContext::with_path`] set.
+#[derive(Clone, Default)]
+struct HostCarry {
+    /// The depth of the issuer this run arrives from, when it is not the host's own: what a
+    /// server reads from a forwarded call. Taken by the kernel when it admits the top-level
+    /// request, which runs one deeper.
+    arrived_at: Option<u32>,
+    /// The host's path value, inherited unchanged by every sub-request of the run.
+    path: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl fmt::Debug for HostCarry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostCarry")
+            .field("arrived_at", &self.arrived_at)
+            .field("path", &self.path.as_ref().map(|_| ".."))
+            .finish()
+    }
 }
 
 /// A body attached to a run by content id ([`IssueContext::attached`]).
@@ -806,6 +830,99 @@ impl IssueContext {
             None => MemoryBudget::new(bytes),
         });
         self
+    }
+
+    /// Start the run as a sub-request of an issuer at `depth` (builder, ledger #5606): what
+    /// a server reads from a call another host forwarded, so the kernel's nesting budget
+    /// ([`Kernel::with_max_depth`](crate::Kernel::with_max_depth)) holds across hosts and
+    /// not only inside one. The request runs at `depth + 1`, as a sub-request of that
+    /// issuer would, and [`Invocation::depth`](crate::Invocation::depth) reads that back;
+    /// each of its sub-requests is one deeper again. Past the budget it is refused with
+    /// [`Error::DepthExceeded`](crate::Error::DepthExceeded) before anything resolves, and
+    /// is never stored. At `u32::MAX` there is no deeper depth: it is refused with
+    /// `depth: u32::MAX`, never wrapped to 0.
+    ///
+    /// Pass the depth as received; the request runs one deeper. It is still the outermost
+    /// request of this kernel's run: validated under
+    /// [`Kernel::with_cut_retries`](crate::Kernel::with_cut_retries), and spending no
+    /// unit of its own request limit.
+    ///
+    /// With none set, a request the host issues runs at 0, as before. A later call
+    /// replaces an earlier one; the kernel reads it once, at the top-level request, and
+    /// [`depth`](Self::depth) is `None` after.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use futures::executor::block_on;
+    /// use ikigai_core::{
+    ///     Capability, EndpointSpace, Error, Exact, FnEndpoint, IssueContext, Iri, Kernel,
+    ///     ReprType, Representation, Request, Verb,
+    /// };
+    ///
+    /// let depth = FnEndpoint::new("depth", |inv| {
+    ///     Ok(Representation::new(ReprType::new("text/plain"), inv.depth().to_string().into_bytes()))
+    /// });
+    /// let kernel = Kernel::new(Arc::new(EndpointSpace::new().bind(Exact::new("urn:depth"), depth)))
+    ///     .with_max_depth(64);
+    /// let read = || Request::new(Verb::Source, Iri::parse("urn:depth").unwrap());
+    /// let root = Capability::root();
+    /// let at = |n| block_on(kernel.issue_with_context(read(), &root, IssueContext::new().with_depth(n)));
+    /// assert_eq!(at(63).unwrap().bytes, b"64");
+    /// assert!(matches!(at(64), Err(Error::DepthExceeded { depth: 65, .. })));
+    /// assert!(matches!(at(u32::MAX), Err(Error::DepthExceeded { depth: u32::MAX, .. })));
+    /// ```
+    pub fn with_depth(mut self, depth: u32) -> Self {
+        let mut host = self.host.as_deref().cloned().unwrap_or_default();
+        host.arrived_at = Some(depth);
+        self.host = Some(Arc::new(host));
+        self
+    }
+
+    /// The issuer depth set by [`with_depth`](Self::with_depth), `None` when the run
+    /// starts with the host, and once the kernel has admitted it.
+    pub fn depth(&self) -> Option<u32> {
+        self.host.as_ref()?.arrived_at
+    }
+
+    /// Taken by the kernel at the top-level request: the depth it runs at.
+    pub(crate) fn take_arrival(&mut self) -> Option<u32> {
+        let arrived = self.depth()?;
+        let mut host = self.host.as_deref().cloned().unwrap_or_default();
+        host.arrived_at = None;
+        self.host = Some(Arc::new(host));
+        Some(arrived)
+    }
+
+    /// Carry `path` with the run (builder, ledger #5606): a value the kernel never reads,
+    /// handed unchanged to every sub-request of the run and readable from each
+    /// invocation as [`Invocation::path`](crate::Invocation::path). What a host puts here
+    /// is its own: the mount-crossing note's path of hosts a forwarded request has taken,
+    /// so the mount endpoint that forwards a sub-request can carry it on. It is not in any
+    /// cache key, so it must not change what an endpoint answers, only whether it
+    /// answers at all. A later call replaces an earlier one.
+    ///
+    /// ```
+    /// use ikigai_core::IssueContext;
+    ///
+    /// #[derive(Debug, PartialEq)]
+    /// struct Via(u32);
+    ///
+    /// let run = IssueContext::new().with_path(Via(3));
+    /// assert_eq!(run.path::<Via>(), Some(&Via(3)));
+    /// assert_eq!(run.path::<String>(), None, "read back only as the type it was set as");
+    /// assert_eq!(IssueContext::new().path::<Via>(), None);
+    /// ```
+    pub fn with_path<T: std::any::Any + Send + Sync>(mut self, path: T) -> Self {
+        let mut host = self.host.as_deref().cloned().unwrap_or_default();
+        host.path = Some(Arc::new(path));
+        self.host = Some(Arc::new(host));
+        self
+    }
+
+    /// The run's path value ([`with_path`](Self::with_path)) as `T`, or `None` when it
+    /// carries none or one of another type.
+    pub fn path<T: std::any::Any>(&self) -> Option<&T> {
+        self.host.as_ref()?.path.as_ref()?.downcast_ref::<T>()
     }
 
     /// Limit the number of sub-requests in this run. Clones share the pool; repeated
@@ -905,6 +1022,7 @@ impl IssueContext {
             // Admitted into a new invocation: whose grant it is, the kernel sets from the
             // table, never from the context the request arrived with (ledger #4856).
             issuer_grant: None,
+            host: self.host,
         }
     }
 

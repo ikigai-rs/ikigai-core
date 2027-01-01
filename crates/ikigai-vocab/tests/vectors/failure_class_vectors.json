@@ -1,5 +1,5 @@
 {
-  "about": "Failure-class vectors (ledger #1546) computed from tests/vectors/failure_class_cases.json by crates/ikigai-vocab/tests/failure_class_vectors.rs, which fails if this file differs from what it computes. Per case, ikigai-core computes `kind` (Error::kind), `class` (Error::class, a FailureClass word), `transient` (Error::is_transient), `display` (the Display form a v8 peer receives inside Endpoint) and `retry_after_ms` (Error::retry_after_millis: the delay in whole milliseconds rounded UP, the wire form), `attempts` and `elapsed_ms` (Error::attempts and Error::elapsed_millis: a gave-up's attempt count and its time spent in whole milliseconds rounded DOWN, null for every other kind) and `json` (Error::to_json, the JSON face Error::from_json reads back). The rest is the DECIDED table this file pins for the faces (decision 4 of ledger #1546): `wire_tag` is the wire v9 discriminant (0-8 as today, 9-14 appended; ikigai-wire owns the encoding), and `http` is the edge's answer: `status`, and `retry_after`, the Retry-After header in delay-seconds rounded up and never 0, null when no header is sent. `classes` lists every class with its vocabulary individual.",
+  "about": "Failure-class vectors (ledger #1546) computed from tests/vectors/failure_class_cases.json by crates/ikigai-vocab/tests/failure_class_vectors.rs, which fails if this file differs from what it computes. Per case, ikigai-core computes `kind` (Error::kind), `class` (Error::class, a FailureClass word), `transient` (Error::is_transient), `display` (the Display form a v8 peer receives inside Endpoint) and `retry_after_ms` (Error::retry_after_millis: the delay in whole milliseconds rounded UP, the wire form), `attempts` and `elapsed_ms` (Error::attempts and Error::elapsed_millis: a gave-up's attempt count and its time spent in whole milliseconds rounded DOWN, null for every other kind) and `json` (Error::to_json, the JSON face Error::from_json reads back). The rest is the DECIDED table this file pins for the faces (decision 4 of ledger #1546): `wire_tag` is the wire discriminant (0-8 as today, 9-14 appended in v9, 15 `looped` in v12; ikigai-wire owns the encoding), and `http` is the edge's answer: `status`, and `retry_after`, the Retry-After header in delay-seconds rounded up and never 0, null when no header is sent. `classes` lists every class with its vocabulary individual.",
   "cases": [
     {
       "attempts": null,
@@ -265,6 +265,64 @@
       "retry_after_ms": null,
       "transient": false,
       "wire_tag": 9
+    },
+    {
+      "attempts": null,
+      "class": "permanent",
+      "display": "loop: the request for urn:shared:x came back to a host it had already passed, 2 hosts later. A mount sends it round; change the mount urn:shared: on this host (to b.sock), or a mount on a host it leads to. Each mount stays as it is until you do.",
+      "elapsed_ms": null,
+      "error": {
+        "hosts": 2,
+        "kind": "looped",
+        "target": "urn:shared:x",
+        "through": {
+          "origin": "b.sock",
+          "prefix": "urn:shared:"
+        }
+      },
+      "http": {
+        "retry_after": null,
+        "status": 508
+      },
+      "json": {
+        "hosts": 2,
+        "kind": "looped",
+        "target": "urn:shared:x",
+        "through": {
+          "origin": "b.sock",
+          "prefix": "urn:shared:"
+        }
+      },
+      "kind": "looped",
+      "name": "looped/through-a-mount-the-caller-may-list",
+      "retry_after_ms": null,
+      "transient": false,
+      "wire_tag": 15
+    },
+    {
+      "attempts": null,
+      "class": "permanent",
+      "display": "loop: the request for urn:shared:x came back to a host it had already passed, 1 host later. A mount sends it round; change a mount on a host this request passed. Each mount stays as it is until you do.",
+      "elapsed_ms": null,
+      "error": {
+        "hosts": 1,
+        "kind": "looped",
+        "target": "urn:shared:x"
+      },
+      "http": {
+        "retry_after": null,
+        "status": 508
+      },
+      "json": {
+        "hosts": 1,
+        "kind": "looped",
+        "target": "urn:shared:x"
+      },
+      "kind": "looped",
+      "name": "looped/no-mount-named",
+      "retry_after_ms": null,
+      "transient": false,
+      "wire_tag": 15
     },
     {
       "attempts": null,

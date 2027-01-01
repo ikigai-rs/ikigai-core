@@ -414,6 +414,93 @@ pub enum Error {
         /// The last attempt's error, as it displayed.
         detail: String,
     },
+    /// The request **came back to a host it had already passed** (ledger #5606; the
+    /// mount-crossing note, section 3.1): a mount on one host leads to a host whose mount
+    /// leads back, so the same request would go round without end. Class
+    /// [`Permanent`](FailureClass::Permanent): re-issuing it takes the same path until
+    /// someone changes a mount. Neither mount is wrong on its own, and neither changes
+    /// because of this refusal.
+    ///
+    /// **Never cached**, not even by an endpoint that propagates it after stating a
+    /// failure expiry (`Invocation::failure_expires_at`), as
+    /// [`DepthExceeded`](Error::DepthExceeded): a refusal stored past a fix to the mount
+    /// would outlive the fix. A composite that catches it and answers with a fallback is
+    /// uncacheable, as for any failure the kernel did not store.
+    ///
+    /// Its display says what happened and what to change, in whole words, with the target
+    /// and the mount in the sentence itself, so a caller who asked for no trace still reads
+    /// it (`ACCESSIBILITY.md`):
+    ///
+    /// ```
+    /// use ikigai_core::{Error, FailureClass, Iri, LoopMount};
+    ///
+    /// let named = Error::Looped {
+    ///     target: Iri::parse("urn:shared:x").unwrap(),
+    ///     hosts: 2,
+    ///     through: Some(LoopMount::new("urn:shared:", "b.sock")),
+    /// };
+    /// assert_eq!(
+    ///     named.to_string(),
+    ///     "loop: the request for urn:shared:x came back to a host it had already passed, \
+    ///      2 hosts later. A mount sends it round; change the mount urn:shared: on this host \
+    ///      (to b.sock), or a mount on a host it leads to. Each mount stays as it is until you do."
+    /// );
+    /// let unnamed = Error::Looped { target: Iri::parse("urn:shared:x").unwrap(), hosts: 2, through: None };
+    /// assert_eq!(
+    ///     unnamed.to_string(),
+    ///     "loop: the request for urn:shared:x came back to a host it had already passed, \
+    ///      2 hosts later. A mount sends it round; change a mount on a host this request \
+    ///      passed. Each mount stays as it is until you do."
+    /// );
+    /// assert_eq!(named.class(), FailureClass::Permanent);
+    /// assert_eq!(named.kind(), "looped");
+    /// ```
+    Looped {
+        /// The name the caller asked for: the target of the request the refusing host
+        /// was serving, rewritten at each host on the way back to that host's own.
+        target: Iri,
+        /// How many hosts the request had passed when it came back: the count of tags on
+        /// its path. A caller can already learn it from the depth.
+        hosts: u32,
+        /// The mount this host would have the caller change, when the caller may list
+        /// rows under its prefix; `None` otherwise. Replaced, never appended to, at each
+        /// host on the way back, so a mount behind another host is never named.
+        through: Option<LoopMount>,
+    },
+}
+
+/// The mount an [`Error::Looped`] names (the mount-crossing note, section 3.2): its prefix
+/// on the host that answered the caller, and the origin label `list` already shows for it.
+///
+/// ```
+/// use ikigai_core::LoopMount;
+///
+/// let mount = LoopMount::new("urn:shared:", "b.sock");
+/// assert_eq!(mount.prefix(), "urn:shared:");
+/// assert_eq!(mount.origin(), "b.sock");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopMount(
+    // One pointer, so `Error` stays the size it was: every `Result` on the resolution path
+    // carries it, and its frames are what a 2 MiB thread must hold (`tests/nesting_stack.rs`).
+    std::sync::Arc<(String, String)>,
+);
+
+impl LoopMount {
+    /// The mount under `prefix`, whose peer `list` shows as `origin`.
+    pub fn new(prefix: impl Into<String>, origin: impl Into<String>) -> Self {
+        LoopMount(std::sync::Arc::new((prefix.into(), origin.into())))
+    }
+
+    /// The prefix the mount is under on this host.
+    pub fn prefix(&self) -> &str {
+        &self.0 .0
+    }
+
+    /// The origin label of the peer it leads to.
+    pub fn origin(&self) -> &str {
+        &self.0 .1
+    }
 }
 
 /// **Who may repeat a failure, and when** (ledger #200, #1546; the retry-authority note,
@@ -551,6 +638,7 @@ impl Error {
     ///     (Error::Timeout("slow".into()), FailureClass::Transient),
     ///     (Error::Unavailable("down".into()), FailureClass::Transient),
     ///     (Error::DepthExceeded { depth: 65, target: Iri::parse("urn:x").unwrap() }, FailureClass::Permanent),
+    ///     (Error::Looped { target: Iri::parse("urn:x").unwrap(), hosts: 2, through: None }, FailureClass::Permanent),
     ///     (Error::RetryAfter { delay: Some(Duration::from_secs(30)), detail: "limited".into() }, FailureClass::RetryAfter),
     ///     (Error::OverBudget { detail: "past 5000 ms".into() }, FailureClass::OverBudget),
     ///     (Error::Refused("401".into()), FailureClass::Refused),
@@ -579,6 +667,7 @@ impl Error {
             | Error::Gone(_)
             | Error::Conflict(_)
             | Error::DepthExceeded { .. }
+            | Error::Looped { .. }
             | Error::Unsupported { .. } => FailureClass::Permanent,
         }
     }
@@ -737,6 +826,18 @@ impl Error {
             Error::DepthExceeded { depth, target } => {
                 json!({ "depth": depth, "target": target.as_str() })
             }
+            Error::Looped {
+                target,
+                hosts,
+                through,
+            } => match through {
+                Some(mount) => json!({
+                    "target": target.as_str(),
+                    "hosts": hosts,
+                    "through": { "prefix": mount.prefix(), "origin": mount.origin() },
+                }),
+                None => json!({ "target": target.as_str(), "hosts": hosts }),
+            },
             Error::RetryAfter { detail, .. } => match self.retry_after_millis() {
                 Some(ms) => json!({ "retry_after_ms": ms, "detail": detail }),
                 None => json!({ "detail": detail }),
@@ -813,6 +914,13 @@ impl Error {
             ("attempts", self.attempts().map(u64::from)),
             ("elapsedMillis", self.elapsed_millis()),
             ("retryAfterMillis", self.retry_after_millis()),
+            (
+                "hostsPassed",
+                match self {
+                    Error::Looped { hosts, .. } => Some(u64::from(*hosts)),
+                    _ => None,
+                },
+            ),
         ];
         for (property, value) in counts {
             if let Some(value) = value {
@@ -900,6 +1008,26 @@ impl Error {
                 })?,
                 target: iri("target")?,
             },
+            "looped" => Error::Looped {
+                target: iri("target")?,
+                hosts: u32::try_from(whole("hosts")?).map_err(|_| {
+                    invalid("hosts", "expected a whole number from 0 to 4294967295")
+                })?,
+                through: match value.get("through") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(mount) => {
+                        let part = |field: &str| -> Result<String> {
+                            mount[field].as_str().map(str::to_string).ok_or_else(|| {
+                                invalid(
+                                    "through",
+                                    &format!("expected an object with a string `{field}`"),
+                                )
+                            })
+                        };
+                        Some(LoopMount::new(part("prefix")?, part("origin")?))
+                    }
+                },
+            },
             "retry-after" => Error::RetryAfter {
                 delay: millis("retry_after_ms")?,
                 detail: text("detail")?,
@@ -960,6 +1088,7 @@ impl Error {
     ///     (Error::Timeout("slow".into()), "timeout"),
     ///     (Error::Unavailable("down".into()), "unavailable"),
     ///     (Error::DepthExceeded { depth: 65, target: Iri::parse("urn:x").unwrap() }, "depth-exceeded"),
+    ///     (Error::Looped { target: Iri::parse("urn:x").unwrap(), hosts: 2, through: None }, "looped"),
     ///     (Error::RetryAfter { delay: None, detail: "limited".into() }, "retry-after"),
     ///     (Error::OverBudget { detail: "past 5000 ms".into() }, "over-budget"),
     ///     (Error::Refused("401".into()), "refused"),
@@ -987,6 +1116,7 @@ impl Error {
             Error::Timeout(_) => "timeout",
             Error::Unavailable(_) => "unavailable",
             Error::DepthExceeded { .. } => "depth-exceeded",
+            Error::Looped { .. } => "looped",
             Error::RetryAfter { .. } => "retry-after",
             Error::OverBudget { .. } => "over-budget",
             Error::Refused(_) => "refused",
@@ -1015,6 +1145,29 @@ impl fmt::Display for Error {
                 f,
                 "nesting budget exceeded: sub-request for {target} would run at depth {depth}"
             ),
+            Error::Looped {
+                target,
+                hosts,
+                through,
+            } => {
+                let noun = if *hosts == 1 { "host" } else { "hosts" };
+                write!(
+                    f,
+                    "loop: the request for {target} came back to a host it had already \
+                     passed, {hosts} {noun} later. A mount sends it round; "
+                )?;
+                match through {
+                    Some(mount) => write!(
+                        f,
+                        "change the mount {} on this host (to {}), or a mount on a host it \
+                         leads to.",
+                        mount.prefix(),
+                        mount.origin()
+                    )?,
+                    None => f.write_str("change a mount on a host this request passed.")?,
+                }
+                f.write_str(" Each mount stays as it is until you do.")
+            }
             Error::RetryAfter {
                 delay: None,
                 detail,
