@@ -181,6 +181,30 @@ cargo test -p ikigai-vocab --test contract_vectors -- --ignored
 A face picks the new vectors up by copying the file again; devtools' `vector-drift`
 compares the copies with this one.
 
+# Shared handler capability vectors
+
+`handler_capability_vectors.json` pins the caller view and the reference path ACL in
+[the design note](https://github.com/ikigai-rs/ikigai-python/blob/daf095d/docs/design/handler-capability.md)
+(ledger #4393). Copy it verbatim to `tests/vectors/handler_capability_vectors.json` in
+ikigai-python and `tests/handler_capability_vectors.json` in ikigai-ts; add both copies to
+devtools' `vector-drift`. The JSON files in this directory are checked out with LF.
+`handler_capability_cases.json` supplies the inputs; `tests/handler_capability_vectors.rs`
+issues every case through a kernel and checks the committed bytes. Regenerate with
+`cargo test -p ikigai-vocab --test handler_capability_vectors -- --ignored`.
+
+| Section | Inputs | Expected result |
+|---|---|---|
+| `sees` | `call`, `capability` | `sees` is the sorted scope list, or `null` for root. `Issue` uses root; the other forms carry the stated capability. |
+| `under` | `capability`, `prefix` | `under` is the sorted held scopes beginning with the prefix, including exclusions; root yields an empty list. |
+| `rules` | `capability`, `path` | `expect` is `{"resolved":"resolved"}`, `{"denied":message}` from the handler, or `{"floor":[scopes],"entered":false}` from the kernel floor. |
+
+A capability is `null` for root or an array of scope strings. The reference ACL treats a
+directory as containing paths whose nonempty slash-separated components start with its own;
+the deepest matching rule wins, a denial wins a tie, and no match denies. Root allows everything. The handler
+performs no filesystem lookup. A scope containing only an exclusion satisfies the kernel's
+family floor today; the handler then denies it. `sees` models the wire call forms by choosing
+root or the carried capability before kernel issuance; the faces must test their own dispatch.
+
 # Shared capability vectors
 
 `capability_vectors.json` is what ikigai-core decides about **capability coverage** and the

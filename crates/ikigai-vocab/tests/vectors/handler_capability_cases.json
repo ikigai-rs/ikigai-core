@@ -1,0 +1,24 @@
+{
+  "sees": [
+    {"call": "Issue", "capability": ["urn:cap:x"]},
+    {"call": "IssueAs", "capability": ["urn:cap:x", "urn:cap:docs:read:-/a"]},
+    {"call": "IssueTraced", "capability": ["urn:cap:x", "urn:cap:docs:read:-/a"]},
+    {"call": "IssueWith", "capability": ["urn:cap:x", "urn:cap:docs:read:-/a"]}
+  ],
+  "under": [
+    {"capability": ["urn:cap:docs:read:/a", "urn:cap:net:h"], "prefix": "urn:cap:docs:read:"},
+    {"capability": null, "prefix": "urn:cap:docs:read:"},
+    {"capability": ["urn:cap:docs:read:/z", "urn:cap:docs:read:-/a", "urn:cap:net:h"], "prefix": "urn:cap:docs:read:"}
+  ],
+  "rules": [
+    {"capability": ["urn:cap:docs:read:/home"], "path": "/home/a"},
+    {"capability": ["urn:cap:docs:read:/home"], "path": "/home2/a"},
+    {"capability": ["urn:cap:docs:read:/home"], "path": "//home//a"},
+    {"capability": ["urn:cap:docs:read:/home", "urn:cap:docs:read:-/home/secret"], "path": "/home/secret/key"},
+    {"capability": ["urn:cap:docs:read:/home", "urn:cap:docs:read:-/home"], "path": "/home/a"},
+    {"capability": ["urn:cap:docs:read:-/home", "urn:cap:docs:read:/home/public"], "path": "/home/public/a"},
+    {"capability": ["urn:cap:docs:read:-/home"], "path": "/home/a"},
+    {"capability": null, "path": "/home/a"},
+    {"capability": ["urn:cap:other"], "path": "/home/a"}
+  ]
+}
