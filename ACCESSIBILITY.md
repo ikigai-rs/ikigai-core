@@ -35,6 +35,9 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   face. The line names the arguments and says, in words, whether the kernel would refuse, note
   or ignore them, or why it does not check them. A control character in a name is shown escaped
   on that line.
+- **Answer digests** (ledger #5709): when a tracer asks, the trace note `digest = b3:…`
+  (`DIGEST_NOTE`), lowercase hex after a fixed prefix, or the word `stream` for an answer not
+  yet read. Plain text, no color; a failure keeps its class as a word in its own note.
 - **The chain as text** (the `Display` of `Scope`, `src/space.rs`): the trace's `scope` note
   (`SCOPE_NOTE`) and the `chain` line of `urn:kernel:explain` print the chain in the order it is
   consulted, space-separated, ending in the word `root` or `severed`. A corridor marked as

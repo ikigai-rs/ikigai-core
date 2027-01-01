@@ -4,6 +4,17 @@
 
 ### Added
 
+- **A traced event can carry the digest of its answer** (ledger #5709). `Tracer::wants_digests`
+  (default `false`) asks for it; the event then has a `("digest", "b3:…")` note
+  (`DIGEST_NOTE`), the `ContentId` of the bytes the caller received, a cache hit included. A
+  stream is never read to be hashed: its note says `stream` (`DIGEST_STREAM`). A failure or
+  refusal has no digest; its class stays in its `failed`, `denied`, `depth` or `limited` note.
+  A tracer that does not ask computes no hash. `digest` joins the keys an endpoint cannot set
+  with `trace_note`. `Tracer::sent` (default: nothing) is called when a request is sent
+  to its endpoint, with the span its event will carry, so a write sent and never answered
+  shows as sent with no event: its outcome is unknown. A tracer that wraps another must
+  pass `wants_digests` and `sent` through.
+
 - Shared handler capability vectors computed through the kernel pin the caller view and
   reference path ACL for the Python and TypeScript faces (ledger #4393).
 
