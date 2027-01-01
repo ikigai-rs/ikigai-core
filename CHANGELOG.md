@@ -20,7 +20,14 @@
   later. …`). Its JSON face carries `target`, `hosts` and `through` (`prefix`, `origin`); its
   Turtle face adds the count `ik:hostsPassed` (new in the vocabulary). The shared failure
   vectors gain two `looped` rows, wire tag 15 and HTTP status 508. A host that sets neither
-  seam runs exactly as before (`tests/mount_path.rs`).
+  seam runs exactly as before (`tests/mount_path.rs`). A request that arrives at a depth is
+  still the outermost request of the run: validated and retried under `with_cut_retries`, and it
+  spends no unit of its own request limit (`with_request_limit`, `with_max_requests`). Its
+  refusal at `u32::MAX` records the same trace event as every other depth refusal, and a cached
+  answer served near `u32::MAX` reports its reach saturated instead of overflowing. Once the
+  run is admitted, `IssueContext::depth` is `None`: `Invocation::issue_context` carries the
+  path and not the depth, so an endpoint that forwards to another kernel adds
+  `.with_depth(inv.depth())`.
 - `Invocation::failure_is_own_bound` lets an endpoint cache an `OverBudget` refusal
   for its own repeatable count or size limit when it also states a failure expiry
   (ledger #5677). Run limits and elapsed time do not qualify.

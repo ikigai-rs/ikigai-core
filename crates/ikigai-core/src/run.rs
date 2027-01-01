@@ -842,8 +842,14 @@ impl IssueContext {
     /// is never stored. At `u32::MAX` there is no deeper depth: it is refused with
     /// `depth: u32::MAX`, never wrapped to 0.
     ///
+    /// Pass the depth as received; the request runs one deeper. It is still the outermost
+    /// request of this kernel's run: validated under
+    /// [`Kernel::with_cut_retries`](crate::Kernel::with_cut_retries), and spending no
+    /// unit of its own request limit.
+    ///
     /// With none set, a request the host issues runs at 0, as before. A later call
-    /// replaces an earlier one; the kernel reads it once, at the top-level request.
+    /// replaces an earlier one; the kernel reads it once, at the top-level request, and
+    /// [`depth`](Self::depth) is `None` after.
     ///
     /// ```
     /// use std::sync::Arc;

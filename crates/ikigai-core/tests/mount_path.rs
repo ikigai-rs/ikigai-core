@@ -355,3 +355,284 @@ fn a_host_that_sets_neither_seam_runs_as_before() {
         "{err}"
     );
 }
+
+// ── Second round (ledger #5606): a request that arrives at a depth is still the outermost ──
+
+/// A kernel validating with `with_cut_retries(2)` whose `COMPOSITE` reads `LEAF` (hung from
+/// `urn:t:live`) and, during its first run only, cuts that thread. It answers the run it is,
+/// counted from 0.
+fn cut_during_first_run() -> (Arc<Kernel>, Arc<AtomicUsize>) {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let slot: Arc<std::sync::OnceLock<Arc<Kernel>>> = Arc::default();
+    let (r, s) = (Arc::clone(&runs), Arc::clone(&slot));
+    let space = EndpointSpace::new()
+        .bind(
+            Exact::new(COMPOSITE),
+            AsyncFnEndpoint::new("composite", move |inv| {
+                let run = r.fetch_add(1, Ordering::SeqCst);
+                let s = Arc::clone(&s);
+                Box::pin(async move {
+                    inv.issue(source(LEAF)).await?;
+                    if run == 0 {
+                        s.get().unwrap().cut("urn:t:live");
+                    }
+                    Ok(text(&run.to_string()).cacheable())
+                })
+            }),
+        )
+        .bind(
+            Exact::new(LEAF),
+            FnEndpoint::new("leaf", |inv| {
+                inv.depends_on("urn:t:live");
+                Ok(text("leaf").cacheable())
+            }),
+        );
+    let kernel = Arc::new(Kernel::new(Arc::new(space)).with_cut_retries(2));
+    let _ = slot.set(Arc::clone(&kernel));
+    (kernel, runs)
+}
+
+/// Without a depth, a cut during the first run is caught and the request run again.
+#[test]
+fn a_cut_during_the_first_run_is_retried_at_the_top() {
+    let (kernel, runs) = cut_during_first_run();
+    let answer = block_on(kernel.issue(source(COMPOSITE), &Capability::root())).unwrap();
+    assert_eq!(answer.bytes, b"1");
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert!(!answer.crossed_cut());
+}
+
+/// A request that arrives at a depth is still the outermost request here: validated and
+/// retried exactly as one the host issued at 0.
+#[test]
+fn a_request_that_arrives_at_a_depth_is_still_validated_and_retried() {
+    let (kernel, runs) = cut_during_first_run();
+    let answer = at_depth(&kernel, COMPOSITE, 0).unwrap();
+    assert_eq!(answer.bytes, b"1", "the answer of the retry");
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert!(!answer.crossed_cut());
+}
+
+/// A leaf answering its depth, and a composite issuing `chain` sub-requests one under another.
+fn chain(links: u32) -> EndpointSpace {
+    let mut space = EndpointSpace::new().bind(
+        Exact::new("urn:t:chain:0"),
+        FnEndpoint::new("leaf", |inv| Ok(text(&inv.depth().to_string()))),
+    );
+    for n in 1..=links {
+        let below = format!("urn:t:chain:{}", n - 1);
+        space = space.bind(
+            Exact::new(format!("urn:t:chain:{n}")),
+            AsyncFnEndpoint::new("link", move |inv| {
+                let below = below.clone();
+                Box::pin(async move { inv.issue(source(&below)).await })
+            }),
+        );
+    }
+    space
+}
+
+fn chain_at(kernel: &Kernel, links: u32, run: IssueContext) -> ikigai_core::Result<Representation> {
+    let target = format!("urn:t:chain:{links}");
+    block_on(kernel.issue_with_context(source(&target), &Capability::root(), run))
+}
+
+/// The root request does not spend a unit of its own request limit, whatever depth it
+/// arrives at: a leaf answers under a limit of 0, and a chain of two sub-requests under 2,
+/// set on the context or on the kernel.
+#[test]
+fn a_request_that_arrives_at_a_depth_spends_no_unit_of_its_own_request_limit() {
+    let leaf = Kernel::new(Arc::new(chain(0)));
+    let zero = || IssueContext::new().with_request_limit(0);
+    assert_eq!(chain_at(&leaf, 0, zero()).unwrap().bytes, b"0");
+    assert_eq!(
+        chain_at(&leaf, 0, zero().with_depth(0)).unwrap().bytes,
+        b"1"
+    );
+
+    let two = Kernel::new(Arc::new(chain(2)));
+    let limit = || IssueContext::new().with_request_limit(2);
+    assert_eq!(chain_at(&two, 2, limit()).unwrap().bytes, b"2");
+    assert_eq!(
+        chain_at(&two, 2, limit().with_depth(5)).unwrap().bytes,
+        b"8"
+    );
+    // One link more is one sub-request past the limit, at a depth or not.
+    let three = Kernel::new(Arc::new(chain(3)));
+    assert!(matches!(
+        chain_at(&three, 3, limit()),
+        Err(Error::OverBudget { .. })
+    ));
+    assert!(matches!(
+        chain_at(&three, 3, limit().with_depth(5)),
+        Err(Error::OverBudget { .. })
+    ));
+
+    let kernel = Kernel::new(Arc::new(chain(2))).with_max_requests(2);
+    assert_eq!(
+        chain_at(&kernel, 2, IssueContext::new()).unwrap().bytes,
+        b"2"
+    );
+    let arrived = chain_at(&kernel, 2, IssueContext::new().with_depth(5));
+    assert_eq!(arrived.unwrap().bytes, b"8");
+}
+
+/// A warm inner answer served near `u32::MAX` reports its reach saturated, never overflowed:
+/// `OUTER` at `u32::MAX - 1` hits `COMPOSITE` (δ = 1) at `u32::MAX`, a hit that reaches one
+/// past it. So does a stored failure.
+#[test]
+fn a_warm_answer_served_near_u32_max_does_not_overflow() {
+    const OUTER: &str = "urn:t:outer";
+    let build = |inner: Arc<dyn ikigai_core::Endpoint>| {
+        let space = EndpointSpace::new()
+            .bind(
+                Exact::new(OUTER),
+                AsyncFnEndpoint::new("outer", |inv| {
+                    Box::pin(async move {
+                        Ok(match inv.issue(source(COMPOSITE)).await {
+                            Ok(answer) => answer,
+                            Err(err) => text(&format!("caught {}", err.kind())),
+                        })
+                    })
+                }),
+            )
+            .bind_arc(Exact::new(COMPOSITE), inner)
+            .bind(
+                Exact::new(LEAF),
+                FnEndpoint::new("leaf", |_| Ok(text("leaf").cacheable())),
+            );
+        Kernel::new(Arc::new(space))
+            .with_clock(Arc::new(FixedClock::at(10)))
+            .with_max_depth(u32::MAX)
+            .with_clean_reuse(true)
+    };
+    // A stored answer.
+    let kernel = build(Arc::new(AsyncFnEndpoint::new("composite", |inv| {
+        Box::pin(async move {
+            let leaf = inv.issue(source(LEAF)).await?;
+            Ok(leaf.cacheable())
+        })
+    })));
+    assert_eq!(read(&kernel, COMPOSITE).unwrap().bytes, b"leaf");
+    assert!(kernel.is_cached(&source(COMPOSITE), &Capability::root()));
+    assert_eq!(
+        at_depth(&kernel, OUTER, u32::MAX - 2).unwrap().bytes,
+        b"leaf"
+    );
+
+    // A stored failure: the composite reads the leaf, then fails with a stated expiry.
+    let kernel = build(Arc::new(AsyncFnEndpoint::new("composite", |inv| {
+        Box::pin(async move {
+            inv.issue(source(LEAF)).await?;
+            inv.failure_expires_at(Time::from_millis(500));
+            Err(Error::Endpoint("down".into()))
+        })
+    })));
+    assert!(read(&kernel, COMPOSITE).is_err());
+    let answer = at_depth(&kernel, OUTER, u32::MAX - 2).unwrap();
+    assert!(answer.bytes.starts_with(b"caught"), "{:?}", answer.bytes);
+}
+
+/// The arrival depth is read once: an admitted run's context no longer carries it, so an
+/// endpoint that forwards `issue_context()` does not restart its forward at the old depth.
+#[test]
+fn an_admitted_run_no_longer_carries_the_depth_it_arrived_at() {
+    let seen: Arc<Mutex<Vec<Option<u32>>>> = Arc::default();
+    let s = Arc::clone(&seen);
+    let space = EndpointSpace::new().bind(
+        Exact::new(LEAF),
+        FnEndpoint::new("leaf", move |inv| {
+            s.lock().unwrap().push(inv.issue_context().depth());
+            Ok(text(&inv.depth().to_string()))
+        }),
+    );
+    let kernel = Kernel::new(Arc::new(space));
+    assert_eq!(at_depth(&kernel, LEAF, 7).unwrap().bytes, b"8");
+    assert_eq!(*seen.lock().unwrap(), vec![None]);
+}
+
+/// The path is in no cache key: two requests with different paths, and one with none, share
+/// one stored answer, and that answer holds no path.
+#[test]
+fn requests_with_different_paths_share_one_cached_answer_that_holds_no_path() {
+    let (kernel, composite_runs, leaf_runs) = nested(64);
+    let with = |nonce: u8| {
+        let path = Via {
+            nonce: [nonce; 16],
+            tags: vec![],
+        };
+        block_on(kernel.issue_with_context(
+            source(COMPOSITE),
+            &Capability::root(),
+            IssueContext::new().with_path(path),
+        ))
+        .unwrap()
+    };
+    let first = with(1);
+    let second = with(2);
+    assert_eq!(first.bytes, second.bytes);
+    assert_eq!(
+        composite_runs.load(Ordering::SeqCst),
+        1,
+        "one stored answer"
+    );
+    assert_eq!(leaf_runs.load(Ordering::SeqCst), 1);
+    // Stored under no path: a request with none is served it, and reads it cached.
+    assert!(kernel.is_cached(&source(COMPOSITE), &Capability::root()));
+    assert_eq!(read(&kernel, COMPOSITE).unwrap().bytes, first.bytes);
+    assert_eq!(composite_runs.load(Ordering::SeqCst), 1);
+}
+
+#[derive(Default)]
+struct Collect(Mutex<Vec<ikigai_core::TraceEvent>>);
+
+impl ikigai_core::Tracer for Collect {
+    fn record(&self, event: ikigai_core::TraceEvent) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+/// The depth refusal's trace event: nothing ran, and it names the depth refused.
+fn refusal_event(kernel: &Kernel, target: &str, depth: u32) -> ikigai_core::TraceEvent {
+    let collect = Arc::new(Collect::default());
+    let err = block_on(kernel.issue_traced_with_context(
+        source(target),
+        &Capability::root(),
+        collect.clone(),
+        IssueContext::new().with_depth(depth),
+    ))
+    .unwrap_err();
+    assert!(matches!(err, Error::DepthExceeded { .. }), "{err}");
+    let events = collect.0.lock().unwrap();
+    let refusal: Vec<_> = events
+        .iter()
+        .filter(|e| e.notes.iter().any(|(k, _)| k == ikigai_core::DEPTH_NOTE))
+        .cloned()
+        .collect();
+    assert_eq!(refusal.len(), 1, "one depth refusal event");
+    refusal.into_iter().next().unwrap()
+}
+
+/// The early refusal at `u32::MAX` records the same trace event as every other depth
+/// refusal: the target, the depth refused, nothing started, no cache hit.
+#[test]
+fn the_refusal_at_u32_max_records_the_same_trace_event_as_any_depth_refusal() {
+    let (kernel, _, _) = nested(64);
+    let over = refusal_event(&kernel, LEAF, 64);
+    let max = refusal_event(&kernel, LEAF, u32::MAX);
+    for (event, depth) in [(&over, 65), (&max, u32::MAX)] {
+        assert_eq!(event.target, LEAF);
+        assert_eq!(event.started, None);
+        assert_eq!(event.ended, None);
+        assert!(!event.cache_hit);
+        assert_eq!(event.parent, None);
+        let note = event
+            .notes
+            .iter()
+            .find(|(k, _)| k == ikigai_core::DEPTH_NOTE);
+        assert_eq!(note.map(|(_, v)| v.clone()), Some(depth.to_string()));
+    }
+    let keys =
+        |e: &ikigai_core::TraceEvent| e.notes.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+    assert_eq!(keys(&over), keys(&max));
+}

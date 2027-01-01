@@ -2912,6 +2912,11 @@ struct IssueCtx<'f> {
     /// `true` when the answer was served from the cache (a stored answer passed the check),
     /// and the attempt this is, for the `uncached` note.
     validated: Option<(&'f mut bool, u32)>,
+    /// Whether this is the outermost request of a run that arrived at a depth
+    /// (`IssueContext::with_depth`, ledger #5606): `depth` is then above 0 and it is still
+    /// the root, so it is validated and spends no unit of its own request limit. Set only
+    /// where the arrival is taken (`Kernel::issue_validated`); every sub-request is `false`.
+    arrived: bool,
 }
 
 impl IssueCtx<'_> {
@@ -2928,6 +2933,7 @@ impl IssueCtx<'_> {
             failed: None,
             buffer: true,
             validated: None,
+            arrived: false,
         }
     }
 }
@@ -5047,7 +5053,7 @@ impl Kernel {
                         expiry: Expiry::At(cached.until),
                         threads: cached.threads,
                         failure_until: Some(cached.until),
-                        reach: depth + cached.facts.consumed,
+                        reach: depth.saturating_add(cached.facts.consumed),
                         clean: cached.facts.clean,
                         consulted: None,
                     };
@@ -5137,7 +5143,7 @@ impl Kernel {
             _ => None,
         };
         if let Some(failed) = failed {
-            failed.reach = depth + facts.consumed;
+            failed.reach = depth.saturating_add(facts.consumed);
             failed.clean = facts.clean;
             if let Some(reached) = reached {
                 failed.consulted = reached.and_then(|reached| reached.members(scope));
@@ -6854,7 +6860,8 @@ impl Kernel {
         if ctx.run.requests_remaining().is_none() {
             ctx.run = ctx.run.with_request_limit(self.max_requests);
         }
-        if ctx.depth > 0 {
+        // The root request spends no unit, at whatever depth it arrived (ledger #5606).
+        if ctx.depth > 0 && !ctx.arrived {
             ctx.run.charge_requests(1)?;
         }
         // Every request, top-level or not, passes here: from now on the grant table is
@@ -7286,6 +7293,7 @@ impl Kernel {
             mut failed,
             buffer,
             validated,
+            arrived: _,
         } = ctx;
         let (served_hit, attempt) = match validated {
             Some((hit, attempt)) => (Some(hit), Some(attempt)),
@@ -8927,19 +8935,45 @@ impl Kernel {
         // depth past `u32::MAX`: refused there, never wrapped to 0.
         if let Some(issuer) = ctx.run.take_arrival() {
             match issuer.checked_add(1) {
-                Some(depth) => ctx.depth = depth,
+                Some(depth) => {
+                    ctx.depth = depth;
+                    ctx.arrived = true;
+                }
                 None => {
+                    // Refused as every other depth refusal is: after the kernel's own
+                    // rewrite, so it names the canonical target, and traced with the
+                    // same event (`trace_depth`).
+                    let alias = self.canonicalize(&request.target)?;
+                    let target = alias
+                        .as_ref()
+                        .map_or(&request.target, |hop| hop.canonical())
+                        .clone();
+                    let span = ctx.trace.as_ref().map(TraceScope::next_span);
+                    self.trace_depth(
+                        &ctx.trace,
+                        &Request {
+                            target: target.clone(),
+                            ..request
+                        },
+                        capability,
+                        span,
+                        ctx.parent,
+                        u32::MAX,
+                        alias.as_ref(),
+                        &ctx.scope,
+                    );
                     return Err(Error::DepthExceeded {
                         depth: u32::MAX,
-                        target: request.target.clone(),
-                    })
+                        target,
+                    });
                 }
             }
         }
         let Some(retries) = self.cut_retries else {
             return self.issue_answer(request, capability, ctx).await;
         };
-        if !request.verb.is_cacheable() || ctx.parent.is_some() || ctx.depth > 0 {
+        // A request that arrived at a depth is still the outermost one here (ledger #5606).
+        if !request.verb.is_cacheable() || ctx.parent.is_some() || (ctx.depth > 0 && !ctx.arrived) {
             return self.issue_answer(request, capability, ctx).await;
         }
         let piped = ctx.incoming.is_some();
@@ -8953,6 +8987,7 @@ impl Kernel {
             failed: _,
             buffer,
             validated: _,
+            arrived,
         } = ctx;
         let mut attempt = 0u32;
         let mut last_crossed = None;
@@ -8977,6 +9012,7 @@ impl Kernel {
                         failed: None,
                         buffer,
                         validated: Some((&mut hit, attempt)),
+                        arrived,
                     },
                 )
                 .await;

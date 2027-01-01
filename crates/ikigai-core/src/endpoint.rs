@@ -1669,6 +1669,10 @@ impl<'a> Invocation<'a> {
     /// The run's whole context, for an endpoint that forwards a request to another kernel
     /// and must carry it (a mount over wire v9): its pool's
     /// [`remaining`](crate::RetryBudget::remaining) count and its deadline are what crosses.
+    ///
+    /// The copy carries the run's [`path`](Self::path) and not its depth (ledger #5606), so
+    /// an endpoint that forwards to another kernel adds
+    /// `.with_depth(inv.depth())` ([`IssueContext::with_depth`](crate::IssueContext::with_depth)).
     pub fn issue_context(&self) -> &crate::IssueContext {
         &self.run
     }
