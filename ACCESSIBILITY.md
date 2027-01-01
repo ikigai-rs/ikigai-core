@@ -22,7 +22,9 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   `Display` of the smaller error types (`AliasRefusal` and `AliasParseError` in `alias.rs`,
   `DeclarationError` in `declare.rs`, `TemplateError` in `grammar.rs`, `CacheConfigError`,
   `ContentIdError`, `PrincipalError`, `DynamicRefusal`, and `IdempotencyKeyError` and
-  `ReplayDecodeError` in `idempotency.rs`).
+  `ReplayDecodeError` in `idempotency.rs`). A control character in the argument name of
+  ``missing required argument `…` `` and ``invalid argument `…`: `` is shown escaped
+  (`\u{1b}`, `\n`, ledger #5375); the `name` field and the JSON form keep it exact.
 - **Undeclared-argument refusals** (ledger #5328): `undeclared_refusal` in `src/check.rs`, one
   sentence for an action that refuses undeclared arguments and for the listener, naming every
   undeclared argument (at most 12, then "and N more"), saying nothing was run, listing at most

@@ -7883,7 +7883,7 @@ impl Kernel {
                 }
                 undeclared_names = undeclared
                     .into_iter()
-                    .map(crate::check::printable)
+                    .map(crate::error::printable)
                     .collect();
             }
         }
