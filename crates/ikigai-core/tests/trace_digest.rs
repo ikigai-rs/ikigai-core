@@ -5,7 +5,8 @@
 //! What these pin: every request of a small composition is seen once, in order, with
 //! its verb, and its refusals and failures with their class; the digest is of the bytes
 //! the caller received, for a cached answer too; a stream is never read to be hashed;
-//! and a tracer that does not ask sees no digest.
+//! a tracer that does not ask sees no digest; and a request sent and never answered is
+//! seen as sent with no event, so a write's outcome shows as unknown.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,6 +15,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::executor::block_on;
 use futures::StreamExt;
+use ikigai_core::Time;
 use ikigai_core::{
     ActionSpec, AsyncFnEndpoint, Body, BodyIssue, Capability, ContentId, Description, Endpoint,
     EndpointSpace, Error, Exact, FixedClock, FnEndpoint, Invocation, Iri, Kernel, ReprType,
@@ -279,4 +281,83 @@ fn a_stream_is_never_read_to_be_hashed() {
     let chunks: Vec<Bytes> = block_on(answer.bytes.into_stream().map(|c| c.unwrap()).collect());
     assert_eq!(chunks.concat(), b"onetwo");
     assert_eq!(pulled.load(Ordering::SeqCst), 2);
+}
+
+/// One send: span, parent, target, verb and when.
+type Sent = (u64, Option<u64>, String, Verb, Option<Time>);
+
+/// A collector of sends and answers: what a record of a run keeps.
+#[derive(Default)]
+struct Run {
+    sent: Mutex<Vec<Sent>>,
+    answered: Mutex<Vec<TraceEvent>>,
+}
+
+impl Tracer for Run {
+    fn record(&self, event: TraceEvent) {
+        self.answered.lock().unwrap().push(event);
+    }
+
+    fn sent(&self, span: u64, parent: Option<u64>, target: &str, verb: Verb, at: Option<Time>) {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((span, parent, target.to_string(), verb, at));
+    }
+}
+
+#[test]
+fn every_request_sent_to_an_endpoint_is_answered_by_an_event_with_its_time() {
+    let kernel = composition();
+    let run = Arc::new(Run::default());
+    block_on(kernel.issue_traced(
+        Request::new(Verb::Source, iri("urn:page")),
+        &Capability::scoped(["urn:cap:unrelated"]),
+        run.clone(),
+    ))
+    .unwrap();
+    let sent = run.sent.lock().unwrap().clone();
+    let answered = run.answered.lock().unwrap().clone();
+    let targets: Vec<&str> = sent.iter().map(|s| s.2.as_str()).collect();
+    // The refusal was never sent; every other request was, once, in order.
+    assert_eq!(targets, ["urn:page", "urn:doc", "urn:note", "urn:feed"]);
+    for (span, parent, target, _, at) in &sent {
+        let event = answered.iter().find(|e| e.span == *span).unwrap();
+        assert_eq!(
+            (&event.target, event.parent, event.started),
+            (target, *parent, *at)
+        );
+        assert!(event.ended.is_some(), "{target}");
+    }
+}
+
+#[test]
+fn a_write_sent_and_never_answered_has_no_event_so_its_outcome_is_unknown() {
+    let kernel = Kernel::new(Arc::new(EndpointSpace::new().bind(
+        Exact::new("urn:slow"),
+        AsyncFnEndpoint::new("slow", |_| Box::pin(futures::future::pending())),
+    )))
+    .with_clock(Arc::new(FixedClock::at(1_000)));
+    let run = Arc::new(Run::default());
+    let write = Request::new(Verb::Sink, iri("urn:slow"))
+        .with_arg("content", ikigai_core::ArgRef::Inline(b"x".to_vec()));
+    let root = Capability::root();
+    let mut issued = Box::pin(kernel.issue_traced(write, &root, run.clone()));
+    assert!(futures::FutureExt::now_or_never(issued.as_mut()).is_none());
+    drop(issued);
+    let sent = run.sent.lock().unwrap().clone();
+    assert_eq!(
+        sent,
+        [(
+            0,
+            None,
+            "urn:slow".to_string(),
+            Verb::Sink,
+            Some(Time::from_millis(1_000))
+        )]
+    );
+    assert!(
+        run.answered.lock().unwrap().is_empty(),
+        "no recorded answer"
+    );
 }

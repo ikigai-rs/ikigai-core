@@ -1065,6 +1065,20 @@ pub trait Tracer: Send + Sync {
     fn wants_digests(&self) -> bool {
         false
     }
+
+    /// A request was sent to its endpoint: called just before the endpoint is entered,
+    /// with the span its [`TraceEvent`] will carry once it is answered, its issuer's
+    /// span, its target, its verb and the time it was sent (`None` if the kernel has no
+    /// clock). Does nothing by default.
+    ///
+    /// An event is recorded only when its request is answered, so a span that was sent
+    /// and never recorded is a request with no recorded answer: for a write, its outcome
+    /// is unknown. A refusal and a cache hit are never sent, so they are recorded with
+    /// no call here. A tracer that wraps another must pass this through, as it passes
+    /// [`wants_dependencies`](Self::wants_dependencies).
+    fn sent(&self, span: u64, parent: Option<u64>, target: &str, verb: Verb, at: Option<Time>) {
+        let _ = (span, parent, target, verb, at);
+    }
 }
 
 /// The tracer behind [`TraceScope::delegated`].
@@ -1081,6 +1095,10 @@ impl Tracer for Delegated {
 
     fn wants_digests(&self) -> bool {
         self.inner.wants_digests()
+    }
+
+    fn sent(&self, span: u64, parent: Option<u64>, target: &str, verb: Verb, at: Option<Time>) {
+        self.inner.sent(span, parent, target, verb, at);
     }
 
     fn record(&self, mut event: TraceEvent) {
@@ -7196,6 +7214,15 @@ impl Kernel {
                     miss.offer.as_ref(),
                 ),
             };
+            if let Some(recording) = &trace {
+                recording.tracer.sent(
+                    span.unwrap_or(0),
+                    parent,
+                    request.target.as_str(),
+                    request.verb,
+                    started,
+                );
+            }
             let representation = match endpoint.invoke_body(&invocation).await {
                 Ok(representation) => {
                     reach = invocation.reach();
