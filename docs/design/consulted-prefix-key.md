@@ -171,6 +171,15 @@ A run reads the chain's clock without resolving anything (`Invocation::now`,
 whether its clock is fixed) whenever the chain carries one, wherever its temporal corridor
 sits. That keeps exactly what the whole key keeps of time.
 
+### The names of the contexts that cross
+
+A run reads the names of the chain's corridors marked as crossing a mount without resolving
+anything either (`Invocation::crossing_contexts`, ledger #5659). It is a second case of the
+rule for the clock: the prefix fingerprint hashes those names, in stacking order, whenever the
+chain marks one, wherever the marked corridor sits. Two chains that differ only in an outer
+marked corridor therefore never share a prefix key. A chain that marks none hashes what it
+hashed before.
+
 ### Grants: whether the chain is confined
 
 Whether an endpoint runs with the host's grant (ledger #3769) is decided by more than the

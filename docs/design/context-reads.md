@@ -14,6 +14,11 @@ An endpoint can read two facts about its context from its `Invocation` without i
   pinned instant.
 - **The host's grant**: `grant`, the authority the host delegated to the binding that answered.
 
+A third read came later and is not recorded here: `crossing_contexts`, the names of the corridors the
+host marked as crossing a mount (ledger #5659). Reading it records nothing, because an answer computed
+in a chain with a marked corridor never takes the leaf key: it is keyed by the chain, whose fingerprint
+covers the marks, and hangs from each marked corridor's thread.
+
 Neither read appears in what the kernel records, so the leaf key handles each by hand (the
 "What a run can read" table in the leaf note):
 

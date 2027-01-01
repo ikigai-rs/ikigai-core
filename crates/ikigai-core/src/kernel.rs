@@ -6479,7 +6479,14 @@ impl Kernel {
             // nothing would cut the binding thread for it (ledger #1579).
             let bound = description.contract_caching.expiry_at(started);
             let expiry = rendered.expiry.most_restrictive(bound);
-            Ok(rendered.depends_on(BINDINGS_THREAD).with_expiry(expiry))
+            let mut rendered = rendered.depends_on(BINDINGS_THREAD);
+            // A context that crosses (ledger #5659): the description was resolved in it,
+            // so it hangs from the thread named for it, rendered or transrepted alike, as
+            // an endpoint's answer does (`invocation_for`).
+            for name in scope.crossing() {
+                rendered = rendered.depends_on(name.as_str());
+            }
+            Ok(rendered.with_expiry(expiry))
         })
     }
 
@@ -6589,6 +6596,15 @@ impl Kernel {
             &scope,
             issuer_grant,
         ) {
+            // An operation whose subject is the chain, asked in a chain with a context
+            // that crosses (ledger #5659): the answer depends on that context's
+            // definition, so it hangs from the thread named for it, as an endpoint's
+            // answer does (`invocation_for`).
+            Ok(representation) if chain_dependent => scope
+                .crossing()
+                .fold(representation.into_body(), |answer, name| {
+                    answer.depends_on(name.as_str())
+                }),
             Ok(representation) => representation.into_body(),
             // A denial is already on the trace, as the refusal it is.
             Err(error @ Error::Denied(_)) => return Err(error),
@@ -7877,6 +7893,9 @@ impl Kernel {
         if request.verb != Verb::Source
             || self.cone_validity
             || references
+            // A chain with a context that crosses: the answer depends on that context's
+            // definition (ledger #5659), so it is keyed by the chain, never shared across.
+            || scope.crossing().next().is_some()
             || !earlier
             || request
                 .args
@@ -8045,6 +8064,11 @@ impl Kernel {
                 self.grant_at(&request.target, probed_as, answering)
             });
         invocation.recording_cones(self.cone_validity);
+        // A context that crosses (ledger #5659): the answer depends on its definition,
+        // whether or not it bound the name, so it hangs from the thread named for it.
+        for name in scope.crossing() {
+            invocation.depends_on(name.as_str());
+        }
         if self.prefix_shadow.is_some() {
             invocation.recording_prefix(true);
         }

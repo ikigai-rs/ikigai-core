@@ -1189,7 +1189,8 @@ impl<'a> Invocation<'a> {
     ///
     /// What an endpoint still has: [`now`](Self::now), and
     /// [`clock_pinned`](Self::clock_pinned) for whether that time is a temporal
-    /// corridor's. A test that must see the chain uses `ikigai_core::testkit::scope`,
+    /// corridor's; and [`crossing_contexts`](Self::crossing_contexts), the names of the
+    /// corridors marked as crossing a mount, which the key covers too (ledger #5659). A test that must see the chain uses `ikigai_core::testkit::scope`,
     /// behind the `testkit` feature, which is not API.
     ///
     /// From outside the crate it fails to compile with E0624, *method `scope` is
@@ -1217,8 +1218,10 @@ impl<'a> Invocation<'a> {
     /// to the kernel's clock (or to a clock attached with [`with_clock`](Self::with_clock),
     /// which this does not report).
     ///
-    /// This and [`pinned_now`](Self::pinned_now) are the facts about its scope an endpoint
-    /// may read besides the time, and both are **covered by the cache key**: a clock
+    /// This, [`pinned_now`](Self::pinned_now) and
+    /// [`crossing_contexts`](Self::crossing_contexts) are the facts about its scope an
+    /// endpoint may read besides the time, and all three are **covered by the cache key**
+    /// (the marked names as that method says). For the clock: a clock
     /// reaches a chain only beside the corridor it is derived from, and the chain's
     /// fingerprint hashes that corridor's name AND the instant its clock read at
     /// injection (ledger #3869, see [`Scope::with_named_at`]). So an answer cached under
@@ -1407,6 +1410,22 @@ impl<'a> Invocation<'a> {
     pub fn pinned_now(&self) -> Option<Time> {
         self.read_context(crate::leaf::ContextReads::TEMPORAL);
         self.scope.instant()
+    }
+
+    /// The **names** of the contexts this request runs in that cross a mount
+    /// ([`Scope::with_crossing`], ledger #5659), in stacking order, outermost first. What a
+    /// mount sends its peer: names, never a space, and never the name of a corridor the
+    /// host injected unmarked. Empty when the request runs in none, and for an invocation
+    /// the kernel did not build.
+    ///
+    /// Reading this records nothing on the run, and needs not: an answer computed in a
+    /// chain with a marked corridor is keyed by that chain, whose fingerprint hashes which
+    /// corridors are marked and where; it hangs from each marked corridor's thread, whether
+    /// or not the endpoint reads this; it never takes the leaf key; and the consulted-prefix
+    /// shadow hashes the marked names into every prefix of such a chain, as it hashes the
+    /// pinned instant (`docs/design/consulted-prefix-key.md`).
+    pub fn crossing_contexts(&self) -> Vec<Iri> {
+        self.scope.crossing().cloned().collect()
     }
 
     /// Attach the resolution chain the request was resolved in (set by the
