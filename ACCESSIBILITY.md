@@ -166,4 +166,5 @@ technology, if you are comfortable sharing them. Anything security-sensitive goe
 | 2026-10-31 | First version. |
 | 2026-11-12 | Record checks as Pass, Fail or Blocked with scope and evidence; rerun text tests and anchor checks on main, inspect SVG structure, and correct the PDF title limitation. |
 | 2026-11-28 | List the practice text face of `ikigai_vocab::practices` and record its test (ledger #4562). |
+| 2026-12-31 | Document when an endpoint can cache a count or size refusal (ledger #5677). Runtime error text is unchanged. Documentation comprehension and assistive technology checks remain blocked. |
 | 2026-12-31 | List the chain as text, and the `+` that marks a corridor that crosses a mount in the trace's scope note and in `explain` (ledger #5659). |

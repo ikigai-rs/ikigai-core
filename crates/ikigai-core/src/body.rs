@@ -300,6 +300,7 @@ impl Body {
             other => {
                 if let Some(len) = other.len_hint() {
                     if len > budget.remaining() {
+                        budget.note_refusal();
                         return Err(over(len));
                     }
                 }

@@ -4,6 +4,10 @@
 
 ### Added
 
+- `Invocation::failure_is_own_bound` lets an endpoint cache an `OverBudget` refusal
+  for its own repeatable count or size limit when it also states a failure expiry
+  (ledger #5677). Run limits and elapsed time do not qualify.
+
 - **A corridor marked as one that crosses, and its names readable by an endpoint** (ledger
   #5659, build item 16 of the contexts design). `Scope::with_crossing(name, space)` injects a
   named corridor exactly as `with_named` does, and marks it. `Scope::crossing()` and

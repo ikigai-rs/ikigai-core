@@ -575,6 +575,12 @@ struct Recorded {
     /// when the endpoint stated one ([`Invocation::failure_expires_at`]). Read by the
     /// kernel only if the endpoint then answers an error.
     failure_until: Mutex<Option<Time>>,
+    own_bound: AtomicBool,
+    // These veto only an own-bound failure. A successful fallback can still depend
+    // on a cached refusal until its expiry.
+    limit_hit: AtomicBool,
+    initial_refusals: std::sync::OnceLock<(u64, u64, u64)>,
+    derived_deadline: Mutex<Option<Time>>,
     /// The deepest nesting level any sub-request of this invocation reached (ledger
     /// #3792), absolute; `0` before the first. The kernel subtracts the invocation's own
     /// depth to get the depth its result consumed, which is stored with the cache entry.
@@ -818,6 +824,15 @@ impl Recorded {
                 self.record_miss(requested, name, carried);
             }
             Err(error) => {
+                if matches!(
+                    error,
+                    Error::OverBudget { .. }
+                        | Error::Timeout(_)
+                        | Error::GaveUp { .. }
+                        | Error::DepthExceeded { .. }
+                ) {
+                    self.limit_hit.store(true, Ordering::Relaxed);
+                }
                 let kind = match error {
                     Error::Denied(_) => DepKind::Denied,
                     _ => DepKind::Failed,
@@ -1481,6 +1496,11 @@ impl<'a> Invocation<'a> {
     /// capability). Crate-private for the reason [`with_depth`](Self::with_depth) is: an
     /// endpoint that could replace its pool could refill it.
     pub(crate) fn with_run(mut self, run: crate::run::IssueContext) -> Self {
+        // Snapshot before the endpoint can spend anything or state a failure bound.
+        self.recorded
+            .initial_refusals
+            .set(run.pool_refusals())
+            .expect("one run per invocation");
         // An invocation's own context never carries its issuer's grant: the grant a
         // sub-request of THIS invocation names is this one's (ledger #4856).
         self.run = run.with_issuer_grant(None);
@@ -1629,6 +1649,9 @@ impl<'a> Invocation<'a> {
                 deadline.as_millis()
             ),
         })?;
+        if now >= deadline {
+            self.recorded.limit_hit.store(true, Ordering::Relaxed);
+        }
         Ok(Some(std::time::Duration::from_millis(
             deadline.as_millis().saturating_sub(now.as_millis()),
         )))
@@ -1732,6 +1755,13 @@ impl<'a> Invocation<'a> {
     /// reborrow like [`with_bindings`](Self::with_bindings) whose sub-requests, and its own
     /// [`not_after`](Self::not_after), see the earlier of the two. Narrowing only.
     pub fn with_not_after(&self, deadline: Time) -> Invocation<'_> {
+        // A reborrow can be gone by the time the kernel checks the failure.
+        let mut earliest = self
+            .recorded
+            .derived_deadline
+            .lock()
+            .expect("deadline lock");
+        *earliest = Some(earliest.map_or(deadline, |d| d.min(deadline)));
         let run = self.run.clone().with_not_after(deadline);
         self.reborrow_with_run(run)
     }
@@ -3048,14 +3078,13 @@ impl<'a> Invocation<'a> {
     ///   already hangs its caller from a thread named after it, and a depth refusal
     ///   must never reach a shallower request. Neither is a write's failure: only a
     ///   cacheable verb's.
-    /// - Nor is a refusal the run context decided (ledger #3869):
-    ///   [`OverBudget`](Error::OverBudget), [`Timeout`](Error::Timeout) or
-    ///   [`GaveUp`](Error::GaveUp). Depth and the run context (the memory and retry
+    /// - [`Timeout`](Error::Timeout) and [`GaveUp`](Error::GaveUp) are never cached.
+    ///   [`OverBudget`](Error::OverBudget) requires [`failure_is_own_bound`](Self::failure_is_own_bound)
+    ///   and no intervening run limit (ledger #3869). Depth and the run context (the memory and retry
     ///   pools, the deadline, the time left) are admission inputs: they decide
     ///   whether an answer is produced, never what it is, and none of them is in the
     ///   cache key, so a run with a larger budget or a later deadline must not be
-    ///   served this run's refusal. The variant decides, whoever produced it: an
-    ///   origin's 504 is a `Timeout` too, and is not cached.
+    ///   served this run's refusal. A `Timeout` is never cached, even an origin's 504.
     /// - Stated under a pinned FUTURE ([`now`](Self::now) is a temporal corridor's
     ///   instant ahead of the kernel's clock), `until` is served at most its window
     ///   from the kernel's now, as a success's deadline is.
@@ -3105,6 +3134,44 @@ impl<'a> Invocation<'a> {
             .lock()
             .expect("failure expiry lock");
         *stated = Some(stated.map_or(until, |earlier| earlier.min(until)));
+    }
+
+    /// State that this invocation answers [`Error::OverBudget`] because it exceeded
+    /// the endpoint's own count or size limit. The decision must depend only on the
+    /// request, the endpoint's configuration and what it read. Never use elapsed
+    /// time, even when the request supplies a time budget. The kernel cannot detect
+    /// a private timer or a decision based on the time or bytes still available.
+    ///
+    /// Also state a [failure expiry](Self::failure_expires_at). The error may come
+    /// from a helper or be cloned. The kernel ignores this statement if a sub-request
+    /// returned `OverBudget`, `Timeout`, `GaveUp` or `DepthExceeded`, even from cache,
+    /// a run pool refused a draw, or a deadline passed, including through a narrower
+    /// handle. A sibling using the same pool can therefore prevent caching. A fixed
+    /// size passed to [`crate::Body::collect`] can be the endpoint's own bound.
+    ///
+    /// ```
+    /// # use ikigai_core::{Error, Invocation};
+    /// # fn refuse(inv: &Invocation<'_>) -> Result<(), Error> {
+    /// inv.failure_expires_in(std::time::Duration::from_secs(300));
+    /// inv.failure_is_own_bound();
+    /// Err(Error::OverBudget { detail: "query exceeds the 100000-row limit".into() })
+    /// # }
+    /// ```
+    pub fn failure_is_own_bound(&self) {
+        self.recorded.own_bound.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn may_cache_own_bound(&self, now: Time) -> bool {
+        self.recorded.own_bound.load(Ordering::Relaxed)
+            && !self.recorded.limit_hit.load(Ordering::Relaxed)
+            && self.recorded.initial_refusals.get() == Some(&self.run.pool_refusals())
+            && self.not_after().is_none_or(|deadline| now < deadline)
+            && self
+                .recorded
+                .derived_deadline
+                .lock()
+                .expect("deadline lock")
+                .is_none_or(|deadline| now < deadline)
     }
 
     /// [`failure_expires_at`](Self::failure_expires_at) `ttl` from

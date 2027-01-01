@@ -5170,7 +5170,7 @@ impl Kernel {
                 .map(|until| self.on_kernel_clock(until, invocation.scope().now()));
             self.cache_failure(
                 key,
-                request,
+                invocation,
                 error,
                 stated,
                 &depended,
@@ -5204,7 +5204,7 @@ impl Kernel {
     fn cache_failure(
         &self,
         key: CacheKey,
-        request: &Request,
+        invocation: &Invocation<'_>,
         error: &Error,
         stated: Option<Time>,
         depended: &Dependencies,
@@ -5221,10 +5221,11 @@ impl Kernel {
         // ★ AND NEITHER IS A REFUSAL THE RUN CONTEXT DECIDED (ledger #3869). Depth and the
         // run context (the memory and retry pools, the deadline, the time left) are
         // ADMISSION inputs: they decide whether an answer is produced, never what it is,
-        // and none of them is in the cache key. A budget run out (`OverBudget`), a wait
+        // and none of them is in the cache key. A run budget exhausted (`OverBudget`), a wait
         // that ran out (`Timeout`) and a retry layer that stopped (`GaveUp`) are each what
         // a run with a larger budget, a later deadline or more retries would not answer,
-        // so a stated expiry on one would serve that run this run's refusal. The kernel
+        // so a stated expiry on one would serve that run this run's refusal. Endpoint-owned
+        // counts and sizes may opt in separately if no run limit intervened. The kernel
         // cannot tell which producer derived a `Timeout` from the deadline (a retry
         // overlay does) and which did not (an origin's 504), so the variant decides.
         if matches!(
@@ -5233,13 +5234,15 @@ impl Kernel {
                 | Error::NotFound(_)
                 | Error::Unresolved(_)
                 | Error::DepthExceeded { .. }
-                | Error::OverBudget { .. }
                 | Error::Timeout(_)
                 | Error::GaveUp { .. }
         ) {
             return None;
         }
         let now = self.now_stamp()?;
+        if matches!(error, Error::OverBudget { .. }) && !invocation.may_cache_own_bound(now) {
+            return None;
+        }
         let ceiling = u64::try_from(self.failure_ceiling.as_millis()).unwrap_or(u64::MAX);
         let mut expiry =
             Expiry::At(stated.min(now.plus_millis(ceiling))).most_restrictive(depended.expiry);
@@ -5257,7 +5260,7 @@ impl Kernel {
         self.cache
             .store_failure(
                 key,
-                request.target.as_str().to_string(),
+                invocation.request.target.as_str().to_string(),
                 error,
                 until,
                 &threads,
