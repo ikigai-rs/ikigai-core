@@ -55,6 +55,14 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
 - **Listener refusals**: `src/listener.rs` names values that must be inline, nonblank bodies, unsupported faces, and the bounds on listener requests. When a
   run deadline ends a waiting drain, the message is `timeout: the listener run's deadline passed`;
   an ordinary elapsed wait with no cuts answers `cuts 0` instead.
+- **Coalescing** (ledger #5124, only on a kernel built `with_coalescing(true)`): the
+  `urn:kernel:cache` text face adds three label-and-value lines, `coalesced served  N`,
+  `released  cut N, budget N, failure N, one-shot N, abandoned N` and `computations shared now
+  N`; a request served after it waited carries the trace note `coalesced = served
+  after waiting for another caller's computation of it` (`COALESCED_NOTE`); and a request whose run deadline passes
+  while it waits answers `timeout: the run's deadline passed while it waited for the same
+  request computed by another caller`. All plain words, no color or escapes; with the switch
+  off nothing here is printed.
 - **Validation messages**: each `Violation` of `urn:kernel:validate` (`src/check.rs`) carries a
   message that names the inputs it is about (for example, which of a group is required, and what
   was given).
@@ -179,4 +187,5 @@ technology, if you are comfortable sharing them. Anything security-sensitive goe
 | 2026-11-28 | List the practice text face of `ikigai_vocab::practices` and record its test (ledger #4562). |
 | 2026-12-31 | Document when an endpoint can cache a count or size refusal (ledger #5677). Runtime error text is unchanged. Documentation comprehension and assistive technology checks remain blocked. |
 | 2026-12-31 | List the chain as text, and the `+` that marks a corridor that crosses a mount in the trace's scope note and in `explain` (ledger #5659). |
+| 2027-01-01 | List the coalescing lines of `urn:kernel:cache`, the `coalesced` trace note and the waiter's `timeout:` sentence (ledger #5124). Tested as strings only; assistive technology checks remain blocked. |
 | 2027-01-01 | List the narrowed space: its refusal is the floor's sentence, `explain`'s kind word `narrow`, and the `ik:Narrow` and `ik:narrowsTo` prose (ledger #5674). Second round: the `validate` ambiguity sentence for doors that narrow differently, and the corrected `ik:Narrow` comment for an empty list. Third round: no new text; the chain line is stated not to name a level's narrowing. |

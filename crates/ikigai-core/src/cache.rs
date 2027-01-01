@@ -1561,6 +1561,10 @@ pub struct ReprCache {
     /// §6): the fast path of the open-change check. Advanced and retired only under the state
     /// lock, beside `CacheState::open`, so a reader that sees zero has nothing to look up.
     opens: std::sync::atomic::AtomicUsize,
+    /// Whether concurrent misses on one chain key share one computation (ledger #5124).
+    /// Set only by the builder, so the store path reads a plain bool and a kernel that did
+    /// not opt in takes no lock for it.
+    coalescing: bool,
 }
 
 struct CacheState {
@@ -1597,6 +1601,9 @@ struct CacheState {
     counts: CacheCounts,
     /// Active miss computations per key, initialized only when the kernel opts in.
     in_flight: Option<HashMap<CacheKey, usize>>,
+    /// Coalescing flights per key (ledger #5124), initialized only when the kernel opts in
+    /// with `Kernel::with_coalescing`. `None` costs a kernel that did not one branch.
+    flights: Option<crate::coalesce::Flights>,
     /// Keys the policy evicted to enforce a bound and that have not been stored since, so
     /// a later miss can say `evicted`. Bounded by `EVICTED_KEYS`; only an eviction (never a
     /// lookup) inserts.
@@ -1623,6 +1630,15 @@ struct CacheState {
 pub(crate) struct Miss<'a> {
     pub(crate) offer: Option<Arc<Offer>>,
     in_flight: Option<InFlight<'a>>,
+    /// The run's deadline, read only by coalescing (§3.3 of the design note): a miss joins
+    /// only a leader that can outlast it.
+    pub(crate) deadline: Option<Time>,
+    /// The request's nesting depth: a miss joins only a leader at its own depth or deeper,
+    /// so no chain of waits can close into a cycle (a computation waiting on itself).
+    pub(crate) depth: u32,
+    /// This miss in its key's flight (ledger #5124). [`Role::None`](crate::coalesce::Role)
+    /// unless the kernel opted in.
+    flight: crate::coalesce::Role<'a>,
 }
 
 impl<'a> Miss<'a> {
@@ -1642,6 +1658,40 @@ impl<'a> Miss<'a> {
         }
         *count += 1;
         self.in_flight = Some(InFlight { cache, key });
+    }
+
+    /// A miss for a run with `deadline` (coalescing reads it, §3.3 of the design note).
+    pub(crate) fn until(deadline: Option<Time>, depth: u32) -> Self {
+        Miss {
+            deadline,
+            depth,
+            ..Miss::default()
+        }
+    }
+
+    /// The wait for the leader this miss joined (ledger #5124), when it joined one.
+    pub(crate) fn wait(&self) -> Option<crate::coalesce::Wait> {
+        match &self.flight {
+            crate::coalesce::Role::Waiter(shared, id) => {
+                Some(crate::coalesce::Wait::new(Arc::clone(shared), *id))
+            }
+            _ => None,
+        }
+    }
+
+    /// The leader ended as `ended`: the next lookup is this waiter's second and last.
+    pub(crate) fn woken(&mut self, ended: crate::coalesce::Ended) {
+        self.flight = crate::coalesce::Role::Woke(ended);
+    }
+
+    /// Whether this miss was woken from a flight and has not looked again yet.
+    pub(crate) fn was_woken(&self) -> bool {
+        self.flight.woke()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.flight.is_waiting()
     }
 }
 
@@ -1702,6 +1752,7 @@ impl ReprCache {
                 evictions: 0,
                 counts: CacheCounts::default(),
                 in_flight: None,
+                flights: None,
                 evicted_keys: HashSet::new(),
                 sweep_at: 0,
                 cone: Arc::new(Cone::default()),
@@ -1715,6 +1766,7 @@ impl ReprCache {
             cut_seq: AtomicU64::new(0),
             failed_once: AtomicBool::new(false),
             opens: std::sync::atomic::AtomicUsize::new(0),
+            coalescing: false,
         }
     }
 
@@ -2043,8 +2095,24 @@ impl ReprCache {
                 }))
             },
             |state| {
-                if let Some(in_flight) = &mut state.in_flight {
-                    miss.register(self, key, in_flight, &mut state.counts.miss_overlapping);
+                if miss.in_flight.is_none() {
+                    if let Some(in_flight) = &mut state.in_flight {
+                        miss.register(self, key, in_flight, &mut state.counts.miss_overlapping);
+                    }
+                }
+                // ★ COALESCING (ledger #5124), only on the chain-key path: no leaf identity,
+                // no piped upstream, a lookup that may offer (`get_or_offer`) and did not
+                // (an offer returns before this), and the request's only lookup (§3.1).
+                if let Some(flights) = &mut state.flights {
+                    if offer && leaf.is_none() && incoming.is_none() && pass == Pass::Only {
+                        crate::coalesce::register(
+                            self,
+                            key,
+                            (&mut miss.flight, miss.deadline, miss.depth),
+                            flights,
+                            &mut state.counts,
+                        );
+                    }
                 }
             },
             pass,
@@ -2782,6 +2850,66 @@ impl ReprCache {
         }
     }
 
+    /// Share one computation between concurrent misses on one chain key (ledger #5124).
+    pub(crate) fn set_coalescing(&mut self, enabled: bool) {
+        self.coalescing = enabled;
+        let state = self.state.get_mut().expect("cache lock");
+        if enabled {
+            state.flights.get_or_insert_with(Default::default);
+        } else {
+            state.flights = None;
+        }
+    }
+
+    pub(crate) fn coalescing(&self) -> bool {
+        self.coalescing
+    }
+
+    /// Record how the computation of `key` ended, for the waiters of its flight (ledger
+    /// #5124). A plain bool read, and nothing else, on a kernel that did not opt in.
+    pub(crate) fn settle(&self, key: &CacheKey, ended: crate::coalesce::Ended) {
+        if !self.coalescing {
+            return;
+        }
+        let mut state = self.state.lock().expect("cache lock");
+        if let Some(flights) = &mut state.flights {
+            crate::coalesce::settle(flights, key, ended);
+        }
+    }
+
+    /// Remove `key`'s flight, when it is still `shared`'s. Called by the leader's drop guard,
+    /// during unwinding too, so a poisoned lock is taken as it is.
+    pub(crate) fn end_flight(&self, key: &CacheKey, shared: &Arc<crate::coalesce::Shared>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(flights) = &mut state.flights {
+            if flights.map.get(key).is_some_and(|flight| flight.is(shared)) {
+                flights.map.remove(key);
+            }
+        }
+    }
+
+    /// A woken waiter was served (ledger #5124).
+    pub(crate) fn note_coalesced_served(&self) {
+        self.state
+            .lock()
+            .expect("cache lock")
+            .counts
+            .coalesced_served += 1;
+    }
+
+    /// How many flights are open now (ledger #5124): zero at rest.
+    pub(crate) fn flights_open(&self) -> usize {
+        self.state
+            .lock()
+            .expect("cache lock")
+            .flights
+            .as_ref()
+            .map_or(0, |flights| flights.map.len())
+    }
+
     pub(crate) fn overlap_counting(&self) -> bool {
         self.state.lock().expect("cache lock").in_flight.is_some()
     }
@@ -3082,6 +3210,26 @@ pub struct CacheCounts {
     pub leaf_hits: u64,
     /// Answers stored under the leaf key (ledger #4844). Zero unless the kernel opts in.
     pub leaf_stores: u64,
+    /// Waiters that joined a leader's computation of their key and were served what it
+    /// stored (ledger #5124). Zero unless the kernel opts in with
+    /// [`Kernel::with_coalescing`](crate::Kernel::with_coalescing).
+    pub coalesced_served: u64,
+    /// Waiters released because the leader's answer was cut in flight, or cut before they
+    /// looked again (ledger #5124). Zero unless the kernel opts in.
+    pub released_cut: u64,
+    /// Misses that did not join a leader whose deadline is earlier than their own
+    /// (ledger #5124). Zero unless the kernel opts in.
+    pub released_budget: u64,
+    /// Waiters released by a leader's failure that was not stored (ledger #5124). Zero
+    /// unless the kernel opts in.
+    pub released_failure: u64,
+    /// Waiters released by an answer that cannot be shared: a one-shot body, an `Always`
+    /// answer, or one the store declined for a reason other than a cut (ledger #5124). Zero
+    /// unless the kernel opts in.
+    pub released_one_shot: u64,
+    /// Waiters whose leader was dropped or panicked before it settled (ledger #5124). Each
+    /// looks again and may lead. Zero unless the kernel opts in.
+    pub released_abandoned: u64,
 }
 
 /// One resident entry with its key and its golden threads by name — the graph
@@ -3524,6 +3672,91 @@ mod tests {
             .is_none());
         assert!(miss.in_flight.is_none());
         assert!(cache.state.lock().unwrap().in_flight.is_none());
+    }
+
+    /// Coalescing off (ledger #5124): a miss on the path that would coalesce allocates no
+    /// flight map, takes no role, and counts nothing new; the store's settle is a bool read.
+    #[test]
+    fn coalescing_off_allocates_locks_and_counts_nothing() {
+        let cache = ReprCache::default();
+        assert!(!cache.coalescing);
+        let key = key(1);
+        for _ in 0..2 {
+            let mut miss = Miss::until(Some(Time::from_millis(5)), 0);
+            assert!(cache
+                .get_or_offer(&key, None, true, None, &mut miss, Admit::ANYWHERE)
+                .is_none());
+            assert!(matches!(miss.flight, crate::coalesce::Role::None));
+            assert!(miss.wait().is_none());
+        }
+        cache.settle(&key, crate::coalesce::Ended::Stored);
+        let state = cache.state.lock().unwrap();
+        assert!(state.flights.is_none());
+        let c = state.counts;
+        assert_eq!(
+            (
+                c.coalesced_served,
+                c.released_cut,
+                c.released_budget,
+                c.released_failure,
+                c.released_one_shot,
+                c.released_abandoned
+            ),
+            (0, 0, 0, 0, 0, 0)
+        );
+    }
+
+    /// Coalescing on: the first miss leads, the second joins, and the leader's guard ends
+    /// the flight and tells the waiter how.
+    #[test]
+    fn coalescing_on_the_second_miss_joins_and_the_guard_wakes_it() {
+        let mut cache = ReprCache::default();
+        cache.set_coalescing(true);
+        let key = key(1);
+        let mut leader = Miss::until(None, 0);
+        let _ = cache.get_or_offer(&key, None, true, None, &mut leader, Admit::ANYWHERE);
+        assert!(matches!(leader.flight, crate::coalesce::Role::Leader(_)));
+        let mut waiter = Miss::until(None, 0);
+        let _ = cache.get_or_offer(&key, None, true, None, &mut waiter, Admit::ANYWHERE);
+        assert!(waiter.is_waiting());
+        // A deeper miss (a sub-request of the leader's computation) never joins.
+        let mut deeper = Miss::until(None, 1);
+        let _ = cache.get_or_offer(&key, None, true, None, &mut deeper, Admit::ANYWHERE);
+        assert!(matches!(deeper.flight, crate::coalesce::Role::Alone));
+        // A miss with a deadline joins a leader with none (§3.3).
+        let mut short = Miss::until(Some(Time::from_millis(5)), 0);
+        let _ = cache.get_or_offer(&key, None, true, None, &mut short, Admit::ANYWHERE);
+        assert!(
+            short.is_waiting(),
+            "a leader with no deadline outlasts any waiter"
+        );
+        let wait = waiter.wait().expect("joined");
+        cache.settle(&key, crate::coalesce::Ended::Failure);
+        drop(leader);
+        assert_eq!(cache.flights_open(), 0);
+        assert_eq!(
+            futures_util::FutureExt::now_or_never(wait),
+            Some(crate::coalesce::Ended::Failure)
+        );
+    }
+
+    /// A miss with no deadline does not join a leader with one (§3.3): `released: budget`.
+    #[test]
+    fn a_long_budget_miss_does_not_join_a_short_leader() {
+        let mut cache = ReprCache::default();
+        cache.set_coalescing(true);
+        let key = key(1);
+        let mut leader = Miss::until(Some(Time::from_millis(5)), 0);
+        let _ = cache.get_or_offer(&key, None, true, None, &mut leader, Admit::ANYWHERE);
+        let mut long = Miss::until(None, 0);
+        let _ = cache.get_or_offer(&key, None, true, None, &mut long, Admit::ANYWHERE);
+        assert!(matches!(long.flight, crate::coalesce::Role::Alone));
+        let mut later = Miss::until(Some(Time::from_millis(9)), 0);
+        let _ = cache.get_or_offer(&key, None, true, None, &mut later, Admit::ANYWHERE);
+        assert!(matches!(later.flight, crate::coalesce::Role::Alone));
+        assert_eq!(cache.counts().released_budget, 2);
+        drop(leader);
+        assert_eq!(cache.flights_open(), 0);
     }
 
     #[test]

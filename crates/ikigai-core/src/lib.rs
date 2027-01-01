@@ -112,6 +112,8 @@ mod cache_config;
 mod cache_graph;
 mod capability;
 mod check;
+mod coalesce;
+pub use coalesce::{COALESCED_NOTE, COALESCED_NOTE_TEXT};
 mod cone;
 #[doc(hidden)]
 pub use cone::ConeCensus;
