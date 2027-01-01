@@ -2225,6 +2225,9 @@ mod tests {
             "maxHops",
             // Ledger #2061: a rule that resolves from the root, a view.
             "resolveAt",
+            // Ledger #5674: a space whose endpoints run under only the scopes given to it.
+            "Narrow",
+            "narrowsTo",
         ] {
             assert!(
                 subjects.contains(&format!("<{NS}{term}>")),

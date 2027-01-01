@@ -2834,6 +2834,10 @@ struct Prepared<'f> {
     /// The principal-free capability the request is keyed and invoked under when it is
     /// shared by scope set ([`Admission::shared`], ledger #5016).
     shared: Option<Capability>,
+    /// The caller's capability narrowed by every [`Narrow`](crate::Narrow) the endpoint
+    /// was found under (ledger #5674): what the floor judged and everything after it
+    /// runs under. `None`, and nothing computed, when no `Narrow` was on the path.
+    narrowed: Option<Box<Capability>>,
 }
 
 /// What [`Kernel::store_computed`] finishes: a computed answer and the facts of the
@@ -3681,38 +3685,43 @@ impl Kernel {
         &self,
         action: &str,
         capability: &Capability,
-    ) -> Result<(Description, Verb)> {
+    ) -> Result<(Description, Verb, Option<Capability>)> {
         // A door whose existence is hidden from `capability` on the verb is not there,
         // by every name an action can be given (ledger #2176): the caller gets what it
-        // would get for a door bound nowhere.
-        let shown = |description: &Description, verb: Verb| {
-            !Floor::of(description).conceals(verb, capability)
+        // would get for a door bound nowhere. Judged, as dispatch judges it, under the
+        // capability narrowed by every `Narrow` the door is found under (ledger #5674).
+        let shown = |description: &Description, verb: Verb, pattern: &str| {
+            let narrowed = self.narrowed_at(pattern, capability);
+            !Floor::of(description).conceals(verb, narrowed.as_ref().unwrap_or(capability))
         };
         if let Some((verb, pattern)) = crate::contract::parse_match_iri(action) {
             let description = self
                 .describe_pattern(&pattern)
-                .filter(|description| shown(description, verb));
+                .filter(|description| shown(description, verb, &pattern));
             let description = description.ok_or_else(|| {
                 Error::Endpoint(format!(
                     "validate: no door `{pattern}` (from `{}`)",
                     crate::contract::match_iri(verb, &pattern)
                 ))
             })?;
-            return Ok((description, verb));
+            let narrowed = self.narrowed_at(&pattern, capability);
+            return Ok((description, verb, narrowed));
         }
         if let Some((id, verb, digest)) = crate::contract::parse_contract_iri(action) {
             return self
                 .descriptions_for_id(&id)
                 .into_iter()
-                .map(|(_, description)| description)
-                .filter(|description| shown(description, verb))
-                .find(|description| {
+                .filter(|(pattern, description)| shown(description, verb, pattern))
+                .find(|(_, description)| {
                     description
                         .action_specs()
                         .iter()
                         .any(|spec| spec.verb == verb && spec.contract_id(&id) == digest)
                 })
-                .map(|description| (description, verb))
+                .map(|(pattern, description)| {
+                    let narrowed = self.narrowed_at(&pattern, capability);
+                    (description, verb, narrowed)
+                })
                 .ok_or_else(|| {
                     Error::Endpoint(format!(
                         "validate: no bound endpoint carries `{}`",
@@ -3732,7 +3741,7 @@ impl Kernel {
         })?;
         let verb = parse_verb(verb_name)?;
         let mut doors = self.descriptions_for_id(id);
-        doors.retain(|(_, description)| shown(description, verb));
+        doors.retain(|(pattern, description)| shown(description, verb, pattern));
         let Some((_, first)) = doors.first() else {
             return Err(Error::Endpoint(format!(
                 "validate: no endpoint with id `{id}`"
@@ -3756,7 +3765,18 @@ impl Kernel {
                 names.join(", ")
             )));
         }
-        Ok((first.clone(), verb))
+        let narrowed = self.narrowed_at(&doors[0].0, capability);
+        Ok((first.clone(), verb, narrowed))
+    }
+
+    /// `capability` narrowed by every [`Narrow`](crate::Narrow) the door at `pattern` is
+    /// found under, as dispatch narrows it (ledger #5674); `None` when none is.
+    fn narrowed_at(&self, pattern: &str, capability: &Capability) -> Option<Capability> {
+        let space = self.described();
+        let entry = SpaceEntry::new(pattern, "");
+        crate::select::describe_entry_narrowed(&space, &entry)
+            .1
+            .apply(capability)
     }
 
     /// The typed self-description of the endpoint a catalog or manifold row names.
@@ -6830,6 +6850,7 @@ impl Kernel {
             undeclared,
             filled,
             shared,
+            narrowed,
         } = {
             let mut prepared = None;
             let mut listener = None;
@@ -6843,6 +6864,8 @@ impl Kernel {
             }
             prepared.expect("`prepare` hands back what it prepared when it did not answer")
         };
+        // Under a `Narrow`, the capability the floor judged (ledger #5674).
+        let capability = narrowed.as_deref().unwrap_or(capability);
         let alias = alias.as_ref();
         let answered = resolved.answered_by.as_ref();
         let levels = resolved.levels();
@@ -6908,6 +6931,7 @@ impl Kernel {
                 None
             } else {
                 self.grant_at(&request.target, probed_as.as_ref(), answering.as_ref())
+                    .map(|grant| grant.narrowed(resolved.narrowing()))
             };
             self.leaf_plan(
                 (&resolved.endpoint, answering.as_ref()),
@@ -6993,6 +7017,7 @@ impl Kernel {
                     None
                 } else {
                     self.grant_at(&request.target, probed_as.as_ref(), answering.as_ref())
+                        .map(|grant| grant.narrowed(resolved.narrowing()))
                 },
                 &request,
                 bindings,
@@ -7019,7 +7044,12 @@ impl Kernel {
                 invoked_as,
                 run,
                 (span, &trace, &scope, levels, depth),
-                (confined_hit, probed_as.as_ref(), answering.as_ref()),
+                (
+                    confined_hit,
+                    probed_as.as_ref(),
+                    answering.as_ref(),
+                    resolved.narrowing(),
+                ),
                 miss.offer.as_deref(),
                 &mut pool,
             );
@@ -7548,6 +7578,15 @@ impl Kernel {
         }
         let hop = alias;
         let alias = hop.as_ref();
+        // ★ A NARROWED SOURCE (ledger #5674). An endpoint found under a `Narrow` runs with
+        // the caller's capability narrowed to that space's scopes, the caller's principal
+        // and exclusions kept: from here on, BEFORE the declared-capability floor, so the
+        // kernel refuses a scope the source was not given with the sentence it always uses,
+        // and everything after the floor (the cache key, `Meta`, the invocation and every
+        // sub-request under it, a host grant) sees the narrowed capability only. With no
+        // `Narrow` on the path this is one length check.
+        let narrowed = resolved.narrowing().apply(capability).map(Box::new);
+        let capability = narrowed.as_deref().unwrap_or(capability);
         // Who answered, for the trace: the innermost named space on the path, or
         // the named corridor the hit came from. Borrowed, not cloned — a named
         // leaf already paid one `Iri` clone to report it, and a cache hit through
@@ -7704,7 +7743,9 @@ impl Kernel {
         // `ProbeMemo`). Only for a verb whose answer can be cached (the probe answers
         // "no" for every other one before it looks), and not for a `Meta`, which is never
         // prefilled.
-        if cacheable_verb && request.verb != Verb::Meta {
+        // Not for a narrowed name: the probe keys by the capability it is handed, which is
+        // not the one this request was keyed by, so it resolves that name instead.
+        if cacheable_verb && request.verb != Verb::Meta && narrowed.is_none() {
             self.probes.record(
                 probed_as.as_ref().unwrap_or(&request.target).as_str(),
                 request.verb,
@@ -7856,6 +7897,7 @@ impl Kernel {
             undeclared: undeclared_names,
             filled,
             shared,
+            narrowed,
         });
         Ok(None)
     }
@@ -8026,7 +8068,12 @@ impl Kernel {
             &LevelPath,
             u32,
         ),
-        (confined_hit, probed_as, answering): (bool, Option<&Iri>, Option<&Arc<dyn Endpoint>>),
+        (confined_hit, probed_as, answering, narrowing): (
+            bool,
+            Option<&Iri>,
+            Option<&Arc<dyn Endpoint>>,
+            &crate::narrow::Narrowing,
+        ),
         offer: Option<&Offer>,
         pool: &mut Option<crate::MemoryBudget>,
     ) -> Invocation<'i> {
@@ -8065,6 +8112,7 @@ impl Kernel {
                 None
             } else {
                 self.grant_at(&request.target, probed_as, answering)
+                    .map(|grant| grant.narrowed(narrowing))
             });
         invocation.recording_cones(self.cone_validity);
         // A context that crosses (ledger #5659): the answer depends on its definition,
@@ -9869,7 +9917,7 @@ impl Kernel {
                 // whatever the endpoint names.
                 let given =
                     |name| kernel_arg(request, name).filter(|v| crate::check::given(Some(v)));
-                let (description, verb) = match (given("action"), given("endpoint")) {
+                let (description, verb, narrowed) = match (given("action"), given("endpoint")) {
                     (Some(_), Some(_)) => {
                         return Err(Error::InvalidArgument {
                             name: "action".to_string(),
@@ -9900,16 +9948,20 @@ impl Kernel {
                             return Err(Error::Unresolved(Iri::parse(endpoint).expect("parsed")));
                         };
                         let description = resolved.endpoint.describe();
+                        // Under a `Narrow`, the capability dispatch would judge (ledger #5674).
+                        let narrowed = resolved.narrowing().apply(capability);
                         // A door whose existence is hidden from this caller pre-flights
                         // as the name bound nowhere it is to the caller (ledger #2176),
                         // ahead of the verb's own errors, which only a bound name has.
                         let verb = parse_verb(verb_name);
-                        let hidden = Floor::of(&description)
-                            .conceals(*verb.as_ref().unwrap_or(&Verb::Meta), capability);
+                        let hidden = Floor::of(&description).conceals(
+                            *verb.as_ref().unwrap_or(&Verb::Meta),
+                            narrowed.as_ref().unwrap_or(capability),
+                        );
                         if hidden {
                             return Err(Error::Unresolved(Iri::parse(endpoint).expect("parsed")));
                         }
-                        (description, verb?)
+                        (description, verb?, narrowed)
                     }
                     (None, None) => {
                         return Err(Error::MissingArgument(
@@ -9942,7 +9994,7 @@ impl Kernel {
                     &spec,
                     verb,
                     proposed,
-                    capability,
+                    narrowed.as_ref().unwrap_or(capability),
                     &self.transport_arguments,
                 );
                 Ok(Representation::new(
@@ -10130,6 +10182,10 @@ impl Kernel {
         // same per-endpoint memo the floor reads. A `Meta` is never prefilled.
         let now = self.now_stamp();
         let mut shared = None;
+        // The capability the serving path keys a narrowed name by (ledger #5674): set from
+        // the `Meta` resolution below, the one route a narrowed name takes here, since the
+        // issue path never records one in the probe memo.
+        let mut narrowed: Option<Capability> = None;
         match kernel_op(probed.target.as_str()) {
             Some(op) => {
                 if let Some(description) = crate::kernel_ops::description(op) {
@@ -10164,11 +10220,12 @@ impl Kernel {
                             probed.target = canonical;
                         }
                         if !resolved.endpoint.is_limiter() {
+                            narrowed = resolved.narrowing().apply(capability);
                             let admission = self.floors.admit(
                                 &resolved.endpoint,
                                 &probed,
                                 &resolved.bindings,
-                                capability,
+                                narrowed.as_ref().unwrap_or(capability),
                                 now,
                                 None,
                             );
@@ -10185,6 +10242,7 @@ impl Kernel {
         // serve. Keyed by capability too, so the probe answers "cached *for this
         // authority*" — consistent with what issuing under it would actually serve.
         // Does not evict — eviction happens on the serving path.
+        let capability = narrowed.as_ref().unwrap_or(capability);
         let partition = shared
             .as_ref()
             .map_or_else(|| capability_key(capability), shared_key);
@@ -10341,6 +10399,10 @@ impl Kernel {
             crate::DescribeOutcome::Unresolved(unresolved) => return Err(unresolved.error(target)),
             crate::DescribeOutcome::Absent(..) => return Ok(None),
         };
+        // A target under a `Narrow` hides from the capability its own `Meta` is judged by
+        // (ledger #5674), and a forward it makes goes on under that one.
+        let narrowed = resolved.narrowing().apply(capability);
+        let capability = narrowed.as_ref().unwrap_or(capability);
         if Floor::of(&own).conceals(Verb::Meta, capability) {
             return Ok(None);
         }

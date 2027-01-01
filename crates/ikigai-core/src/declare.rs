@@ -178,6 +178,7 @@ impl Budget {
                 }
             }
             SpaceKind::Mount { prefix } => text += prefix.len(),
+            SpaceKind::Narrow { scopes } => text += scopes.iter().map(String::len).sum::<usize>(),
             SpaceKind::Limit { family, .. } => text += family.len(),
             SpaceKind::Dynamic { declaration } => text += declaration.as_str().len(),
             SpaceKind::Level { seals, namespace } => {
@@ -811,7 +812,7 @@ impl Builder<'_> {
                 Ok(())
             }
             SpaceKind::Fallback => Ok(()),
-            SpaceKind::Mount { .. } => encloses(1),
+            SpaceKind::Mount { .. } | SpaceKind::Narrow { .. } => encloses(1),
             SpaceKind::Alias { rules, max_hops } => {
                 encloses(1)?;
                 if *max_hops == 0 {
@@ -945,6 +946,13 @@ impl Builder<'_> {
                 Arc::new(match id {
                     Some(id) => fallback.named(id),
                     None => fallback,
+                })
+            }
+            SpaceKind::Narrow { scopes } => {
+                let narrow = crate::narrow::Narrow::new(scopes.iter().cloned(), only());
+                Arc::new(match id {
+                    Some(id) => narrow.named(id),
+                    None => narrow,
                 })
             }
             SpaceKind::Mount { prefix } => {
@@ -1573,6 +1581,13 @@ mod turtle {
                 },
                 "Rewrite" => SpaceKind::Rewrite,
                 "Confine" => SpaceKind::Confine,
+                "Narrow" => {
+                    let scopes: BTreeSet<String> =
+                        self.strs(s, &p("narrowsTo"))?.into_iter().collect();
+                    SpaceKind::Narrow {
+                        scopes: scopes.into_iter().collect(),
+                    }
+                }
                 "Alias" => {
                     let term = self.one(s, &p("maxHops"))?;
                     let hops = Self::literal_of(s, &p("maxHops"), term, "integer")?;
@@ -1694,6 +1709,7 @@ mod turtle {
                     | SpaceKind::Rewrite
                     | SpaceKind::Alias { .. }
                     | SpaceKind::Confine
+                    | SpaceKind::Narrow { .. }
                     | SpaceKind::Level { .. }
                     | SpaceKind::Dynamic { .. }
                     | SpaceKind::Swappable

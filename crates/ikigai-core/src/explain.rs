@@ -495,7 +495,16 @@ fn walk(
                 reported: resolved.canonical.clone().filter(|c| *c != probe.target),
                 declares_verb,
                 requires: description.required_scopes(verb),
-                lacking: description.unsatisfied_scopes(verb, &capability),
+                // Judged as dispatch judges it: narrowed by every `Narrow` on the path
+                // (ledger #5674).
+                lacking: description.unsatisfied_scopes(
+                    verb,
+                    resolved
+                        .narrowing()
+                        .apply(&capability)
+                        .as_ref()
+                        .unwrap_or(&capability),
+                ),
                 undeclared: arguments
                     .map(|given| undeclared(ask, &resolved.endpoint, &description, verb, given)),
             }))
@@ -623,6 +632,7 @@ fn kind_word(kind: &SpaceKind) -> &'static str {
         SpaceKind::Dynamic { .. } => "dynamic",
         SpaceKind::Chain { .. } => "chain",
         SpaceKind::Swappable => "swappable",
+        SpaceKind::Narrow { .. } => "narrow",
     }
 }
 

@@ -1644,6 +1644,10 @@ pub struct Resolved {
     /// is not a flag day; read with [`levels`](Self::levels), extended with
     /// [`within`](Self::within).
     levels: LevelPath,
+    /// The scope lists of every [`Narrow`](crate::Narrow) on the path (ledger #5674):
+    /// the kernel runs the endpoint under the caller's capability narrowed by each.
+    /// Empty unless one is on the path, and kept through decoration as the levels are.
+    pub(crate) narrowing: crate::narrow::Narrowing,
 }
 
 impl Resolved {
@@ -1656,6 +1660,7 @@ impl Resolved {
             canonical: None,
             answered_by: None,
             levels: LevelPath::default(),
+            narrowing: crate::narrow::Narrowing::default(),
         }
     }
 

@@ -143,6 +143,7 @@ pub mod listener;
 mod media;
 mod meta;
 mod monotonic;
+mod narrow;
 mod outcome;
 mod prefix;
 mod redirect;
@@ -238,6 +239,7 @@ pub use listener::{
 pub use media::{media_type_essence, media_types_agree};
 pub use meta::MetaRenderer;
 pub use monotonic::{MonotonicClock, MonotonicError, MonotonicInstant};
+pub use narrow::Narrow;
 pub use outcome::{
     assert_enumerate_forwarded, Absence, DescribeOutcome, EntryOutcome, Enumeration, Gap,
     GapReason, Persistence, Unresolved, UnresolvedReason,

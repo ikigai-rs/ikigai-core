@@ -80,6 +80,21 @@ impl Grant {
         self.fingerprint
     }
 
+    /// This grant as an endpoint found under every [`Narrow`](crate::Narrow) in
+    /// `narrowing` acts under it (ledger #5674): its capability narrowed as the caller's
+    /// is, fingerprinted anew. The same grant when nothing narrows it.
+    pub(crate) fn narrowed(self: Arc<Self>, narrowing: &crate::narrow::Narrowing) -> Arc<Self> {
+        match narrowing.apply(&self.capability) {
+            None => self,
+            Some(capability) => Arc::new(Grant {
+                prefix: self.prefix.clone(),
+                fingerprint: crate::kernel::capability_key(&capability),
+                capability,
+                doors: self.doors.clone(),
+            }),
+        }
+    }
+
     /// The authority a delegated sub-request runs under.
     pub(crate) fn capability(&self) -> &Capability {
         &self.capability

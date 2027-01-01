@@ -529,6 +529,25 @@ fn describe_hit(space: &dyn Space, hit: &Resolved, remaining: usize) -> Describe
 /// that refuses the probe name, here or at a peer, is unprobeable: it may answer others.
 /// Only a confirmed contract can supply the identity for a template match.
 pub fn describe_entry_outcome(root: &dyn Space, entry: &SpaceEntry) -> EntryOutcome {
+    describe_entry_narrowed(root, entry).0
+}
+
+/// [`describe_entry_outcome`], with the narrowing the door was found under (ledger #5674):
+/// what a walk that offers actions by capability narrows the capability by, row by row.
+pub(crate) fn describe_entry_narrowed(
+    root: &dyn Space,
+    entry: &SpaceEntry,
+) -> (EntryOutcome, crate::narrow::Narrowing) {
+    let mut narrowing = crate::narrow::Narrowing::default();
+    let outcome = describe_entry_found(root, entry, &mut narrowing);
+    (outcome, narrowing)
+}
+
+fn describe_entry_found(
+    root: &dyn Space,
+    entry: &SpaceEntry,
+    narrowing: &mut crate::narrow::Narrowing,
+) -> EntryOutcome {
     let unprobeable = EntryOutcome::Unresolved(Unresolved::new(UnresolvedReason::Unprobeable));
     let (iri, template_vars) = if let Ok(iri) = Iri::parse(&entry.pattern) {
         (iri, None)
@@ -563,6 +582,7 @@ pub fn describe_entry_outcome(root: &dyn Space, entry: &SpaceEntry) -> EntryOutc
         Ok(hit) => hit,
         Err(reason) => return missed(reason, Persistence::UntilRebind),
     };
+    narrowing.clone_from(hit.narrowing());
     let outcome = describe_hit(root, &hit, crate::forward::MAX_FORWARDS);
     if template_vars.is_some()
         && hit.endpoint.name() != entry.endpoint
@@ -588,6 +608,9 @@ pub fn describe_entry_outcome(root: &dyn Space, entry: &SpaceEntry) -> EntryOutc
 /// The same rows and bounds feed both consumers, before filtering or deduplication.
 pub(crate) struct Walk {
     pub rows: Vec<(SpaceEntry, EntryOutcome)>,
+    /// The narrowing each row's door was found under, by position (ledger #5674): empty
+    /// lists, unallocated, for every door no `Narrow` encloses.
+    pub narrowings: Vec<crate::narrow::Narrowing>,
     pub gaps: Vec<Gap>,
     pub caching: ContractCaching,
 }
@@ -610,17 +633,20 @@ pub(crate) fn walk(root: &dyn Space) -> Walk {
     for gap in &listing.gaps {
         caching = caching.most_restrictive(gap.caching());
     }
+    let mut narrowings = Vec::with_capacity(listing.entries.len());
     let rows = listing
         .entries
         .into_iter()
         .map(|entry| {
-            let outcome = describe_entry_outcome(root, &entry);
+            let (outcome, narrowing) = describe_entry_narrowed(root, &entry);
             caching = caching.most_restrictive(outcome.caching());
+            narrowings.push(narrowing);
             (entry, outcome)
         })
         .collect();
     Walk {
         rows,
+        narrowings,
         gaps: listing.gaps,
         caching,
     }
@@ -875,10 +901,16 @@ pub fn select_actions_walk(root: &dyn Space, query: &ActionQuery) -> ActionWalk 
     // ranks it last: it says nothing about the present entities.
     let mut matches: Vec<(bool, ActionMatch)> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for (entry, outcome) in walk.rows {
+    for ((entry, outcome), narrowing) in walk.rows.into_iter().zip(walk.narrowings) {
         let Some(described) = outcome.described() else {
             continue;
         };
+        // A door under a `Narrow` is offered as far as the narrowed capability allows
+        // (ledger #5674), the one dispatch judges it by.
+        let narrowed = query
+            .capability
+            .and_then(|capability| narrowing.apply(capability));
+        let capability = narrowed.as_ref().or(query.capability);
         let description = described.description;
         if query.fitted_only && query.present.is_empty() {
             continue;
@@ -899,7 +931,7 @@ pub fn select_actions_walk(root: &dyn Space, query: &ActionQuery) -> ActionWalk 
                     continue;
                 }
             }
-            if let Some(capability) = query.capability {
+            if let Some(capability) = capability {
                 if !action
                     .requires
                     .iter()
@@ -946,8 +978,7 @@ pub fn select_actions_walk(root: &dyn Space, query: &ActionQuery) -> ActionWalk 
                     requires: action.requires.clone(),
                     missing_optional,
                     resend: action.resend.clone(),
-                    unavailable: query
-                        .capability
+                    unavailable: capability
                         .map(|capability| {
                             action
                                 .inputs

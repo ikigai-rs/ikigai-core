@@ -491,6 +491,17 @@ ik:Confine a rdfs:Class ;
     rdfs:label "Confine" ;
     rdfs:comment "A confinement: the corridor an endpoint's sub-requests resolve in with the root cut off, enclosing the ik:space that is that corridor. Reported by the confining endpoint itself; in the chain's graph the same corridor appears as the ik:confinedTo of the ik:Door the confinement is bound at." .
 
+ik:Narrow a rdfs:Class ;
+    rdfs:subClassOf ik:Space ;
+    rdfs:label "Narrow" ;
+    rdfs:comment "A narrowing: every endpoint found in the ik:space it encloses runs with the caller's capability narrowed to the scopes its ik:narrowsTo names, the caller's principal and exclusions kept. The narrowing happens inside the one request, before the declared-capability floor, so the floor refuses a scope the space was not given; the endpoint's sub-requests run under the narrowed capability too, and nested narrowings allow only the scopes every one of them names. A scope the caller does not hold is never granted by one. With no ik:narrowsTo, nothing under it runs with any scope." .
+
+ik:narrowsTo a rdf:Property ;
+    rdfs:domain ik:Narrow ;
+    rdfs:range xsd:string ;
+    rdfs:label "narrowsTo" ;
+    rdfs:comment "One scope an ik:Narrow lets the endpoints found under it run with, written whole and matched exactly: an entry ending in * keeps only a held scope spelled with that *." .
+
 ik:Level a rdfs:Class ;
     rdfs:subClassOf ik:Space ;
     rdfs:label "Level" ;
@@ -523,7 +534,7 @@ ik:layers a rdf:Property ;
 ik:space a rdf:Property ;
     rdfs:range ik:Space ;
     rdfs:label "space" ;
-    rdfs:comment "The one space an ik:Mount, ik:Rewrite, ik:Alias, ik:Confine or ik:Level encloses, or the arrangement an ik:DynamicSpace or ik:SwappableSpace has in force." .
+    rdfs:comment "The one space an ik:Mount, ik:Rewrite, ik:Alias, ik:Confine, ik:Narrow or ik:Level encloses, or the arrangement an ik:DynamicSpace or ik:SwappableSpace has in force." .
 
 ik:declaration a rdf:Property ;
     rdfs:domain ik:DynamicSpace ;
