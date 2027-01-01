@@ -358,6 +358,60 @@ ik:refusesUndeclared a rdf:Property ;
     rdfs:label "refusesUndeclared" ;
     rdfs:comment "On an ik:Action node: the action's author opted in to having the kernel REFUSE an argument the action does not declare, so a guard a client sends is honored or refused, never silently dropped. The refusal is one invalid-argument error naming every undeclared argument, after the capability floor and before the endpoint runs. Accepted beside the declared inputs: every name when the argument set is open, `as` on every verb, a blank `content` on a Sink or Delete, and the names a host registered for its doors. Written only when true; absent, the action states nothing, and a host may still ignore an undeclared argument. Part of the contract: an action that opts in is a different content-addressed contract, and one that does not keeps its IRI (ledger #5328)." .
 
+ik:monotone a rdf:Property ;
+    rdfs:range ik:MonotoneFacts ;
+    rdfs:label "monotone" ;
+    rdfs:comment "On an ik:Action node (or an ik:ActionMatch in urn:kernel:actions): the action keeps a registered fact set monotone. For that fact set, every successful call keeps the facts already there, and independent calls over it commute. The value is the declaration's own node, the contract IRI followed by :monotone: and the fact set, with ik:factSet and, when the promise covers a named part of the effect only, ik:part. Written only when declared; absent, the action makes no promise. Implies neither a safe resend nor coordination. Part of the contract: a declaring action is a different content-addressed contract, and one that declares none keeps its IRI (ledger #4211)." .
+
+ik:MonotoneFacts a rdfs:Class ;
+    rdfs:label "MonotoneFacts" ;
+    rdfs:comment "The value of ik:monotone: one registered fact set (ik:factSet) an action keeps monotone, with ik:part when the promise covers a named part of the effect only (ledger #4211)." .
+
+ik:factSet a rdf:Property ;
+    rdfs:range xsd:string ;
+    rdfs:label "factSet" ;
+    rdfs:comment "On an ik:MonotoneFacts node: the registered identifier of the fact set, such as source-event-ids. The registry is ikigai_core::consistency::FACT_SETS, and each identifier has documented, testable semantics (ledger #4211)." .
+
+ik:coordination a rdf:Property ;
+    rdfs:range ik:CoordinationPoint ;
+    rdfs:label "coordination" ;
+    rdfs:comment "On an ik:Action node (or an ik:ActionMatch in urn:kernel:actions): the action takes part in a registered decision. For that decision, outcomes and the resulting state match a legal sequential history that respects real-time precedence, decided by the named authority. The value is the declaration's own node, the contract IRI followed by :coordination: and the decision, with ik:decision, ik:authority and, when the promise covers a named part of the effect only, ik:part. Says which decision, never who holds it now. Written only when declared; absent, the action makes no promise. Implies neither a safe resend nor monotone facts. Part of the contract: a declaring action is a different content-addressed contract, and one that declares none keeps its IRI (ledger #4211)." .
+
+ik:CoordinationPoint a rdfs:Class ;
+    rdfs:label "CoordinationPoint" ;
+    rdfs:comment "The value of ik:coordination: one registered decision (ik:decision) and the authority that serializes it (ik:authority), with ik:part when the promise covers a named part of the effect only (ledger #4211)." .
+
+ik:decision a rdf:Property ;
+    rdfs:range xsd:string ;
+    rdfs:label "decision" ;
+    rdfs:comment "On an ik:CoordinationPoint node: the registered identifier of the decision, such as claim-epoch or tuple-attempt. The registry is ikigai_core::consistency::DECISIONS, and each identifier has documented, testable semantics (ledger #4211)." .
+
+ik:authority a rdf:Property ;
+    rdfs:range ik:CoordinationAuthority ;
+    rdfs:label "authority" ;
+    rdfs:comment "On an ik:CoordinationPoint node: which authority serializes the decision. None of the authorities implies coordination across independent authorities (ledger #4211)." .
+
+ik:part a rdf:Property ;
+    rdfs:range xsd:string ;
+    rdfs:label "part" ;
+    rdfs:comment "On an ik:MonotoneFacts or ik:CoordinationPoint node: the named part of the action's effect the promise covers. Absent, the promise covers the whole effect (ledger #4211)." .
+
+ik:CoordinationAuthority a rdfs:Class ;
+    rdfs:label "CoordinationAuthority" ;
+    rdfs:comment "Who serializes a coordination decision: one of a small closed set. The value of ik:authority (ledger #4211)." .
+
+ik:StoreTransaction a ik:CoordinationAuthority , owl:NamedIndividual ;
+    rdfs:label "store-transaction" ;
+    rdfs:comment "One transaction of the same authoritative store decides (ledger #4211)." .
+
+ik:LayerHost a ik:CoordinationAuthority , owl:NamedIndividual ;
+    rdfs:label "layer-host" ;
+    rdfs:comment "A single mounted layer authority decides (ledger #4211)." .
+
+ik:EndpointInstance a ik:CoordinationAuthority , owl:NamedIndividual ;
+    rdfs:label "endpoint-instance" ;
+    rdfs:comment "One live endpoint decides, with the locks it shares with explicitly named peers (ledger #4211)." .
+
 ik:FailureClass a rdfs:Class ;
     rdfs:label "FailureClass" ;
     rdfs:comment "Who may repeat a failure, and when: one of seven closed classes, each a retry rule. An error's class is a pure function of its kind (ikigai_core::Error::class). The value of ik:mayFail." .

@@ -22,6 +22,8 @@
     "ConstraintTotals": "ik:ConstraintTotals",
     "ConstraintWindow": "ik:ConstraintWindow",
     "Consultation": "ik:Consultation",
+    "CoordinationAuthority": "ik:CoordinationAuthority",
+    "CoordinationPoint": "ik:CoordinationPoint",
     "CorsPolicy": "ik:CorsPolicy",
     "Credential": "ik:Credential",
     "Delegation": "ik:Delegation",
@@ -52,6 +54,7 @@
     "LlmBackend": "ik:LlmBackend",
     "Machine": "ik:Machine",
     "Message": "ik:Message",
+    "MonotoneFacts": "ik:MonotoneFacts",
     "Mount": "ik:Mount",
     "Narrow": "ik:Narrow",
     "Offer": "ik:Offer",
@@ -136,6 +139,10 @@
     },
     "authenticatedBy": {
       "@id": "ik:authenticatedBy",
+      "@type": "@id"
+    },
+    "authority": {
+      "@id": "ik:authority",
       "@type": "@id"
     },
     "batchAt": {
@@ -242,6 +249,10 @@
       "@id": "ik:contrastMinLarge",
       "@type": "xsd:decimal"
     },
+    "coordination": {
+      "@id": "ik:coordination",
+      "@type": "@id"
+    },
     "corridor": {
       "@id": "ik:corridor",
       "@type": "@id"
@@ -275,6 +286,7 @@
       "@id": "ik:cutCount",
       "@type": "xsd:nonNegativeInteger"
     },
+    "decision": "ik:decision",
     "declaration": {
       "@id": "ik:declaration",
       "@type": "@id"
@@ -339,6 +351,7 @@
       "@type": "xsd:boolean"
     },
     "explanation": "ik:explanation",
+    "factSet": "ik:factSet",
     "failedCallCount": {
       "@id": "ik:failedCallCount",
       "@type": "xsd:nonNegativeInteger"
@@ -494,6 +507,10 @@
     },
     "modality": "ik:modality",
     "model": "ik:model",
+    "monotone": {
+      "@id": "ik:monotone",
+      "@type": "@id"
+    },
     "namespace": "ik:namespace",
     "narrowsTo": "ik:narrowsTo",
     "needs": {
@@ -553,6 +570,7 @@
       "@type": "@id"
     },
     "params": "ik:params",
+    "part": "ik:part",
     "passcode": "ik:passcode",
     "path": "ik:path",
     "pattern": "ik:pattern",

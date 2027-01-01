@@ -117,6 +117,7 @@ mod cone;
 pub use cone::ConeCensus;
 pub mod config;
 mod confine;
+pub mod consistency;
 mod constraint;
 mod content;
 mod content_store;
@@ -261,7 +262,7 @@ pub use select::{
     describe_entry, describe_entry_outcome, is_auto_invocable, is_lossless_plan, select_action,
     select_action_in, select_actions_walk, select_transreptor, select_transreptor_in,
     select_transreptor_in_with, select_transreptor_with, ActionMatch, ActionQuery, ActionWalk,
-    EntryDescription, TransreptionPolicy, TransreptionStep, CANONICAL,
+    ConsistencyDeclarations, EntryDescription, TransreptionPolicy, TransreptionStep, CANONICAL,
 };
 pub use space::{
     space_iri, EndpointSpace, Fallback, Level, LevelPath, Limit, Mount, Resolution, Resolved,

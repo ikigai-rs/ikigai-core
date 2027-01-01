@@ -1288,6 +1288,18 @@ pub struct ActionSpec {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub refuses_undeclared: bool,
+    /// The fact sets this verb keeps monotone (ledger #4211): see
+    /// [`Monotone`](crate::consistency::Monotone). Empty, the default, is no promise.
+    /// Omitted from serialized output when empty, and an action that declares none keeps
+    /// its contract IRI. `ik:monotone`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub monotone: Vec<crate::consistency::Monotone>,
+    /// The decisions this verb takes part in, each with the authority that serializes it
+    /// (ledger #4211): see [`Coordination`](crate::consistency::Coordination). Empty, the
+    /// default, is no promise. Omitted from serialized output when empty, and an action
+    /// that declares none keeps its contract IRI. `ik:coordination`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coordination: Vec<crate::consistency::Coordination>,
 }
 
 /// `"undeclared": "refused"` on the wire for [`ActionSpec::refuses_undeclared`]; `null` or
@@ -1332,7 +1344,53 @@ impl ActionSpec {
             resend_window_secs: None,
             sharing: None,
             refuses_undeclared: false,
+            monotone: Vec::new(),
+            coordination: Vec::new(),
         }
+    }
+
+    /// Declare that this verb keeps a registered fact set monotone (builder, ledger
+    /// #4211): every successful call keeps the facts already in it, and independent calls
+    /// over it commute. No resend or coordination promise follows from it. Validation
+    /// refuses an identifier that is not in [`FACT_SETS`](crate::consistency::FACT_SETS),
+    /// and the declaration on a read.
+    ///
+    /// ```
+    /// use ikigai_core::consistency::Monotone;
+    /// use ikigai_core::{ActionSpec, Verb};
+    ///
+    /// let history = ActionSpec::new(Verb::Sink).monotone(Monotone::new("source-event-ids"));
+    /// assert_eq!(
+    ///     serde_json::to_value(&history).unwrap()["monotone"],
+    ///     serde_json::json!([{"fact_set": "source-event-ids"}])
+    /// );
+    /// assert!(serde_json::to_value(ActionSpec::new(Verb::Sink)).unwrap().get("monotone").is_none());
+    /// ```
+    pub fn monotone(mut self, facts: crate::consistency::Monotone) -> Self {
+        self.monotone.push(facts);
+        self
+    }
+
+    /// Declare a coordination point this verb takes part in (builder, ledger #4211): for
+    /// the registered decision, outcomes match a legal sequential history, decided by the
+    /// named authority. No resend or monotone promise follows from it. Validation refuses
+    /// an identifier that is not in [`DECISIONS`](crate::consistency::DECISIONS), and the
+    /// declaration on a read.
+    ///
+    /// ```
+    /// use ikigai_core::consistency::{Authority, Coordination};
+    /// use ikigai_core::{ActionSpec, Verb};
+    ///
+    /// let claim = ActionSpec::new(Verb::Sink)
+    ///     .coordination(Coordination::new("claim-epoch", Authority::StoreTransaction));
+    /// assert_eq!(
+    ///     serde_json::to_value(&claim).unwrap()["coordination"],
+    ///     serde_json::json!([{"decision": "claim-epoch", "authority": "store-transaction"}])
+    /// );
+    /// ```
+    pub fn coordination(mut self, decision: crate::consistency::Coordination) -> Self {
+        self.coordination.push(decision);
+        self
     }
 
     /// Opt this verb in to the kernel's refusal of undeclared arguments (builder; ledger
@@ -2342,6 +2400,8 @@ impl Description {
                         resend_window_secs: None,
                         sharing: None,
                         refuses_undeclared: false,
+                        monotone: Vec::new(),
+                        coordination: Vec::new(),
                     })
             })
             .collect()
@@ -2728,6 +2788,98 @@ impl Description {
     }
 }
 
+/// Why an action's monotone or coordination declarations are refused (ledger #4211), as
+/// the field and the detail, or `None`: an identifier that is not registered, a part
+/// that is blank, an identifier declared twice, or a declaration on a verb that makes no
+/// transition.
+fn consistency_refusal(spec: &ActionSpec) -> Option<(&'static str, String)> {
+    let blank = |part: &Option<String>| part.as_deref().is_some_and(|p| p.trim().is_empty());
+    let read = !spec.verb.is_mutating();
+    for facts in &spec.monotone {
+        if read {
+            return Some((
+                "monotone",
+                format!(
+                    "a {:?} makes no transition, so it keeps no fact set monotone: declare it on the write",
+                    spec.verb
+                ),
+            ));
+        }
+        if !crate::consistency::is_registered_fact_set(&facts.fact_set) {
+            return Some((
+                "monotone",
+                format!(
+                    "the fact set `{}` is not registered: see ikigai_core::consistency::FACT_SETS for how to register one",
+                    facts.fact_set.escape_debug()
+                ),
+            ));
+        }
+        if spec
+            .monotone
+            .iter()
+            .filter(|m| m.fact_set == facts.fact_set)
+            .count()
+            > 1
+        {
+            return Some((
+                "monotone",
+                format!(
+                    "the fact set `{}` is declared twice: declare each fact set once",
+                    facts.fact_set.escape_debug()
+                ),
+            ));
+        }
+        if blank(&facts.part) {
+            return Some((
+                "monotone",
+                "a part is named, not blank: omit it for the whole effect".to_string(),
+            ));
+        }
+    }
+    for point in &spec.coordination {
+        if read {
+            return Some((
+                "coordination",
+                format!(
+                    "a {:?} makes no transition, so it takes part in no decision: declare it on the write",
+                    spec.verb
+                ),
+            ));
+        }
+        if !crate::consistency::is_registered_decision(&point.decision) {
+            return Some((
+                "coordination",
+                format!(
+                    "the decision `{}` is not registered: see ikigai_core::consistency::DECISIONS for how to register one",
+                    point.decision.escape_debug()
+                ),
+            ));
+        }
+        if spec
+            .coordination
+            .iter()
+            .filter(|c| c.decision == point.decision)
+            .count()
+            > 1
+        {
+            return Some((
+                "coordination",
+                format!(
+                    "the decision `{}` is declared twice: declare each decision once, with the one authority that decides it",
+                    point.decision.escape_debug()
+                ),
+            ));
+        }
+        if blank(&point.part) {
+            return Some((
+                "coordination",
+                "a part is named, not blank: omit it for the whole effect".to_string(),
+            ));
+        }
+    }
+    None
+}
+
 /// The scope under `urn:cap:principal:` that a `Source` shared by scope set names in its
 /// OWN `requires` (ledger #5016), or `None`. No principal-free capability passes that floor,
 /// so the kernel never shares any request of such an action, and
@@ -2909,6 +3061,9 @@ fn validate_relations(id: &str, verb: Option<Verb>, spec: &ActionSpec) -> crate:
                 format!("a resend is safe under the key `{key}`, which is not a declared input"),
             );
         }
+    }
+    if let Some(detail) = consistency_refusal(spec) {
+        return refuse(detail.0, detail.1);
     }
     if let Some(secs) = spec.resend_window_secs {
         if !matches!(spec.resend, Some(Resend::Key(_))) {

@@ -1218,6 +1218,148 @@
       "contract": "urn:ikigai:contract:ledgerItem:sink:b3:dacef235cb31e64b7b5e1d351a39950f1321dd86d8741d9b4e91e1f2b9100a8d",
       "id": "ledgerItem",
       "name": "undeclared/refused"
+    },
+    {
+      "action": {
+        "inputs": [
+          {
+            "name": "fence",
+            "required": false,
+            "summary": "the claim epoch the release acts on"
+          }
+        ],
+        "verb": "Delete"
+      },
+      "contract": "urn:ikigai:contract:ledgerClaim:delete:b3:00333782cfca9e7c764eb05fb7a79e51d100de8aeefa1e204184f0b154bd18a8",
+      "id": "ledgerClaim",
+      "name": "consistency/undeclared"
+    },
+    {
+      "action": {
+        "coordination": [],
+        "inputs": [
+          {
+            "name": "fence",
+            "required": false,
+            "summary": "the claim epoch the release acts on"
+          }
+        ],
+        "monotone": [],
+        "verb": "Delete"
+      },
+      "contract": "urn:ikigai:contract:ledgerClaim:delete:b3:00333782cfca9e7c764eb05fb7a79e51d100de8aeefa1e204184f0b154bd18a8",
+      "id": "ledgerClaim",
+      "name": "consistency/empty-is-undeclared (same digest as consistency/undeclared)"
+    },
+    {
+      "action": {
+        "coordination": [
+          {
+            "authority": "store-transaction",
+            "decision": "claim-epoch"
+          }
+        ],
+        "inputs": [
+          {
+            "name": "fence",
+            "required": false,
+            "summary": "the claim epoch the release acts on"
+          }
+        ],
+        "verb": "Delete"
+      },
+      "contract": "urn:ikigai:contract:ledgerClaim:delete:b3:0eb274ad110ff206b0c0a8df1793999aeb38c12ddade64c1385bae7de83577e7",
+      "id": "ledgerClaim",
+      "name": "consistency/coordinated"
+    },
+    {
+      "action": {
+        "coordination": [
+          {
+            "authority": "endpoint-instance",
+            "decision": "claim-epoch"
+          }
+        ],
+        "inputs": [
+          {
+            "name": "fence",
+            "required": false,
+            "summary": "the claim epoch the release acts on"
+          }
+        ],
+        "verb": "Delete"
+      },
+      "contract": "urn:ikigai:contract:ledgerClaim:delete:b3:c97e7cbb57fa3a5dc3626d10f1f6d258bef0ce32cf04b47e91032e9704b95a56",
+      "id": "ledgerClaim",
+      "name": "consistency/coordinated-by-another-authority"
+    },
+    {
+      "action": {
+        "coordination": [
+          {
+            "authority": "store-transaction",
+            "decision": "claim-epoch",
+            "part": "holder and epoch"
+          }
+        ],
+        "inputs": [
+          {
+            "name": "fence",
+            "required": false,
+            "summary": "the claim epoch the release acts on"
+          }
+        ],
+        "verb": "Delete"
+      },
+      "contract": "urn:ikigai:contract:ledgerClaim:delete:b3:4ec08567600380cd24e0cd3f1ee9bd415ff99c3083606c939571d932411382e5",
+      "id": "ledgerClaim",
+      "name": "consistency/coordinated-for-a-part"
+    },
+    {
+      "action": {
+        "inputs": [
+          {
+            "name": "fence",
+            "required": false,
+            "summary": "the claim epoch the release acts on"
+          }
+        ],
+        "monotone": [
+          {
+            "fact_set": "source-event-ids"
+          }
+        ],
+        "verb": "Delete"
+      },
+      "contract": "urn:ikigai:contract:ledgerClaim:delete:b3:cf0b25c521cfed150b4ad7c4e3a29bf9e39d90b59fdc20b25b00dd1299805771",
+      "id": "ledgerClaim",
+      "name": "consistency/monotone"
+    },
+    {
+      "action": {
+        "coordination": [
+          {
+            "authority": "store-transaction",
+            "decision": "claim-epoch"
+          }
+        ],
+        "inputs": [
+          {
+            "name": "fence",
+            "required": false,
+            "summary": "the claim epoch the release acts on"
+          }
+        ],
+        "monotone": [
+          {
+            "fact_set": "source-event-ids"
+          }
+        ],
+        "verb": "Delete"
+      },
+      "contract": "urn:ikigai:contract:ledgerClaim:delete:b3:bf8da9a251a939ebf21b97f2de92fa2f4efdc6c9ae28014e150ffc6a3d2bd560",
+      "id": "ledgerClaim",
+      "name": "consistency/monotone-and-coordinated"
     }
   ],
   "doors": [
@@ -2908,6 +3050,69 @@
       "name": "core/argument-requires",
       "pattern": "urn:core:email:send",
       "turtle": "@prefix ik: <https://ikigai-rs.dev/ns#> .\n\n<urn:ikigai:endpoint:email-send> a ik:Endpoint ;\n    ik:id \"email-send\" ;\n    ik:title \"Send\" ;\n    ik:summary \"Send a message\" ;\n    ik:verb \"Sink\", \"Meta\" ;\n    ik:output \"text/plain\" ;\n    ik:action <urn:ikigai:contract:email-send:sink:b3:5fd7d495b83568466a7a828bec097687facc2ce497b3e561c4845ae4321ec83f> .\n\n<urn:ikigai:contract:email-send:sink:b3:5fd7d495b83568466a7a828bec097687facc2ce497b3e561c4845ae4321ec83f:input:to> ik:inputName \"to\" ;\n    ik:source \"argument\" ;\n    ik:required true ;\n    ik:summary \"recipient\" .\n\n<urn:ikigai:contract:email-send:sink:b3:5fd7d495b83568466a7a828bec097687facc2ce497b3e561c4845ae4321ec83f:input:attach> ik:inputName \"attach\" ;\n    ik:source \"argument\" ;\n    ik:required false ;\n    ik:summary \"a file to attach\" ;\n    ik:requires <urn:cap:email:attach> .\n\n<urn:ikigai:contract:email-send:sink:b3:5fd7d495b83568466a7a828bec097687facc2ce497b3e561c4845ae4321ec83f> a ik:Action ;\n    ik:verb \"Sink\" ;\n    ik:output \"text/plain\" ;\n    ik:requires <urn:cap:email:send> ;\n    ik:input <urn:ikigai:contract:email-send:sink:b3:5fd7d495b83568466a7a828bec097687facc2ce497b3e561c4845ae4321ec83f:input:to> ;\n    ik:input <urn:ikigai:contract:email-send:sink:b3:5fd7d495b83568466a7a828bec097687facc2ce497b3e561c4845ae4321ec83f:input:attach> .\n"
+    },
+    {
+      "actions": [
+        {
+          "contract": "urn:ikigai:contract:consistency:source:b3:125f1e0679d96e634732507bca5e5f2925f407662170360c033acbec83faa6a5",
+          "match": "urn:ikigai:match:source:urn:core:consistency",
+          "verb": "Source"
+        },
+        {
+          "contract": "urn:ikigai:contract:consistency:sink:b3:4e7dbecc663426527905fe859232f5dcefcd773fa30930ad7bba07e87a0f91b9",
+          "match": "urn:ikigai:match:sink:urn:core:consistency",
+          "verb": "Sink"
+        },
+        {
+          "contract": "urn:ikigai:contract:consistency:delete:b3:9f64a9b75aae4dc4825749d921ebf7f05fdde4b488cd088daa9b0b882ab33150",
+          "match": "urn:ikigai:match:delete:urn:core:consistency",
+          "verb": "Delete"
+        }
+      ],
+      "description": {
+        "actions": [
+          {
+            "coordination": [
+              {
+                "authority": "store-transaction",
+                "decision": "claim-epoch"
+              }
+            ],
+            "monotone": [
+              {
+                "fact_set": "source-event-ids"
+              }
+            ],
+            "verb": "Sink"
+          },
+          {
+            "coordination": [
+              {
+                "authority": "layer-host",
+                "decision": "tuple-attempt",
+                "part": "take"
+              }
+            ],
+            "verb": "Delete"
+          }
+        ],
+        "id": "consistency",
+        "inputs": [],
+        "outputs": [
+          "text/plain"
+        ],
+        "summary": "a coordinated release, a take for one part, and a read that declares nothing (ledger #4211)",
+        "title": "",
+        "verbs": [
+          "Source",
+          "Sink",
+          "Delete",
+          "Meta"
+        ]
+      },
+      "name": "core/consistency",
+      "pattern": "urn:core:consistency",
+      "turtle": "@prefix ik: <https://ikigai-rs.dev/ns#> .\n\n<urn:ikigai:endpoint:consistency> a ik:Endpoint ;\n    ik:id \"consistency\" ;\n    ik:summary \"a coordinated release, a take for one part, and a read that declares nothing (ledger #4211)\" ;\n    ik:verb \"Source\", \"Sink\", \"Delete\", \"Meta\" ;\n    ik:output \"text/plain\" ;\n    ik:action <urn:ikigai:contract:consistency:source:b3:125f1e0679d96e634732507bca5e5f2925f407662170360c033acbec83faa6a5> ;\n    ik:action <urn:ikigai:contract:consistency:sink:b3:4e7dbecc663426527905fe859232f5dcefcd773fa30930ad7bba07e87a0f91b9> ;\n    ik:action <urn:ikigai:contract:consistency:delete:b3:9f64a9b75aae4dc4825749d921ebf7f05fdde4b488cd088daa9b0b882ab33150> .\n\n<urn:ikigai:contract:consistency:source:b3:125f1e0679d96e634732507bca5e5f2925f407662170360c033acbec83faa6a5> a ik:Action ;\n    ik:verb \"Source\" ;\n    ik:output \"text/plain\" .\n\n<urn:ikigai:contract:consistency:sink:b3:4e7dbecc663426527905fe859232f5dcefcd773fa30930ad7bba07e87a0f91b9:monotone:source-event-ids> a ik:MonotoneFacts ;\n    ik:factSet \"source-event-ids\" .\n\n<urn:ikigai:contract:consistency:sink:b3:4e7dbecc663426527905fe859232f5dcefcd773fa30930ad7bba07e87a0f91b9:coordination:claim-epoch> a ik:CoordinationPoint ;\n    ik:decision \"claim-epoch\" ;\n    ik:authority ik:StoreTransaction .\n\n<urn:ikigai:contract:consistency:sink:b3:4e7dbecc663426527905fe859232f5dcefcd773fa30930ad7bba07e87a0f91b9> a ik:Action ;\n    ik:verb \"Sink\" ;\n    ik:monotone <urn:ikigai:contract:consistency:sink:b3:4e7dbecc663426527905fe859232f5dcefcd773fa30930ad7bba07e87a0f91b9:monotone:source-event-ids> ;\n    ik:coordination <urn:ikigai:contract:consistency:sink:b3:4e7dbecc663426527905fe859232f5dcefcd773fa30930ad7bba07e87a0f91b9:coordination:claim-epoch> .\n\n<urn:ikigai:contract:consistency:delete:b3:9f64a9b75aae4dc4825749d921ebf7f05fdde4b488cd088daa9b0b882ab33150:coordination:tuple-attempt> a ik:CoordinationPoint ;\n    ik:decision \"tuple-attempt\" ;\n    ik:authority ik:LayerHost ;\n    ik:part \"take\" .\n\n<urn:ikigai:contract:consistency:delete:b3:9f64a9b75aae4dc4825749d921ebf7f05fdde4b488cd088daa9b0b882ab33150> a ik:Action ;\n    ik:verb \"Delete\" ;\n    ik:coordination <urn:ikigai:contract:consistency:delete:b3:9f64a9b75aae4dc4825749d921ebf7f05fdde4b488cd088daa9b0b882ab33150:coordination:tuple-attempt> .\n"
     }
   ],
   "form": "ikigai:contract:v1",

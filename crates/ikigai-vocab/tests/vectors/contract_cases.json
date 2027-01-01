@@ -1367,6 +1367,51 @@
           }
         ]
       }
+    },
+    {
+      "name": "core/consistency",
+      "pattern": "urn:core:consistency",
+      "description": {
+        "id": "consistency",
+        "title": "",
+        "summary": "a coordinated release, a take for one part, and a read that declares nothing (ledger #4211)",
+        "verbs": [
+          "Source",
+          "Sink",
+          "Delete",
+          "Meta"
+        ],
+        "inputs": [],
+        "outputs": [
+          "text/plain"
+        ],
+        "actions": [
+          {
+            "verb": "Sink",
+            "monotone": [
+              {
+                "fact_set": "source-event-ids"
+              }
+            ],
+            "coordination": [
+              {
+                "decision": "claim-epoch",
+                "authority": "store-transaction"
+              }
+            ]
+          },
+          {
+            "verb": "Delete",
+            "coordination": [
+              {
+                "decision": "tuple-attempt",
+                "authority": "layer-host",
+                "part": "take"
+              }
+            ]
+          }
+        ]
+      }
     }
   ],
   "contracts": [
@@ -2524,6 +2569,141 @@
           }
         ],
         "undeclared": "refused"
+      }
+    },
+    {
+      "name": "consistency/undeclared",
+      "id": "ledgerClaim",
+      "action": {
+        "verb": "Delete",
+        "inputs": [
+          {
+            "name": "fence",
+            "summary": "the claim epoch the release acts on",
+            "required": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "consistency/empty-is-undeclared (same digest as consistency/undeclared)",
+      "id": "ledgerClaim",
+      "action": {
+        "verb": "Delete",
+        "inputs": [
+          {
+            "name": "fence",
+            "summary": "the claim epoch the release acts on",
+            "required": false
+          }
+        ],
+        "monotone": [],
+        "coordination": []
+      }
+    },
+    {
+      "name": "consistency/coordinated",
+      "id": "ledgerClaim",
+      "action": {
+        "verb": "Delete",
+        "inputs": [
+          {
+            "name": "fence",
+            "summary": "the claim epoch the release acts on",
+            "required": false
+          }
+        ],
+        "coordination": [
+          {
+            "decision": "claim-epoch",
+            "authority": "store-transaction"
+          }
+        ]
+      }
+    },
+    {
+      "name": "consistency/coordinated-by-another-authority",
+      "id": "ledgerClaim",
+      "action": {
+        "verb": "Delete",
+        "inputs": [
+          {
+            "name": "fence",
+            "summary": "the claim epoch the release acts on",
+            "required": false
+          }
+        ],
+        "coordination": [
+          {
+            "decision": "claim-epoch",
+            "authority": "endpoint-instance"
+          }
+        ]
+      }
+    },
+    {
+      "name": "consistency/coordinated-for-a-part",
+      "id": "ledgerClaim",
+      "action": {
+        "verb": "Delete",
+        "inputs": [
+          {
+            "name": "fence",
+            "summary": "the claim epoch the release acts on",
+            "required": false
+          }
+        ],
+        "coordination": [
+          {
+            "decision": "claim-epoch",
+            "authority": "store-transaction",
+            "part": "holder and epoch"
+          }
+        ]
+      }
+    },
+    {
+      "name": "consistency/monotone",
+      "id": "ledgerClaim",
+      "action": {
+        "verb": "Delete",
+        "inputs": [
+          {
+            "name": "fence",
+            "summary": "the claim epoch the release acts on",
+            "required": false
+          }
+        ],
+        "monotone": [
+          {
+            "fact_set": "source-event-ids"
+          }
+        ]
+      }
+    },
+    {
+      "name": "consistency/monotone-and-coordinated",
+      "id": "ledgerClaim",
+      "action": {
+        "verb": "Delete",
+        "inputs": [
+          {
+            "name": "fence",
+            "summary": "the claim epoch the release acts on",
+            "required": false
+          }
+        ],
+        "monotone": [
+          {
+            "fact_set": "source-event-ids"
+          }
+        ],
+        "coordination": [
+          {
+            "decision": "claim-epoch",
+            "authority": "store-transaction"
+          }
+        ]
       }
     }
   ],

@@ -891,6 +891,25 @@ pub struct ActionWalk {
     pub complete: bool,
     /// Tightest bound across the entire walk, including filtered contracts.
     pub caching: ContractCaching,
+    /// The monotone-facts and coordination declarations (ledger #4211) of the OFFERED
+    /// matches that declare any, by contract IRI
+    /// ([`ActionMatch::action`](ActionMatch::action)): the contract's
+    /// [`ActionSpec::monotone`](crate::ActionSpec::monotone) and
+    /// [`ActionSpec::coordination`](crate::ActionSpec::coordination). A contract the query's
+    /// capability filtered out has no entry. Keyed by the contract IRI, whose digest
+    /// includes both, so one IRI always has one entry.
+    pub consistency: std::collections::BTreeMap<String, ConsistencyDeclarations>,
+}
+
+/// One contract's monotone-facts and coordination declarations (ledger #4211), as
+/// [`ActionWalk::consistency`] carries them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ConsistencyDeclarations {
+    /// [`ActionSpec::monotone`](crate::ActionSpec::monotone).
+    pub monotone: Vec<crate::consistency::Monotone>,
+    /// [`ActionSpec::coordination`](crate::ActionSpec::coordination).
+    pub coordination: Vec<crate::consistency::Coordination>,
 }
 
 /// Select actions and report whether the walk had enough evidence to establish absence.
@@ -901,6 +920,7 @@ pub fn select_actions_walk(root: &dyn Space, query: &ActionQuery) -> ActionWalk 
     // ranks it last: it says nothing about the present entities.
     let mut matches: Vec<(bool, ActionMatch)> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
+    let mut consistency = std::collections::BTreeMap::new();
     for ((entry, outcome), narrowing) in walk.rows.into_iter().zip(walk.narrowings) {
         let Some(described) = outcome.described() else {
             continue;
@@ -968,6 +988,14 @@ pub fn select_actions_walk(root: &dyn Space, query: &ActionQuery) -> ActionWalk 
             if !seen.insert((entry.pattern.clone(), action.verb as u8)) {
                 continue;
             }
+            if !action.monotone.is_empty() || !action.coordination.is_empty() {
+                consistency
+                    .entry(action.contract_iri(&description.id))
+                    .or_insert_with(|| ConsistencyDeclarations {
+                        monotone: action.monotone.clone(),
+                        coordination: action.coordination.clone(),
+                    });
+            }
             matches.push((
                 argless,
                 ActionMatch {
@@ -1016,10 +1044,14 @@ pub fn select_actions_walk(root: &dyn Space, query: &ActionQuery) -> ActionWalk 
             b.verb as u8,
         ))
     });
+    if matches.is_empty() {
+        consistency.clear();
+    }
     ActionWalk {
         matches: matches.into_iter().map(|(_, m)| m).collect(),
         complete,
         caching: walk.caching,
+        consistency,
     }
 }
 

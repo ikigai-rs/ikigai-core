@@ -124,6 +124,8 @@ fn uses_v2(spec: &ActionSpec) -> bool {
         || spec.resend_window_secs.is_some()
         || (spec.verb == Verb::Source && spec.sharing.is_some())
         || spec.refuses_undeclared
+        || !spec.monotone.is_empty()
+        || !spec.coordination.is_empty()
         || !spec.groups.is_empty()
         || !spec.arguments.is_closed()
         || spec.output_from.is_some()
@@ -589,6 +591,25 @@ impl ActionSpec {
     /// assert_ne!(take.contract_id("space"), take.clone().resend_unsafe().contract_id("space"));
     /// ```
     ///
+    /// **Monotone facts and coordination** (ledger #4211,
+    /// [`consistency`](crate::consistency)) put a contract in the v2 form too, and are
+    /// appended last, only when declared, as the byte `11` and the set of fact sets, then
+    /// the byte `12` and the set of decisions with their authorities. A contract that
+    /// declares neither keeps its digest:
+    ///
+    /// ```
+    /// use ikigai_core::consistency::{Authority, Coordination, Monotone};
+    /// use ikigai_core::{ActionSpec, Verb};
+    ///
+    /// let claim = ActionSpec::new(Verb::Sink);
+    /// let coordinated = claim
+    ///     .clone()
+    ///     .coordination(Coordination::new("claim-epoch", Authority::StoreTransaction));
+    /// let monotone = claim.clone().monotone(Monotone::new("source-event-ids"));
+    /// assert_ne!(claim.contract_id("ledger"), coordinated.contract_id("ledger"));
+    /// assert_ne!(coordinated.contract_id("ledger"), monotone.contract_id("ledger"));
+    /// ```
+    ///
     /// The endpoint id is part of the contract: two endpoints with different ids and
     /// identical specs are two tools, and the contract node must say which one it
     /// belongs to.
@@ -778,6 +799,36 @@ impl ActionSpec {
         // contract, so it never moves an IRI.
         if self.refuses_undeclared {
             feed_u8(&mut h, 10);
+        }
+        // Monotone facts (ledger #4211) are fed ONLY when declared, after everything else,
+        // as the byte `11` and the set of (fact set, part) encodings; coordination points
+        // the same way as the byte `12` and the set of (decision, authority word, part). An
+        // action that declares neither keeps its digest, and neither byte is an earlier
+        // tail's.
+        if !self.monotone.is_empty() {
+            feed_u8(&mut h, 11);
+            Canon::feed_items(
+                &mut h,
+                self.monotone.iter().map(|m| {
+                    let mut c = Canon::default();
+                    c.str(&m.fact_set);
+                    c.option(m.part.as_deref());
+                    c
+                }),
+            );
+        }
+        if !self.coordination.is_empty() {
+            feed_u8(&mut h, 12);
+            Canon::feed_items(
+                &mut h,
+                self.coordination.iter().map(|p| {
+                    let mut c = Canon::default();
+                    c.str(&p.decision);
+                    c.str(p.authority.word());
+                    c.option(p.part.as_deref());
+                    c
+                }),
+            );
         }
         ContentId::from_hasher(h)
     }
