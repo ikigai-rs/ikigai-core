@@ -83,8 +83,9 @@ pub struct Forward {
     pub name: String,
     /// The name it forwards to.
     pub target: Iri,
-    /// The target name was expanded from the view's captures. A template view
-    /// can also forward to a fixed name, using captures only as arguments.
+    /// The target name carries part of the name asked for: a template's captures, or the
+    /// rest of a name under a prefix. A template view can also forward to a fixed name,
+    /// using captures only as arguments.
     pub(crate) target_from_captures: bool,
     /// The one verb it forwards beside `Exists`, or `None` for every verb.
     pub verb: Option<Verb>,

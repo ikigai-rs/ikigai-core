@@ -849,3 +849,28 @@ fn a_template_view_with_a_fixed_missing_target_leaves_the_walk_complete() {
         .contains("<urn:missing:probe> resolves to nothing here"));
     assert!(kernel.select_actions_walk(&ActionQuery::default()).complete);
 }
+
+#[test]
+fn a_template_view_onto_a_prefix_view_leaves_the_walk_incomplete_on_a_miss() {
+    // Two tables, so the prefix rule is a view of its own and not a hop of the first chain.
+    let inner = AliasTable::new().prefix_at_root("urn:family:", "urn:missing:");
+    let outer = AliasTable::new()
+        .with_rule(
+            TopologyRule::named_template("urn:view:{id}", "urn:family:{id}").verb(Verb::Source),
+        )
+        .unwrap();
+    let root = Alias::new(
+        Arc::new(outer),
+        Arc::new(Alias::new(Arc::new(inner), Arc::new(EndpointSpace::new()))),
+    );
+    let kernel = Kernel::new(Arc::new(root));
+    let description = kernel.describe_pattern("urn:view:{id}").unwrap();
+    assert!(
+        description
+            .summary
+            .contains("The test name <urn:missing:probe>"),
+        "{}",
+        description.summary
+    );
+    assert!(!kernel.select_actions_walk(&ActionQuery::default()).complete);
+}
