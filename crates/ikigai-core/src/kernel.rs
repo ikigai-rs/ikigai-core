@@ -552,7 +552,11 @@ pub const LEVEL_NOTE: &str = "level";
 ///   miss hangs a thread instead, and does not make the result volatile), and whose
 ///   failure was not cached until a stated expiry (ledger #2657): a cached failure
 ///   holds its catcher cacheable until that expiry instead, and is listed at the end
-///   of `urn:kernel:uncached` and `urn:kernel:cache` with it.
+///   of `urn:kernel:uncached` and `urn:kernel:cache` with it. `failed urn:kernel:bindings`
+///   is the other use of this clause, and nobody requested that name: the endpoint
+///   SELECTED (`Invocation::select_action`, `select_transreptor*`) over a description or
+///   listing that failed in passing, so what it chose holds only for this walk (ledger
+///   #5548).
 /// - `+<n> more` — the three lists above name at most eight sub-requests between
 ///   them; this counts the rest, so a list that is not whole never reads as whole.
 /// - `upstream` — the piped input the stage folded in was `Always`.
@@ -3424,14 +3428,48 @@ impl Kernel {
         scope: &Scope,
         policy: &TransreptionPolicy,
     ) -> Option<Vec<TransreptionStep>> {
+        self.select_transreptor_in_with_bounded(from, to, scope, policy)
+            .0
+    }
+
+    /// [`select_transreptor_in_with`](Self::select_transreptor_in_with) beside the bound
+    /// of what its walk failed to read (ledger #5548): what
+    /// [`Issuer::select_transreptor_in_with_bounded`] answers for this kernel.
+    fn select_transreptor_in_with_bounded(
+        &self,
+        from: &str,
+        to: &str,
+        scope: &Scope,
+        policy: &TransreptionPolicy,
+    ) -> (Option<Vec<TransreptionStep>>, crate::Persistence) {
+        let planned = if scope.is_empty() {
+            // The root's transreptors first, then the kernel's stream builtins (ledger
+            // #2239): a module's own conversion is preferred where both exist.
+            Fallback::new(vec![Arc::clone(&self.root), Arc::clone(&self.streams)])
+        } else {
+            Fallback::new(vec![
+                Arc::new(scope.view(None, &self.root)) as Arc<dyn Space>,
+                Arc::clone(&self.streams),
+            ])
+        };
+        crate::select::select_transreptor_bounded(&planned, from, to, policy)
+    }
+
+    /// [`select_action_in`](Self::select_action_in) beside the bound of what its walk
+    /// failed to read (ledger #5548): what [`Issuer::select_action_in_bounded`] answers
+    /// for this kernel.
+    fn select_action_in_bounded(
+        &self,
+        present: &[&str],
+        scope: &Scope,
+    ) -> (Vec<ActionMatch>, crate::Persistence) {
+        let expanded = self.expand_present(present);
+        let refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
         if scope.is_empty() {
-            return self.select_transreptor_with(from, to, policy);
+            crate::select::select_action_bounded(&self.described(), &refs)
+        } else {
+            crate::select::select_action_bounded(&self.described_in(scope), &refs)
         }
-        let planned = Fallback::new(vec![
-            Arc::new(scope.view(None, &self.root)) as Arc<dyn Space>,
-            Arc::clone(&self.streams),
-        ]);
-        crate::select::select_transreptor_with(&planned, from, to, policy)
     }
 
     /// Install an `rdfs:subClassOf` axiom set — `(subclass, superclass)` IRI pairs, e.g.
@@ -3927,7 +3965,12 @@ impl Kernel {
                 }
             }
             // Nothing converts Turtle to the requested type — hand back the canonical Turtle.
-            return Ok(canonical.cacheable().into_body());
+            // The selection that found no plan may have missed a transreptor whose
+            // description failed: the Turtle holds no longer than that failure does.
+            return Ok(canonical
+                .cacheable()
+                .with_expiry(invocation.dependency_expiry())
+                .into_body());
         };
         let rendered = invocation.transrept(canonical.into_body(), &plan).await?;
         // The description's caching policy cannot outlive the steps it used.
@@ -11521,6 +11564,39 @@ impl Issuer for Kernel {
 
     fn select_action_in(&self, present: &[&str], scope: &Scope) -> Vec<ActionMatch> {
         Kernel::select_action_in(self, present, scope)
+    }
+
+    fn select_action_in_bounded(
+        &self,
+        present: &[&str],
+        scope: &Scope,
+    ) -> (Vec<ActionMatch>, crate::Persistence) {
+        Kernel::select_action_in_bounded(self, present, scope)
+    }
+
+    fn select_transreptor_in_bounded(
+        &self,
+        from: &str,
+        to: &str,
+        scope: &Scope,
+    ) -> (Option<Vec<TransreptionStep>>, crate::Persistence) {
+        Kernel::select_transreptor_in_with_bounded(
+            self,
+            from,
+            to,
+            scope,
+            &TransreptionPolicy::lossless(),
+        )
+    }
+
+    fn select_transreptor_in_with_bounded(
+        &self,
+        from: &str,
+        to: &str,
+        scope: &Scope,
+        policy: &TransreptionPolicy,
+    ) -> (Option<Vec<TransreptionStep>>, crate::Persistence) {
+        Kernel::select_transreptor_in_with_bounded(self, from, to, scope, policy)
     }
 
     fn record_subtree(

@@ -166,6 +166,29 @@
 
 ### Fixed
 
+- **An answer that selected over a passing failure does not outlive it** (ledger #5548). An
+  endpoint that calls `Invocation::select_action`, `select_transreptor` or
+  `select_transreptor_with` learns only the matches, and its answer hung from
+  `urn:kernel:bindings` alone: a door whose description timed out during the walk stayed missing
+  from that answer until the bindings changed, though the door was back. The kernel now meets the
+  bound of what the walk FAILED to read (an unresolved description, a peer's bounded "not found",
+  a listing gap) into the answer's expiry, as `urn:kernel:catalog` and `urn:kernel:actions`
+  already did: a passing failure makes the answer uncacheable, and its uncached reason reads
+  `failed urn:kernel:bindings`; a bound becomes a deadline on the kernel's clock. A `NotFound` or
+  `Unresolved` answered after such a selection carries the same expiry to a composite that
+  catches it. The ordinary contract caching of doors that were described is not folded in, so a
+  selection over healthy doors, a volatile contract among them, still holds until a rebind.
+  Transreptor selection now reads the same fallible walk as action selection. New provided
+  methods `Issuer::select_action_in_bounded`, `select_transreptor_in_bounded` and
+  `select_transreptor_in_with_bounded` return the matches beside that bound; their defaults wrap
+  the existing methods and report `Persistence::UntilRebind`, so other issuers compile and behave
+  as before; a wrapper that forwards the selection methods must forward these too, or it loses
+  the bound. `ActionWalk::failures` carries the same bound. A `Meta` face that found no
+  transreption plan, and answered the canonical Turtle, is bounded the same way: a converter
+  whose description failed no longer leaves the Turtle standing until a rebind. Transreptor
+  selection skips template doors before describing them, as it did before, so a template is never
+  described for a plan and never bounds one. Nothing persisted changes.
+
 - **Cache probes recognize reads shared by scope set** (ledger #5492). `is_cached` and
   `is_cached_in` now choose the same partition as serving, including the floor for the
   arguments given. A served name's probe still resolves and invokes nothing and does not
