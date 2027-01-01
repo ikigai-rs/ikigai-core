@@ -125,6 +125,7 @@ impl fmt::Display for ReprType {
 }
 
 /// An absolute instant, milliseconds since the Unix epoch.
+///
 /// A temporal corridor uses `Time` for [knowledge time](https://github.com/ikigai-rs/ikigai-core/blob/main/docs/design/time.md#knowledge-time-and-subject-time)
 /// (the instant the world is read as of).
 ///
