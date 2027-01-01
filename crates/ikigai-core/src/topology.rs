@@ -175,6 +175,14 @@ pub enum SpaceKind {
     },
     /// A host-swappable space; its one child is the current inner topology.
     Swappable,
+    /// A narrowing ([`Narrow`](crate::Narrow), ledger #5674): every endpoint found
+    /// under it runs with the caller's capability narrowed to these scopes. The node's
+    /// one child is the enclosed space. Rendered `ik:Narrow` with one `ik:narrowsTo`
+    /// for each scope and `ik:space`.
+    Narrow {
+        /// The scopes an endpoint under it may run with, sorted (`ik:narrowsTo`).
+        scopes: Vec<String>,
+    },
     /// The resolution chain itself — the entry node `urn:kernel:topology` answers:
     /// its children are the corridors innermost first, then the root unless the
     /// chain is severed. Not a space; the arrangement seen from one request.
@@ -771,6 +779,13 @@ impl Topology {
             }
             SpaceKind::Confine => {
                 let _ = write!(out, "\n<{me}> a ik:Confine");
+                write_space(out, &children);
+            }
+            SpaceKind::Narrow { scopes } => {
+                let _ = write!(out, "\n<{me}> a ik:Narrow");
+                for scope in scopes {
+                    let _ = write!(out, " ;\n    ik:narrowsTo \"{}\"", escape_literal(scope));
+                }
                 write_space(out, &children);
             }
             SpaceKind::Swappable => {

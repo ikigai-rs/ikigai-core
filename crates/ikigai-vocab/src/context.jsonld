@@ -53,6 +53,7 @@
     "Machine": "ik:Machine",
     "Message": "ik:Message",
     "Mount": "ik:Mount",
+    "Narrow": "ik:Narrow",
     "Offer": "ik:Offer",
     "OpaqueSpace": "ik:OpaqueSpace",
     "PracticeCheck": "ik:PracticeCheck",
@@ -494,6 +495,7 @@
     "modality": "ik:modality",
     "model": "ik:model",
     "namespace": "ik:namespace",
+    "narrowsTo": "ik:narrowsTo",
     "needs": {
       "@id": "ik:needs",
       "@type": "@id"

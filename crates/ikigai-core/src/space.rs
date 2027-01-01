@@ -688,7 +688,8 @@ impl Scope {
         // not change the bindings those requests find. Normalize the scope
         // before fingerprinting so chain introspection agrees with the key.
         // The original found path on Resolved remains available for tracing.
-        path.0.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        path.0
+            .dedup_by(|a, b| Arc::ptr_eq(&a.core, &b.core) && a.outside.same_as(&b.outside));
         let current = self.chain.as_ref().map(|chain| &chain.levels);
         if current.map_or(path.is_empty(), |levels| levels.same_as(&path)) {
             return self.clone();
@@ -701,7 +702,10 @@ impl Scope {
     #[cfg(test)]
     pub(crate) fn descend_into(&self, levels: &[&Level]) -> Scope {
         self.descend(LevelPath(
-            levels.iter().map(|level| Arc::clone(&level.core)).collect(),
+            levels
+                .iter()
+                .map(|level| LevelFrame::new(Arc::clone(&level.core)))
+                .collect(),
         ))
     }
 
@@ -966,8 +970,31 @@ impl Scope {
     /// `r` (ledger #4984, review of PR 451).
     pub(crate) fn prefix_fingerprint(&self, r: usize, grants: bool) -> u64 {
         let mut hasher = blake3::Hasher::new_derive_key("ikigai.consulted-prefix.v0");
+        // A level's narrowing (ledger #5674, third round), as the whole key holds it: after
+        // each level's name, its lists, only when a level in the prefix has one, announced
+        // by a tag no member begins with, so a prefix with no `Narrow` hashes as before.
+        let levels = self
+            .chain
+            .as_ref()
+            .map(|chain| &chain.levels.0[..])
+            .unwrap_or(&[]);
+        let host = self
+            .chain
+            .as_ref()
+            .map_or(0, |chain| chain.identities.len() - chain.confined);
+        let in_prefix = levels.iter().take(r.saturating_sub(host));
+        let narrowed = in_prefix.clone().any(|level| !level.outside.is_empty());
+        if narrowed {
+            crate::hashing::feed_u8(&mut hasher, 9);
+        }
+        let mut frames = in_prefix;
         for id in self.member_ids().iter().take(r) {
             id.feed(&mut hasher);
+            if narrowed && matches!(id, MemberId::Level(_)) {
+                if let Some(frame) = frames.next() {
+                    frame.outside.feed(&mut hasher);
+                }
+            }
         }
         if grants {
             let confined = self.chain.as_ref().is_some_and(|chain| chain.confined > 0);
@@ -1046,6 +1073,9 @@ impl Scope {
                 if resolved.answered_by.is_none() {
                     resolved.answered_by = Some(level.name.clone());
                 }
+                // Found in the level's own space, so under every `Narrow` the level
+                // itself was found under (ledger #5674), as the asking endpoint was.
+                resolved.narrowed_by(&level.outside);
                 resolved
                     .levels
                     .0
@@ -1397,11 +1427,21 @@ impl Chain {
         // then is still the key. With one, the split between the host's corridors
         // and the confined ones is part of the identity too: it decides whether a
         // corridor is consulted before the levels or after them.
+        //
+        // The narrowing each level was found under is part of the identity too (ledger
+        // #5674, third round): the same level at two doors narrowed differently hands a
+        // sibling two different grants. Only when a level has one, under its own tag, so a
+        // chain with no `Narrow` hashes exactly the bytes it hashed before; with one, every
+        // level's lists follow its name, a bare level's as a count of zero.
         if !self.levels.is_empty() {
-            crate::hashing::feed_u8(&mut hasher, 3);
+            let narrowed = self.levels.is_narrowed();
+            crate::hashing::feed_u8(&mut hasher, if narrowed { 7 } else { 3 });
             hasher.update(&(self.confined as u64).to_le_bytes());
             for level in &self.levels.0 {
                 crate::hashing::feed_str(&mut hasher, level.name.as_str());
+                if narrowed {
+                    level.outside.feed(&mut hasher);
+                }
             }
         }
         // The corridors marked as crossing (ledger #5659), only when one is, so a chain
@@ -1429,6 +1469,13 @@ impl Chain {
 /// the unmarked one, two cache keys, print apart. This is what the kernel puts on a trace
 /// event under [`SCOPE_NOTE`](crate::SCOPE_NOTE); the two terminal tokens carry no
 /// colon, so they can never be confused with a corridor's IRI.
+///
+/// One difference in the key does not print: the [`Narrow`](crate::Narrow)s a level was
+/// found under (ledger #5674). The same level found under two different narrowings is two
+/// keys and one line. The text names the chain's members, the things a request is
+/// resolved in; a narrowing is not one of them but a list of scopes, the host's
+/// authority, which the kernel does not copy into every trace line. The topology names
+/// each `Narrow` and its scopes (`ik:Narrow`) for whoever reads the arrangement.
 impl std::fmt::Display for Scope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Some(chain) = self.chain.as_ref() else {
@@ -1643,12 +1690,21 @@ pub struct Resolved {
     /// [`Level`] is on the path. Private so that adding it (and anything after it)
     /// is not a flag day; read with [`levels`](Self::levels), extended with
     /// [`within`](Self::within).
-    levels: LevelPath,
+    pub(crate) levels: LevelPath,
+    /// The scope lists of every [`Narrow`](crate::Narrow) on the path (ledger #5674):
+    /// the kernel runs the endpoint under the caller's capability narrowed by each.
+    /// Empty unless one is on the path, and kept through decoration as the levels are.
+    pub(crate) narrowing: crate::narrow::Narrowing,
 }
 
 impl Resolved {
     /// A resolution that did not rewrite the target, names no answerer, and was
     /// found in no level.
+    ///
+    /// It carries no narrowing either: a space that finds its answer in another
+    /// passes that hit on ([`Resolution::map_endpoint`], [`with_endpoint`](Self::with_endpoint))
+    /// and never builds a new one from its parts, or the
+    /// [`Narrow`](crate::Narrow)s it was found under are lost (ledger #5674).
     pub fn new(endpoint: Arc<dyn Endpoint>, bindings: Bindings) -> Self {
         Resolved {
             endpoint,
@@ -1656,6 +1712,7 @@ impl Resolved {
             canonical: None,
             answered_by: None,
             levels: LevelPath::default(),
+            narrowing: crate::narrow::Narrowing::default(),
         }
     }
 
@@ -1701,7 +1758,7 @@ impl Resolved {
     /// holds a `Level` and resolves through it by some route of its own calls it to
     /// say the same thing.
     pub fn within(mut self, level: &Level) -> Self {
-        self.levels.0.push(Arc::clone(&level.core));
+        self.levels.0.push(LevelFrame::new(Arc::clone(&level.core)));
         self
     }
 
@@ -1802,6 +1859,13 @@ impl SpaceEntry {
 /// marks where an endpoint found inside it runs.
 pub trait Space: Send + Sync {
     /// Resolve a request to an endpoint, or report a miss.
+    ///
+    /// A space that answers from another space it holds passes that space's hit on,
+    /// changed only through the [`Resolved`] builders and
+    /// [`Resolution::map_endpoint`], never rebuilt with [`Resolved::new`]: the hit
+    /// carries the levels and the [`Narrow`](crate::Narrow)s it was found under, which
+    /// the kernel runs the endpoint by (ledger #5674). An overlay that chooses between
+    /// several hits belongs inside a `Narrow`, not around one.
     fn resolve(&self, request: &Request, scope: &Scope) -> Resolution;
 
     /// Enumerate this space's bindings, if it can. `None` means the space does
@@ -2605,7 +2669,35 @@ static LEVEL_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// ([`Resolved::levels`]) and the level stack a chain consults
 /// (the kernel's own, never an endpoint's).
 #[derive(Clone, Default)]
-pub struct LevelPath(Vec<Arc<LevelCore>>);
+pub struct LevelPath(Vec<LevelFrame>);
+
+/// One frame of a [`LevelPath`]: the level, and the narrowing every
+/// [`Narrow`](crate::Narrow) OUTSIDE it on the found path applied (ledger #5674). A
+/// sibling a request from inside the level finds in the level's own space was found
+/// under those too, so it runs under them as the endpoint that asked does. Empty, and
+/// unallocated, on every path without a `Narrow`.
+#[derive(Clone)]
+pub(crate) struct LevelFrame {
+    core: Arc<LevelCore>,
+    outside: crate::narrow::Narrowing,
+}
+
+impl LevelFrame {
+    fn new(core: Arc<LevelCore>) -> Self {
+        LevelFrame {
+            core,
+            outside: crate::narrow::Narrowing::default(),
+        }
+    }
+}
+
+impl std::ops::Deref for LevelFrame {
+    type Target = LevelCore;
+
+    fn deref(&self) -> &LevelCore {
+        &self.core
+    }
+}
 
 impl LevelPath {
     /// Whether no level is on the path.
@@ -2633,16 +2725,34 @@ impl LevelPath {
             .map(|level| &level.name)
     }
 
+    /// Report that every level on the path lies inside a [`Narrow`](crate::Narrow)
+    /// allowing `scopes` (ledger #5674).
+    pub(crate) fn narrowed_outside(&mut self, scopes: &Arc<std::collections::BTreeSet<String>>) {
+        for frame in &mut self.0 {
+            frame.outside.push(Arc::clone(scopes));
+        }
+    }
+
+    /// Whether any level on the path was found under a [`Narrow`](crate::Narrow).
+    fn is_narrowed(&self) -> bool {
+        self.0.iter().any(|frame| !frame.outside.is_empty())
+    }
+
     /// The innermost level on the path, if any.
     pub(crate) fn innermost(&self) -> Option<&LevelCore> {
-        self.0.first().map(|level| level.as_ref())
+        self.0.first().map(|level| &*level.core)
     }
 
     /// The same levels, in the same order — by identity, not by name: two levels
     /// named alike are the same claim, but only the same allocation is the same
     /// level for certain, and the question asked here is "may the chain be reused".
     fn same_as(&self, other: &LevelPath) -> bool {
-        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| Arc::ptr_eq(a, b))
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(&other.0)
+                .all(|(a, b)| Arc::ptr_eq(&a.core, &b.core) && a.outside.same_as(&b.outside))
     }
 }
 
@@ -2928,7 +3038,11 @@ mod tests {
         let m = level("urn:level:m").core;
         let n = level("urn:level:n").core;
         let other_m = level("urn:level:m").core;
-        let fingerprint = |levels| Scope::empty().descend(LevelPath(levels)).fingerprint();
+        let fingerprint = |levels: Vec<Arc<LevelCore>>| {
+            Scope::empty()
+                .descend(LevelPath(levels.into_iter().map(LevelFrame::new).collect()))
+                .fingerprint()
+        };
 
         assert_eq!(
             fingerprint(vec![m.clone(), m.clone(), n.clone(), n.clone(), m.clone()]),
@@ -2939,6 +3053,110 @@ mod tests {
             fingerprint(vec![m.clone(), n]),
         );
         assert_ne!(fingerprint(vec![m.clone(), other_m]), fingerprint(vec![m]),);
+    }
+
+    /// A frame of `core` found under `lists` (ledger #5674, third round).
+    fn narrowed_frame(core: &Arc<LevelCore>, lists: &[&[&str]]) -> LevelFrame {
+        let mut frame = LevelFrame::new(Arc::clone(core));
+        for list in lists {
+            frame
+                .outside
+                .push(Arc::new(list.iter().map(|s| s.to_string()).collect()));
+        }
+        frame
+    }
+
+    #[test]
+    fn a_chain_with_no_narrow_keeps_its_fingerprint() {
+        let m = Level::new(
+            Iri::parse("urn:level:m").unwrap(),
+            Arc::new(EndpointSpace::new()),
+        )
+        .core;
+        let scope = Scope::empty().descend(LevelPath(vec![LevelFrame::new(m)]));
+        // The bytes the whole key hashed before the narrowing was part of it.
+        let mut before = blake3::Hasher::new();
+        crate::hashing::feed_u8(&mut before, 1);
+        crate::hashing::feed_u8(&mut before, 3);
+        before.update(&0u64.to_le_bytes());
+        crate::hashing::feed_str(&mut before, "urn:level:m");
+        let before = u64::from_le_bytes(before.finalize().as_bytes()[..8].try_into().unwrap());
+        assert_eq!(scope.fingerprint(), before);
+        // And the prefix's: the level, then the root.
+        let mut before = blake3::Hasher::new_derive_key("ikigai.consulted-prefix.v0");
+        crate::hashing::feed_u8(&mut before, 2);
+        crate::hashing::feed_str(&mut before, "urn:level:m");
+        crate::hashing::feed_u8(&mut before, 4);
+        let before = u64::from_le_bytes(before.finalize().as_bytes()[..8].try_into().unwrap());
+        assert_eq!(scope.prefix_fingerprint(2, false), before);
+    }
+
+    #[test]
+    fn different_narrowings_of_one_level_hash_apart() {
+        let m = Level::new(
+            Iri::parse("urn:level:m").unwrap(),
+            Arc::new(EndpointSpace::new()),
+        )
+        .core;
+        let shapes: [&[&[&str]]; 5] = [
+            &[],
+            &[&["urn:cap:a"]],
+            &[&["urn:cap:a", "urn:cap:b"]],
+            &[&["urn:cap:a"], &["urn:cap:b"]],
+            &[&["urn:cap:a"], &[]],
+        ];
+        let scopes: Vec<Scope> = shapes
+            .iter()
+            .map(|lists| Scope::empty().descend(LevelPath(vec![narrowed_frame(&m, lists)])))
+            .collect();
+        for (i, a) in scopes.iter().enumerate() {
+            for (j, b) in scopes.iter().enumerate().skip(i + 1) {
+                assert_ne!(a.fingerprint(), b.fingerprint(), "{i} and {j}");
+                for r in [1, 2] {
+                    assert_ne!(
+                        a.prefix_fingerprint(r, false),
+                        b.prefix_fingerprint(r, false),
+                        "{i} and {j}, prefix {r}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Why `descend`'s `dedup_by` compares the frames' narrowing: two adjacent copies of
+    /// one level found under different `Narrow`s stay two frames, so the chain keeps the
+    /// narrowing of each. Without the comparison the path below collapses to its bare
+    /// copy and the chain is the one a level found under no `Narrow` gets, with its key.
+    #[test]
+    fn adjacent_copies_of_a_level_narrowed_differently_stay_apart() {
+        let m = Level::new(
+            Iri::parse("urn:level:m").unwrap(),
+            Arc::new(EndpointSpace::new()),
+        )
+        .core;
+        let both = Scope::empty().descend(LevelPath(vec![
+            narrowed_frame(&m, &[]),
+            narrowed_frame(&m, &[&["urn:cap:a"]]),
+        ]));
+        let bare = Scope::empty().descend(LevelPath(vec![narrowed_frame(&m, &[])]));
+        assert_eq!(both.levels().len(), 2);
+        assert_ne!(both.fingerprint(), bare.fingerprint());
+    }
+
+    /// Why `LevelPath::same_as` compares the frames' narrowing: a chain already in a
+    /// level, descending into the same level found under a `Narrow`, is not reused.
+    /// Without the comparison `descend` hands back the bare chain, and its key.
+    #[test]
+    fn descending_into_a_level_under_a_narrow_does_not_reuse_the_bare_chain() {
+        let m = Level::new(
+            Iri::parse("urn:level:m").unwrap(),
+            Arc::new(EndpointSpace::new()),
+        )
+        .core;
+        let bare = Scope::empty().descend(LevelPath(vec![narrowed_frame(&m, &[])]));
+        let narrowed = bare.descend(LevelPath(vec![narrowed_frame(&m, &[&["urn:cap:a"]])]));
+        assert_ne!(narrowed.fingerprint(), bare.fingerprint());
+        assert!(narrowed.levels().is_narrowed());
     }
 
     #[test]

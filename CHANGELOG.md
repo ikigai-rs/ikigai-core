@@ -7,7 +7,34 @@
 - `Invocation::failure_is_own_bound` lets an endpoint cache an `OverBudget` refusal
   for its own repeatable count or size limit when it also states a failure expiry
   (ledger #5677). Run limits and elapsed time do not qualify.
-
+- **`Narrow`: a mounted space runs under only the scopes given to it** (ledger #5674; way D of
+  the grant-for-each-source design in `ikigai-hearth`). `Narrow::new(scopes, space)` runs every
+  endpoint found under `space` with the caller's capability attenuated to `scopes`, inside the
+  one request: contexts, deadline, depth, trace and dependencies go on as they are. The kernel
+  narrows right after resolution and before the declared-capability floor, so a scope the space
+  was not given is refused with the floor's usual sentence and `Denial` scopes before the endpoint
+  runs. An endpoint that requires nothing still runs under an empty list, and a held exclusion
+  still satisfies a family floor. The caller's principal and exclusions are kept, a scope the
+  caller does not hold is never added, and a principal scope on the list is dropped when the
+  `Narrow` is built, so a root caller takes on no principal; nested `Narrow`s allow only the
+  scopes all of them name. A sibling that an endpoint inside a `Level` asks for is narrowed by
+  every `Narrow` around the level, as the asking endpoint is, and the narrowing a level was
+  found under is part of the key of the scope an endpoint inside it runs in, so one level
+  mounted at two doors narrowed differently never shares a sibling's cached answer between
+  them (the chain's trace text does not name the narrowing). What the endpoint
+  asks for runs under the narrowed capability, also for a name outside the `Narrow`, and a host
+  grant it acts under (`issue_granted`) is narrowed too. Answers are cached under the narrowed
+  capability, so two callers share one only when they narrow to the same scopes, and
+  `Kernel::is_cached` keys a narrowed name the same way. `urn:kernel:actions`,
+  `Kernel::select_actions*`, `urn:kernel:validate` and `urn:kernel:explain` judge a door under a
+  `Narrow` by the narrowed capability, as dispatch does, and `urn:kernel:validate` with `action=`
+  refuses as ambiguous, naming the match IRIs, when the doors a contract or an id names run under
+  different scopes; `Meta`, `Exists` and every verb follow
+  the same floor. Without a `Narrow` on the path nothing changes: the same cache keys, and one
+  empty-list check per request. The topology reports it as the new `SpaceKind::Narrow { scopes }`
+  (`ik:Narrow` with one `ik:narrowsTo` per scope, new in the vocabulary), and a declaration
+  builds it back. Measured in release on a cached read: about 1.2 µs without, 2.6 µs with
+  (`tests/narrow.rs`, `measure_a_request_with_and_without_the_wrapper`).
 - **A corridor marked as one that crosses, and its names readable by an endpoint** (ledger
   #5659, build item 16 of the contexts design). `Scope::with_crossing(name, space)` injects a
   named corridor exactly as `with_named` does, and marks it. `Scope::crossing()` and
