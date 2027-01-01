@@ -12,6 +12,7 @@ use crate::describe::Description;
 use crate::error::{Error, Result};
 use crate::grammar::Bindings;
 use crate::iri::Iri;
+use crate::outcome::Persistence;
 use crate::repr::{Expiry, Representation, Thread, Time};
 use crate::request::Request;
 use crate::select::{ActionMatch, TransreptionPolicy, TransreptionStep};
@@ -387,6 +388,64 @@ pub trait Issuer: Send + Sync {
             return None;
         }
         self.select_transreptor_in(from, to, scope)
+    }
+
+    /// [`select_action_in`](Issuer::select_action_in) beside how long its answer may
+    /// stand (ledger #5548): the bound of every description or listing the walk FAILED to
+    /// read. A door whose description timed out is missing from the matches; the
+    /// matches hold no longer than that failure does, [`Persistence::ThisWalk`] for a
+    /// passing one and [`Persistence::For`] for one an authority bounded.
+    /// [`Persistence::UntilRebind`] when nothing failed. The ordinary cache bound of a door
+    /// that WAS described is not in it. [`Invocation::select_action`] reads it and meets
+    /// it into the expiry of its answer.
+    ///
+    /// The default wraps [`select_action_in`](Issuer::select_action_in) and reports no
+    /// bound, so an issuer written before this method existed answers as it did. The
+    /// kernel overrides it.
+    fn select_action_in_bounded(
+        &self,
+        present: &[&str],
+        scope: &Scope,
+    ) -> (Vec<ActionMatch>, Persistence) {
+        (
+            self.select_action_in(present, scope),
+            Persistence::UntilRebind,
+        )
+    }
+
+    /// [`select_transreptor_in`](Issuer::select_transreptor_in) beside how long its
+    /// answer, "no plan" included, may stand: the bound
+    /// [`select_action_in_bounded`](Issuer::select_action_in_bounded) describes (ledger
+    /// #5548). The default wraps `select_transreptor_in` and reports no bound; the kernel
+    /// overrides it. [`Invocation::select_transreptor`] reads it.
+    fn select_transreptor_in_bounded(
+        &self,
+        from: &str,
+        to: &str,
+        scope: &Scope,
+    ) -> (Option<Vec<TransreptionStep>>, Persistence) {
+        (
+            self.select_transreptor_in(from, to, scope),
+            Persistence::UntilRebind,
+        )
+    }
+
+    /// [`select_transreptor_in_with`](Issuer::select_transreptor_in_with) beside how
+    /// long its answer may stand, as
+    /// [`select_transreptor_in_bounded`](Issuer::select_transreptor_in_bounded) (ledger
+    /// #5548). The default wraps `select_transreptor_in_with` and reports no bound; the
+    /// kernel overrides it. [`Invocation::select_transreptor_with`] reads it.
+    fn select_transreptor_in_with_bounded(
+        &self,
+        from: &str,
+        to: &str,
+        scope: &Scope,
+        policy: &TransreptionPolicy,
+    ) -> (Option<Vec<TransreptionStep>>, Persistence) {
+        (
+            self.select_transreptor_in_with(from, to, scope, policy),
+            Persistence::UntilRebind,
+        )
     }
 }
 
@@ -2724,10 +2783,30 @@ impl<'a> Invocation<'a> {
     /// (a cut of the thread) drops the answer; and a failure the endpoint answers after
     /// selecting carries the thread to the composite that catches it, as
     /// [`depends_on`](Self::depends_on) does.
-    fn record_selection(&self) {
+    ///
+    /// And the selection's `bound` (ledger #5548): how long what the walk FAILED to read
+    /// may stand, met into this invocation's dependency expiry as a sub-request's would
+    /// be. A passing failure ([`Persistence::ThisWalk`]) makes the answer uncacheable,
+    /// and the uncached reason names [`BINDINGS_THREAD`](crate::BINDINGS_THREAD) as the
+    /// failed read; a bound ([`Persistence::For`]) becomes a deadline on the kernel's
+    /// clock (none on a kernel without one, which keeps nothing). A failure the endpoint
+    /// answers after selecting carries the same expiry to the composite that catches it.
+    fn record_selection(&self, bound: Persistence) {
         self.recorded.reached_out.store(true, Ordering::Relaxed);
         self.recorded.selected.store(true, Ordering::Relaxed);
         self.depends_on(crate::kernel::BINDINGS_THREAD);
+        let expiry = match bound {
+            Persistence::UntilRebind => return,
+            Persistence::ThisWalk => Expiry::Always,
+            Persistence::For(caching) => caching.expiry_at(self.operational_now()),
+        };
+        let mut deps = self.recorded.deps.lock().expect("deps lock");
+        deps.meet(expiry);
+        if expiry == Expiry::Always {
+            if let Ok(bindings) = Iri::parse(crate::kernel::BINDINGS_THREAD) {
+                deps.volatile.note(DepKind::Failed, &bindings);
+            }
+        }
     }
 
     /// Plan a transreptor chain converting media type `from` → `to` over what
@@ -2752,9 +2831,23 @@ impl<'a> Invocation<'a> {
     /// a dynamic space's install, [`Kernel::bindings_changed`](crate::Kernel::bindings_changed))
     /// drops it, and a `NotFound` or `Unresolved` answered after selecting carries the
     /// thread to the composite that catches it.
+    ///
+    /// And on what the walk FAILED to read (ledger #5548): a door whose description timed
+    /// out, a peer's bounded "not found", a space that could not list its doors. The
+    /// answer holds no longer than that failure: a passing one makes it uncacheable (the
+    /// uncached reason reads `failed urn:kernel:bindings`), a bounded one expires it at
+    /// that bound on the kernel's clock, and a failure answered after selecting carries
+    /// the same expiry to the composite that catches it. The ordinary cache bound of a
+    /// door that was described is not folded in: a selection over healthy doors holds
+    /// until the bindings change.
     pub fn select_transreptor(&self, from: &str, to: &str) -> Option<Vec<TransreptionStep>> {
-        self.record_selection();
-        self.issuer?.select_transreptor_in(from, to, &self.scope)
+        let Some(issuer) = self.issuer else {
+            self.record_selection(Persistence::UntilRebind);
+            return None;
+        };
+        let (plan, bound) = issuer.select_transreptor_in_bounded(from, to, &self.scope);
+        self.record_selection(bound);
+        plan
     }
 
     /// [`select_transreptor`](Self::select_transreptor) under an explicit
@@ -2769,15 +2862,29 @@ impl<'a> Invocation<'a> {
     /// a dynamic space's install, [`Kernel::bindings_changed`](crate::Kernel::bindings_changed))
     /// drops it, and a `NotFound` or `Unresolved` answered after selecting carries the
     /// thread to the composite that catches it.
+    ///
+    /// And on what the walk FAILED to read (ledger #5548): a door whose description timed
+    /// out, a peer's bounded "not found", a space that could not list its doors. The
+    /// answer holds no longer than that failure: a passing one makes it uncacheable (the
+    /// uncached reason reads `failed urn:kernel:bindings`), a bounded one expires it at
+    /// that bound on the kernel's clock, and a failure answered after selecting carries
+    /// the same expiry to the composite that catches it. The ordinary cache bound of a
+    /// door that was described is not folded in: a selection over healthy doors holds
+    /// until the bindings change.
     pub fn select_transreptor_with(
         &self,
         from: &str,
         to: &str,
         policy: &TransreptionPolicy,
     ) -> Option<Vec<TransreptionStep>> {
-        self.record_selection();
-        self.issuer?
-            .select_transreptor_in_with(from, to, &self.scope, policy)
+        let Some(issuer) = self.issuer else {
+            self.record_selection(Persistence::UntilRebind);
+            return None;
+        };
+        let (plan, bound) =
+            issuer.select_transreptor_in_with_bounded(from, to, &self.scope, policy);
+        self.record_selection(bound);
+        plan
     }
 
     /// Find endpoints whose required inputs are satisfiable by the RDF classes in `present`
@@ -2796,12 +2903,23 @@ impl<'a> Invocation<'a> {
     /// a dynamic space's install, [`Kernel::bindings_changed`](crate::Kernel::bindings_changed))
     /// drops it, and a `NotFound` or `Unresolved` answered after selecting carries the
     /// thread to the composite that catches it.
+    ///
+    /// And on what the walk FAILED to read (ledger #5548): a door whose description timed
+    /// out, a peer's bounded "not found", a space that could not list its doors. The
+    /// answer holds no longer than that failure: a passing one makes it uncacheable (the
+    /// uncached reason reads `failed urn:kernel:bindings`), a bounded one expires it at
+    /// that bound on the kernel's clock, and a failure answered after selecting carries
+    /// the same expiry to the composite that catches it. The ordinary cache bound of a
+    /// door that was described is not folded in: a selection over healthy doors holds
+    /// until the bindings change.
     pub fn select_action(&self, present: &[&str]) -> Vec<ActionMatch> {
-        self.record_selection();
-        match self.issuer {
-            Some(issuer) => issuer.select_action_in(present, &self.scope),
-            None => Vec::new(),
-        }
+        let Some(issuer) = self.issuer else {
+            self.record_selection(Persistence::UntilRebind);
+            return Vec::new();
+        };
+        let (matches, bound) = issuer.select_action_in_bounded(present, &self.scope);
+        self.record_selection(bound);
+        matches
     }
 
     /// Resolve `requests` **concurrently**, returning their results in request order.

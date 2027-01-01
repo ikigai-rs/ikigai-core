@@ -3424,14 +3424,48 @@ impl Kernel {
         scope: &Scope,
         policy: &TransreptionPolicy,
     ) -> Option<Vec<TransreptionStep>> {
+        self.select_transreptor_in_with_bounded(from, to, scope, policy)
+            .0
+    }
+
+    /// [`select_transreptor_in_with`](Self::select_transreptor_in_with) beside the bound
+    /// of what its walk failed to read (ledger #5548): what
+    /// [`Issuer::select_transreptor_in_with_bounded`] answers for this kernel.
+    fn select_transreptor_in_with_bounded(
+        &self,
+        from: &str,
+        to: &str,
+        scope: &Scope,
+        policy: &TransreptionPolicy,
+    ) -> (Option<Vec<TransreptionStep>>, crate::Persistence) {
+        let planned = if scope.is_empty() {
+            // The root's transreptors first, then the kernel's stream builtins (ledger
+            // #2239): a module's own conversion is preferred where both exist.
+            Fallback::new(vec![Arc::clone(&self.root), Arc::clone(&self.streams)])
+        } else {
+            Fallback::new(vec![
+                Arc::new(scope.view(None, &self.root)) as Arc<dyn Space>,
+                Arc::clone(&self.streams),
+            ])
+        };
+        crate::select::select_transreptor_bounded(&planned, from, to, policy)
+    }
+
+    /// [`select_action_in`](Self::select_action_in) beside the bound of what its walk
+    /// failed to read (ledger #5548): what [`Issuer::select_action_in_bounded`] answers
+    /// for this kernel.
+    fn select_action_in_bounded(
+        &self,
+        present: &[&str],
+        scope: &Scope,
+    ) -> (Vec<ActionMatch>, crate::Persistence) {
+        let expanded = self.expand_present(present);
+        let refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
         if scope.is_empty() {
-            return self.select_transreptor_with(from, to, policy);
+            crate::select::select_action_bounded(&self.described(), &refs)
+        } else {
+            crate::select::select_action_bounded(&self.described_in(scope), &refs)
         }
-        let planned = Fallback::new(vec![
-            Arc::new(scope.view(None, &self.root)) as Arc<dyn Space>,
-            Arc::clone(&self.streams),
-        ]);
-        crate::select::select_transreptor_with(&planned, from, to, policy)
     }
 
     /// Install an `rdfs:subClassOf` axiom set — `(subclass, superclass)` IRI pairs, e.g.
@@ -11521,6 +11555,39 @@ impl Issuer for Kernel {
 
     fn select_action_in(&self, present: &[&str], scope: &Scope) -> Vec<ActionMatch> {
         Kernel::select_action_in(self, present, scope)
+    }
+
+    fn select_action_in_bounded(
+        &self,
+        present: &[&str],
+        scope: &Scope,
+    ) -> (Vec<ActionMatch>, crate::Persistence) {
+        Kernel::select_action_in_bounded(self, present, scope)
+    }
+
+    fn select_transreptor_in_bounded(
+        &self,
+        from: &str,
+        to: &str,
+        scope: &Scope,
+    ) -> (Option<Vec<TransreptionStep>>, crate::Persistence) {
+        Kernel::select_transreptor_in_with_bounded(
+            self,
+            from,
+            to,
+            scope,
+            &TransreptionPolicy::lossless(),
+        )
+    }
+
+    fn select_transreptor_in_with_bounded(
+        &self,
+        from: &str,
+        to: &str,
+        scope: &Scope,
+        policy: &TransreptionPolicy,
+    ) -> (Option<Vec<TransreptionStep>>, crate::Persistence) {
+        Kernel::select_transreptor_in_with_bounded(self, from, to, scope, policy)
     }
 
     fn record_subtree(

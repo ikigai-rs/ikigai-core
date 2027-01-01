@@ -558,12 +558,11 @@ fn a_mounted_template_that_fails_once_is_back_on_both_faces_at_the_next_read() {
     }
 }
 
-/// Pins a gap that is older than the outcomes and is not closed by them: an endpoint that
-/// SELECTS learns only the matches, so an answer computed while a door timed out hangs from
-/// the bindings (ledger #5409) and stands until they change. The two faces above do not have
-/// it. Whoever carries the walk's bound through `Invocation::select_action` flips this.
+/// An endpoint that SELECTS learns only the matches, so the kernel meets what the walk failed
+/// to read into its answer's expiry (ledger #5548), as the two faces above meet it into
+/// theirs: an answer computed while a door timed out is not kept past the timeout.
 #[test]
-fn an_answer_that_selected_over_a_timeout_still_stands_until_a_rebind() {
+fn an_answer_that_selected_over_a_timeout_is_recomputed_when_the_door_recovers() {
     const CLASS: &str = "urn:test:Class";
     let state = Arc::new(Mutex::new(DescribeOutcome::Unresolved(Unresolved::new(
         UnresolvedReason::Timeout,
@@ -587,8 +586,8 @@ fn an_answer_that_selected_over_a_timeout_still_stands_until_a_rebind() {
             .verb(Verb::Source)
             .input(ikigai_core::ArgSpec::new("about").class(CLASS)),
     );
-    assert_eq!(text(&read(&kernel, "urn:test:menu")), "0", "the gap");
-    kernel.bindings_changed();
+    // The timeout was a passing failure (ledger #5548): the answer chosen over it was
+    // not kept, so the next read sees the door, with no rebind.
     assert_eq!(text(&read(&kernel, "urn:test:menu")), "1");
 }
 

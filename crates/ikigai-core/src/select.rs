@@ -235,17 +235,33 @@ pub fn select_transreptor_with(
     to: &str,
     policy: &TransreptionPolicy,
 ) -> Option<Vec<TransreptionStep>> {
+    select_transreptor_bounded(root, from, to, policy).0
+}
+
+/// [`select_transreptor_with`] beside the bound of every description or listing the walk
+/// FAILED to read (ledger #5548): [`Persistence::UntilRebind`] when nothing failed, so
+/// the plan, "no plan" included, holds until the bindings change. A transreptor whose
+/// description timed out is missing from the candidates, and the answer chosen without
+/// it holds no longer than that failure does. The ordinary cache bound of a transreptor
+/// that WAS described is not folded in.
+pub(crate) fn select_transreptor_bounded(
+    root: &dyn Space,
+    from: &str,
+    to: &str,
+    policy: &TransreptionPolicy,
+) -> (Option<Vec<TransreptionStep>>, Persistence) {
     if media_types_agree(from, to) {
-        return None;
+        return (None, Persistence::UntilRebind);
     }
-    let candidates = collect(root);
+    let (candidates, failures) = collect(root);
+    let bound = Persistence::within(failures);
     if let Some(plan) = plan_over(&candidates, from, to, true) {
-        return Some(plan);
+        return (Some(plan), bound);
     }
     if policy.allows_lossy() {
-        return plan_over(&candidates, from, to, false);
+        return (plan_over(&candidates, from, to, false), bound);
     }
-    None
+    (None, bound)
 }
 
 /// One pass of the star walk over `candidates`: a direct hop, else the pivot through
@@ -284,32 +300,36 @@ fn plan_over(
     None
 }
 
-/// Enumerate `root`'s auto-invocable transreptors (the same `entries → Meta → describe`
-/// walk the catalog uses). Template-bound entries are deliberately excluded: a
+/// Enumerate `root`'s auto-invocable transreptors over the same fallible walk the
+/// catalog and action selection read ([`walk`]), beside the walk's failure bound
+/// ([`Walk::failures`]). Template-bound entries are deliberately excluded: a
 /// transreption step invokes its endpoint with only `content` + `as`, so a pattern
 /// needing binding arguments to form its IRI can never be auto-invoked.
-fn collect(root: &dyn Space) -> Vec<Candidate> {
+fn collect(root: &dyn Space) -> (Vec<Candidate>, ContractCaching) {
+    let walk = walk(root);
+    let failures = walk.failures;
     let mut candidates = Vec::new();
-    for entry in root.entries().unwrap_or_default() {
-        let Ok(iri) = Iri::parse(&entry.pattern) else {
+    for (entry, outcome) in walk.rows {
+        let Some(described) = outcome.described() else {
             continue;
         };
-        if let Some(resolved) = probe(root, iri) {
-            let description = resolved.endpoint.describe();
-            if let Some(t) = description.transreption() {
-                if is_auto_invocable(&description) {
-                    candidates.push(Candidate {
-                        iri: entry.pattern.clone(),
-                        from: t.from.clone(),
-                        to: t.to.clone(),
-                        lossless: t.lossless,
-                        incremental: t.incremental,
-                    });
-                }
+        if described.template_vars.is_some() {
+            continue;
+        }
+        let description = described.description;
+        if let Some(t) = description.transreption() {
+            if is_auto_invocable(&description) {
+                candidates.push(Candidate {
+                    iri: entry.pattern.clone(),
+                    from: t.from.clone(),
+                    to: t.to.clone(),
+                    lossless: t.lossless,
+                    incremental: t.incremental,
+                });
             }
         }
     }
-    candidates
+    (candidates, failures)
 }
 
 /// Convenience: select over an `Arc<dyn Space>` root (as a kernel holds) — lossless
@@ -613,6 +633,10 @@ pub(crate) struct Walk {
     pub narrowings: Vec<crate::narrow::Narrowing>,
     pub gaps: Vec<Gap>,
     pub caching: ContractCaching,
+    /// The tightest bound of what the walk FAILED to read (ledger #5548): every gap and
+    /// every row that is not a description. A described door's own contract caching is
+    /// not in it, so a selection over healthy doors stays `UntilRebind`.
+    pub failures: ContractCaching,
 }
 
 impl Walk {
@@ -633,6 +657,7 @@ pub(crate) fn walk(root: &dyn Space) -> Walk {
     for gap in &listing.gaps {
         caching = caching.most_restrictive(gap.caching());
     }
+    let mut failures = caching;
     let mut narrowings = Vec::with_capacity(listing.entries.len());
     let rows = listing
         .entries
@@ -640,6 +665,9 @@ pub(crate) fn walk(root: &dyn Space) -> Walk {
         .map(|entry| {
             let (outcome, narrowing) = describe_entry_narrowed(root, &entry);
             caching = caching.most_restrictive(outcome.caching());
+            if !matches!(outcome, EntryOutcome::Described(_)) {
+                failures = failures.most_restrictive(outcome.caching());
+            }
             narrowings.push(narrowing);
             (entry, outcome)
         })
@@ -649,6 +677,7 @@ pub(crate) fn walk(root: &dyn Space) -> Walk {
         narrowings,
         gaps: listing.gaps,
         caching,
+        failures,
     }
 }
 
@@ -823,15 +852,25 @@ pub struct ActionQuery<'a> {
 /// assert!(offered(&["urn:no:Such"]).is_empty());
 /// ```
 pub fn select_action(root: &dyn Space, present: &[&str]) -> Vec<ActionMatch> {
+    select_action_bounded(root, present).0
+}
+
+/// [`select_action`] beside the bound of what its walk FAILED to read
+/// ([`ActionWalk::failures`], ledger #5548), as the persistence of the answer.
+pub(crate) fn select_action_bounded(
+    root: &dyn Space,
+    present: &[&str],
+) -> (Vec<ActionMatch>, Persistence) {
     let query = ActionQuery {
         present,
         ..Default::default()
     };
     // The historical per-endpoint view: dedup the per-action matches by endpoint.
-    let mut matches = select_actions(root, &query);
+    let walk = select_actions_walk(root, &query);
+    let mut matches = walk.matches;
     let mut seen = std::collections::BTreeSet::new();
     matches.retain(|m| seen.insert(m.endpoint.clone()));
-    matches
+    (matches, Persistence::within(walk.failures))
 }
 
 /// The action-level selection funnel: walk every bound endpoint's normalized per-verb
@@ -891,6 +930,10 @@ pub struct ActionWalk {
     pub complete: bool,
     /// Tightest bound across the entire walk, including filtered contracts.
     pub caching: ContractCaching,
+    /// The tightest bound of what the walk FAILED to read (ledger #5548): an unresolved
+    /// description, a peer's bounded "not found", a listing gap. `UntilRebind` when
+    /// every door was described, whatever their own contract caching says.
+    pub failures: ContractCaching,
 }
 
 /// Select actions and report whether the walk had enough evidence to establish absence.
@@ -1020,6 +1063,7 @@ pub fn select_actions_walk(root: &dyn Space, query: &ActionQuery) -> ActionWalk 
         matches: matches.into_iter().map(|(_, m)| m).collect(),
         complete,
         caching: walk.caching,
+        failures: walk.failures,
     }
 }
 
