@@ -107,11 +107,13 @@ pub(crate) const CACHED_FAILURES: usize = 1024;
 /// the same public key; a successful store replaces that key's previous variant.
 ///
 /// ★ **What is NOT in the key cannot decide an answer** (ledger #3869), and the kernel
-/// guarantees it:
+/// guarantees it when endpoint-owned refusals follow the API contract:
 /// - **Depth and the run context are admission inputs only.** The depth a request runs
 ///   at, and its memory and retry pools, deadline and time left, may decide whether an
-///   answer is produced, never what it is. A depth refusal, `OverBudget`, `Timeout` and
-///   `GaveUp` are never stored, even with a stated failure expiry; a stored answer
+///   answer is produced, never what it is. A depth refusal, run-bound `OverBudget`, `Timeout` and
+///   `GaveUp` are never stored, even with a stated failure expiry. An endpoint may opt its
+///   own bound in via [`Invocation::endpoint_over_budget`](crate::Invocation::endpoint_over_budget),
+///   whose documentation describes its identity limitation; a stored answer
 ///   records the depth it consumed and is served only where it fits. With
 ///   [`Kernel::with_clean_reuse`](crate::Kernel::with_clean_reuse) on (the default since
 ///   0.5.7, ledger #4581, #4598), a CLEAN answer is served at any depth within the budget: depth then

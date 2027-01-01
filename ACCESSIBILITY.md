@@ -160,3 +160,4 @@ technology, if you are comfortable sharing them. Anything security-sensitive goe
 | 2026-10-31 | First version. |
 | 2026-11-12 | Record checks as Pass, Fail or Blocked with scope and evidence; rerun text tests and anchor checks on main, inspect SVG structure, and correct the PDF title limitation. |
 | 2026-11-28 | List the practice text face of `ikigai_vocab::practices` and record its test (ledger #4562). |
+| 2026-12-31 | Document the endpoint-owned budget refusal cache API (ledger #5677); runtime error text is unchanged. Documentation comprehension and assistive technology checks remain blocked. |

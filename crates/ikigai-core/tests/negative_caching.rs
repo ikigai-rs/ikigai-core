@@ -508,3 +508,295 @@ fn a_cached_failure_costs_one_request() {
     assert_eq!(run.requests_remaining(), Some(0));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn endpoint_bound_refusal_can_be_reused() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let kernel = Kernel::new(Arc::new(EndpointSpace::new().bind(
+        Exact::new("urn:bound"),
+        AsyncFnEndpoint::new("bound", move |inv| {
+            let counted = Arc::clone(&counted);
+            Box::pin(async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                inv.failure_expires_in(Duration::from_secs(60));
+                Err(inv.endpoint_over_budget("row limit"))
+            })
+        }),
+    )))
+    .with_clock(Moving::at(START));
+    for _ in 0..2 {
+        assert!(matches!(
+            block_on(kernel.issue(source("urn:bound"), &Capability::root())),
+            Err(Error::OverBudget { .. })
+        ));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn endpoint_bound_obeys_cut_expiry_ceiling_and_composite() {
+    let clock = Moving::at(START);
+    let bound_calls = Arc::new(AtomicUsize::new(0));
+    let composite_calls = Arc::new(AtomicUsize::new(0));
+    let counted = bound_calls.clone();
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new()
+            .bind(
+                Exact::new("urn:feed:down"),
+                AsyncFnEndpoint::new("bound", move |inv| {
+                    let counted = counted.clone();
+                    Box::pin(async move {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        inv.source(&iri("urn:feed:ok")).await?;
+                        inv.failure_expires_in(Duration::from_secs(60));
+                        Err(inv.endpoint_over_budget("row limit"))
+                    })
+                }),
+            )
+            .bind(
+                Exact::new("urn:feed:ok"),
+                FnEndpoint::new("ok", |_| Ok(text("ok").cacheable())),
+            )
+            .bind(Exact::new("urn:stream"), stream(composite_calls.clone())),
+    ))
+    .with_clock(clock.clone())
+    .with_failure_ceiling(Duration::from_secs(10));
+    let read = || block_on(kernel.issue(source("urn:stream"), &Capability::root())).unwrap();
+    read();
+    read();
+    assert_eq!(
+        (
+            bound_calls.load(Ordering::SeqCst),
+            composite_calls.load(Ordering::SeqCst)
+        ),
+        (1, 1)
+    );
+    kernel.cut("urn:feed:down");
+    read();
+    assert_eq!(
+        (
+            bound_calls.load(Ordering::SeqCst),
+            composite_calls.load(Ordering::SeqCst)
+        ),
+        (2, 2)
+    );
+    kernel.cut("urn:feed:ok");
+    read();
+    assert_eq!(bound_calls.load(Ordering::SeqCst), 3);
+    clock.set(START + 9_999);
+    read();
+    assert_eq!(bound_calls.load(Ordering::SeqCst), 3);
+    clock.set(START + 10_000);
+    read();
+    assert_eq!(
+        (
+            bound_calls.load(Ordering::SeqCst),
+            composite_calls.load(Ordering::SeqCst)
+        ),
+        (4, 4)
+    );
+}
+
+#[test]
+fn endpoint_bound_expires_at_its_stated_time() {
+    let clock = Moving::at(START);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let kernel = Kernel::new(Arc::new(EndpointSpace::new().bind(
+        Exact::new("urn:bound"),
+        AsyncFnEndpoint::new("bound", move |inv| {
+            let counted = counted.clone();
+            Box::pin(async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                inv.failure_expires_in(Duration::from_secs(2));
+                Err(inv.endpoint_over_budget("row limit"))
+            })
+        }),
+    )))
+    .with_clock(clock.clone());
+    let read = || {
+        let _ = block_on(kernel.issue(source("urn:bound"), &Capability::root()));
+    };
+    read();
+    clock.set(START + 1_999);
+    read();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    clock.set(START + 2_000);
+    read();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn run_limits_are_not_the_constructed_endpoint_refusal() {
+    use ikigai_core::IssueContext;
+    for deadline in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let kernel = Kernel::new(Arc::new(EndpointSpace::new().bind(
+            Exact::new("urn:bound"),
+            AsyncFnEndpoint::new("bound", move |inv| {
+                let counted = counted.clone();
+                Box::pin(async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    inv.failure_expires_in(Duration::from_secs(60));
+                    let unused = inv.endpoint_over_budget("endpoint row bound");
+                    if deadline {
+                        if inv.time_left_checked()? == Some(Duration::ZERO) {
+                            return Err(Error::Timeout("deadline passed".into()));
+                        }
+                    } else {
+                        let _held = inv.memory_budget().unwrap().reserve(10)?;
+                    }
+                    drop(unused);
+                    Ok(text("ok").cacheable())
+                })
+            }),
+        )))
+        .with_clock(Moving::at(START))
+        .with_stream_memory(100, 100);
+        let first = if deadline {
+            IssueContext::new().with_not_after(Time::from_millis(START))
+        } else {
+            IssueContext::new().with_memory_limit(1)
+        };
+        assert!(block_on(kernel.issue_with_context(
+            source("urn:bound"),
+            &Capability::root(),
+            first
+        ))
+        .is_err());
+        assert!(block_on(
+            kernel.issue_with_context(
+                source("urn:bound"),
+                &Capability::root(),
+                IssueContext::new()
+                    .with_memory_limit(100)
+                    .with_not_after(Time::from_millis(START + 10_000))
+            )
+        )
+        .is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[test]
+fn constructed_marker_does_not_cache_other_refusals_or_subrequests() {
+    for error in [
+        Error::Timeout("deadline".into()),
+        Error::GaveUp {
+            attempts: 1,
+            elapsed: Duration::ZERO,
+            detail: "stopped".into(),
+        },
+        Error::DepthExceeded {
+            depth: 1,
+            target: iri("urn:other"),
+        },
+        Error::OverBudget {
+            detail: "subrequest limit".into(),
+        },
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let kernel = Kernel::new(Arc::new(
+            EndpointSpace::new()
+                .bind(
+                    Exact::new("urn:other"),
+                    AsyncFnEndpoint::new("other", move |_| {
+                        let error = error.clone();
+                        Box::pin(async move { Err(error) })
+                    }),
+                )
+                .bind(
+                    Exact::new("urn:bound"),
+                    AsyncFnEndpoint::new("bound", move |inv| {
+                        let counted = counted.clone();
+                        Box::pin(async move {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            inv.failure_expires_in(Duration::from_secs(60));
+                            let _unused = inv.endpoint_over_budget("endpoint limit");
+                            inv.source(&iri("urn:other")).await
+                        })
+                    }),
+                ),
+        ))
+        .with_clock(Moving::at(START));
+        for _ in 0..2 {
+            assert!(block_on(kernel.issue(source("urn:bound"), &Capability::root())).is_err());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[test]
+fn body_pool_failure_after_constructing_a_marker_is_not_cached() {
+    use ikigai_core::{Body, IssueContext};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let kernel = Kernel::new(Arc::new(EndpointSpace::new().bind(
+        Exact::new("urn:body"),
+        AsyncFnEndpoint::new("body", move |inv| {
+            let counted = counted.clone();
+            Box::pin(async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                inv.failure_expires_in(Duration::from_secs(60));
+                let _unused = inv.endpoint_over_budget("endpoint limit");
+                let bytes = Body::once(futures::stream::iter([Ok(b"123456".to_vec().into())]))
+                    .collect_within(inv.memory_budget().unwrap())
+                    .await?;
+                Ok(Representation::new(ReprType::new("text/plain"), bytes).cacheable())
+            })
+        }),
+    )))
+    .with_clock(Moving::at(START))
+    .with_stream_memory(100, 100);
+    let read = |limit| {
+        block_on(kernel.issue_with_context(
+            source("urn:body"),
+            &Capability::root(),
+            IssueContext::new().with_memory_limit(limit),
+        ))
+    };
+    assert!(matches!(read(1), Err(Error::OverBudget { .. })));
+    assert_eq!(read(100).unwrap().bytes, b"123456");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn endpoint_bound_remains_uncacheable_after_a_volatile_read_or_on_a_write() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new()
+            .bind(
+                Exact::new("urn:volatile"),
+                FnEndpoint::new("volatile", |_| Ok(text("v"))),
+            )
+            .bind(
+                Exact::new("urn:bound"),
+                AsyncFnEndpoint::new("bound", move |inv| {
+                    let counted = counted.clone();
+                    Box::pin(async move {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        if inv.request.verb == Verb::Source {
+                            inv.source(&iri("urn:volatile")).await?;
+                        }
+                        inv.failure_expires_in(Duration::from_secs(60));
+                        Err(inv.endpoint_over_budget("row limit"))
+                    })
+                }),
+            ),
+    ))
+    .with_clock(Moving::at(START));
+    for verb in [Verb::Source, Verb::Sink] {
+        for _ in 0..2 {
+            let req = Request::new(verb, iri("urn:bound"));
+            assert!(matches!(
+                block_on(kernel.issue(req, &Capability::root())),
+                Err(Error::OverBudget { .. })
+            ));
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+}

@@ -4,6 +4,10 @@
 
 ### Added
 
+- `Invocation::endpoint_over_budget` constructs an endpoint-owned bound refusal eligible
+  for negative caching when the endpoint also states a failure expiry (ledger #5677).
+  Return the constructed error directly; its documentation describes the identity limit.
+
 - **An action can refuse arguments it does not declare** (ledger #5328, step 1 of
   `docs/design/undeclared-arguments.md`). `ActionSpec::refuses_undeclared()` (JSON
   `"undeclared": "refused"`, omitted when not set; `ik:refusesUndeclared true` on the contract

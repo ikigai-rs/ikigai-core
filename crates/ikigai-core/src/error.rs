@@ -233,8 +233,9 @@ pub enum Error {
     ///
     /// **Never cached**, even with a stated failure expiry (ledger #3869): a wait is bounded
     /// by the run's deadline, which is not in the cache key, so a later run with more time
-    /// must not be served this one's timeout. The same holds for `OverBudget` and
-    /// [`GaveUp`](Error::GaveUp).
+    /// must not be served this one's timeout. The same holds for run-bound `OverBudget` and
+    /// [`GaveUp`](Error::GaveUp); an endpoint-owned bound can opt in through
+    /// [`Invocation::endpoint_over_budget`](crate::Invocation::endpoint_over_budget).
     Timeout(String),
     /// A dependency or transport is unavailable (down, connection refused,
     /// unreachable). **Transient**, like [`Timeout`](Error::Timeout).

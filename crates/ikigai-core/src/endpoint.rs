@@ -575,6 +575,8 @@ struct Recorded {
     /// when the endpoint stated one ([`Invocation::failure_expires_at`]). Read by the
     /// kernel only if the endpoint then answers an error.
     failure_until: Mutex<Option<Time>>,
+    /// Allocation identity of the error constructed by `endpoint_over_budget`.
+    endpoint_budget_error: Mutex<Option<(usize, String)>>,
     /// The deepest nesting level any sub-request of this invocation reached (ledger
     /// #3792), absolute; `0` before the first. The kernel subtracts the invocation's own
     /// depth to get the depth its result consumed, which is stored with the cache entry.
@@ -3030,13 +3032,13 @@ impl<'a> Invocation<'a> {
     ///   must never reach a shallower request. Neither is a write's failure: only a
     ///   cacheable verb's.
     /// - Nor is a refusal the run context decided (ledger #3869):
-    ///   [`OverBudget`](Error::OverBudget), [`Timeout`](Error::Timeout) or
+    ///   [`OverBudget`](Error::OverBudget), unless constructed by
+    ///   [`endpoint_over_budget`](Self::endpoint_over_budget), [`Timeout`](Error::Timeout) or
     ///   [`GaveUp`](Error::GaveUp). Depth and the run context (the memory and retry
     ///   pools, the deadline, the time left) are admission inputs: they decide
     ///   whether an answer is produced, never what it is, and none of them is in the
     ///   cache key, so a run with a larger budget or a later deadline must not be
-    ///   served this run's refusal. The variant decides, whoever produced it: an
-    ///   origin's 504 is a `Timeout` too, and is not cached.
+    ///   served this run's refusal. A `Timeout` is never cached, even an origin's 504.
     /// - Stated under a pinned FUTURE ([`now`](Self::now) is a temporal corridor's
     ///   instant ahead of the kernel's clock), `until` is served at most its window
     ///   from the kernel's now, as a success's deadline is.
@@ -3086,6 +3088,46 @@ impl<'a> Invocation<'a> {
             .lock()
             .expect("failure expiry lock");
         *stated = Some(stated.map_or(until, |earlier| earlier.min(until)));
+    }
+
+    /// Construct an `OverBudget` refusal caused by this endpoint's own bound, so it
+    /// may be cached when a failure expiry is also stated. The bound must depend only
+    /// on the request or endpoint configuration, never the run's memory or deadline.
+    /// Return this error directly. Do not discard, clone, or replace it and then
+    /// propagate a different `OverBudget`: the kernel identifies the constructed
+    /// error by its string allocation and detail. The allocation can be reused after it
+    /// is dropped, so a later error with the same detail could be mistaken for it.
+    /// Sub-request failures and body or run limits must be propagated without this call.
+    /// For example, after checking an endpoint-owned row limit:
+    ///
+    /// ```ignore
+    /// inv.failure_expires_in(std::time::Duration::from_secs(300));
+    /// return Err(inv.endpoint_over_budget("query exceeds the 100000-row limit"));
+    /// ```
+    pub fn endpoint_over_budget(&self, detail: impl Into<String>) -> Error {
+        let mut detail = detail.into();
+        if detail.capacity() == 0 {
+            detail.reserve(1);
+        }
+        *self
+            .recorded
+            .endpoint_budget_error
+            .lock()
+            .expect("budget error lock") = Some((detail.as_ptr() as usize, detail.clone()));
+        Error::OverBudget { detail }
+    }
+
+    pub(crate) fn is_endpoint_budget_error(&self, error: &Error) -> bool {
+        match error {
+            Error::OverBudget { detail } => self
+                .recorded
+                .endpoint_budget_error
+                .lock()
+                .expect("budget error lock")
+                .as_ref()
+                .is_some_and(|(ptr, stated)| *ptr == detail.as_ptr() as usize && stated == detail),
+            _ => false,
+        }
     }
 
     /// [`failure_expires_at`](Self::failure_expires_at) `ttl` from

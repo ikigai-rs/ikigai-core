@@ -5172,6 +5172,7 @@ impl Kernel {
                 key,
                 request,
                 error,
+                invocation.is_endpoint_budget_error(error),
                 stated,
                 &depended,
                 taken,
@@ -5206,6 +5207,7 @@ impl Kernel {
         key: CacheKey,
         request: &Request,
         error: &Error,
+        endpoint_budget: bool,
         stated: Option<Time>,
         depended: &Dependencies,
         taken: crate::cache::CutSnapshot,
@@ -5221,10 +5223,11 @@ impl Kernel {
         // ★ AND NEITHER IS A REFUSAL THE RUN CONTEXT DECIDED (ledger #3869). Depth and the
         // run context (the memory and retry pools, the deadline, the time left) are
         // ADMISSION inputs: they decide whether an answer is produced, never what it is,
-        // and none of them is in the cache key. A budget run out (`OverBudget`), a wait
+        // and none of them is in the cache key. A run budget exhausted (`OverBudget`), a wait
         // that ran out (`Timeout`) and a retry layer that stopped (`GaveUp`) are each what
         // a run with a larger budget, a later deadline or more retries would not answer,
-        // so a stated expiry on one would serve that run this run's refusal. The kernel
+        // so a stated expiry on one would serve that run this run's refusal. Endpoint-owned
+        // bounds may opt in separately. The kernel
         // cannot tell which producer derived a `Timeout` from the deadline (a retry
         // overlay does) and which did not (an origin's 504), so the variant decides.
         if matches!(
@@ -5233,10 +5236,12 @@ impl Kernel {
                 | Error::NotFound(_)
                 | Error::Unresolved(_)
                 | Error::DepthExceeded { .. }
-                | Error::OverBudget { .. }
                 | Error::Timeout(_)
                 | Error::GaveUp { .. }
         ) {
+            return None;
+        }
+        if matches!(error, Error::OverBudget { .. }) && !endpoint_budget {
             return None;
         }
         let now = self.now_stamp()?;
