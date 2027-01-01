@@ -131,6 +131,7 @@
 
 ### Changed
 
+- Document knowledge time in a corridor and subject time in a query (ledger #4971).
 - **A door whose description could not be obtained is no longer floored, described or
   rendered from a stand-in** (ledger #5554, step 5 of `docs/design/describe-outcomes.md`).
   The capability floor now reads `Endpoint::describe_outcome`. It never remembers an

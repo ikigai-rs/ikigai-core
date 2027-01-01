@@ -14,10 +14,27 @@ and throttle [`476d546`](https://github.com/ikigai-rs/ikigai-throttle/tree/476d5
 | Elapsed time | How much time passed for a window, cooldown, or local budget? | A host-supplied monotonic source, with an opaque local instant and duration arithmetic. It must not move backward. It need not track wall-clock corrections. |
 | Waking | When can a suspended future be polled again? | A host-supplied timer paired with the elapsed source. Reading a clock alone cannot wake a future. |
 
+## Knowledge time and subject time
+
+**Knowledge time** is the instant the world is read as of. The table calls it
+“World instant.” A temporal corridor pins this instant. Inside it, `Invocation::now()`
+returns that instant unless the caller supplies its own clock.
+
+**Subject time** is the time the facts are about. The two are independent.
+What did the source say on March 1 about who led the city in 1850? Pin the
+corridor to March 1 and use 1850 as a condition in the query.
+
+`Time` counts unsigned milliseconds since the Unix epoch, so it cannot represent
+an instant before 1970. It does not need to. Subject time belongs in the data
+as a typed literal such as `"1850"^^xsd:gYear` or as an interval. Never put
+subject time in a `Time` or set the corridor clock to it.
+
+## Epoch and elapsed time
+
 `Time` is an epoch-millisecond value, not a monotonic instant. A wall clock can
 jump in either direction; a monotonic clock anchored once to the wall is useful
 for elapsed arithmetic, but gradually diverges from corrected wall time. Do not
-silently use that synthetic epoch for peer deadlines, expiry, or historical reads.
+silently use that synthetic epoch for peer deadlines, expiry, or reads at a pinned knowledge time.
 Do not serialize monotonic instants or compare them across hosts or source instances.
 
 ## Time-bucketed answers

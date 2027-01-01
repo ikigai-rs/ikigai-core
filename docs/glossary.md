@@ -51,6 +51,12 @@ to a new generation. It is also the name of the `Thread` type. Prefer one of the
 the kind matters; "thread" is right when it does not (the cache's bookkeeping, a generation, the
 last-cut map).
 
+**Knowledge time.** The instant the world is read as of. A temporal corridor
+[pins knowledge time](design/time.md#knowledge-time-and-subject-time).
+
+**Subject time.** The time the facts are about. A query can
+[select subject time](design/time.md#knowledge-time-and-subject-time) in the data.
+
 ## The case in between: a write cuts its target
 
 A `Sink` or a `Delete` the kernel dispatches cuts the thread named after its canonical target,

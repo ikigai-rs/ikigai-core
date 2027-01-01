@@ -271,6 +271,9 @@ impl Scope {
     /// The two cannot be set independently: there is no way to put a clock on a
     /// chain except beside the corridor it is derived from (ledger #517).
     ///
+    /// The corridor pins [knowledge time](https://github.com/ikigai-rs/ikigai-core/blob/main/docs/design/time.md#knowledge-time-and-subject-time),
+    /// while the query selects subject time from the data.
+    ///
     /// # The pairing is a claim the injector makes
     ///
     /// Core cannot verify that the corridor's time door answers the instant the
