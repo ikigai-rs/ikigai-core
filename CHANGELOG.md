@@ -169,6 +169,9 @@
 
 ### Fixed
 
+- The example handler path rule now denies paths with a `.` or `..` component for
+  everyone except root, even when the path would stay inside the grant (ledger #5731).
+
 - **Cache probes recognize reads shared by scope set** (ledger #5492). `is_cached` and
   `is_cached_in` now choose the same partition as serving, including the floor for the
   arguments given. A served name's probe still resolves and invokes nothing and does not

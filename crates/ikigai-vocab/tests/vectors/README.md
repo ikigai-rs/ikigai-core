@@ -198,10 +198,15 @@ issues every case through a kernel and checks the committed bytes. Regenerate wi
 | `under` | `capability`, `prefix` | `under` is the sorted held scopes beginning with the prefix, including exclusions; root yields an empty list. |
 | `rules` | `capability`, `path` | `expect` is `{"resolved":"resolved"}`, `{"denied":message}` from the handler, or `{"floor":[scopes],"entered":false}` from the kernel floor. |
 
-A capability is `null` for root or an array of scope strings. The reference ACL treats a
-directory as containing paths whose nonempty slash-separated components start with its own;
-the deepest matching rule wins, a denial wins a tie, and no match denies. Root allows everything. The handler
-performs no filesystem lookup. A scope containing only an exclusion satisfies the kernel's
+A capability is `null` for root or an array of scope strings. Root allows every path.
+For everyone else, the example rule returns the usual denial if any slash-separated
+part of the path is exactly `.` or `..`. It never resolves the path. Names such as `..a`
+and `...` are ordinary names. A handler that opens files must enforce its own filesystem
+boundaries, even for root.
+
+For other paths, a directory contains paths whose nonempty slash-separated components
+start with its own. The deepest matching rule wins, a denial wins a tie, and no match
+denies. A scope containing only an exclusion satisfies the kernel's
 family floor today; the handler then denies it. `sees` models the wire call forms by choosing
 root or the carried capability before kernel issuance; the faces must test their own dispatch.
 
