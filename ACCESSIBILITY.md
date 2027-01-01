@@ -45,7 +45,11 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   usual `denied:` sentence, naming the scope the space was not given, with no new wording. The
   text face of `urn:kernel:explain` names such a member with the kind word `narrow`, and the
   topology's Turtle names it `ik:Narrow` with one `ik:narrowsTo` literal per scope, whose
-  `rdfs:label` and `rdfs:comment` are in `vocabulary.ttl`.
+  `rdfs:label` and `rdfs:comment` are in `vocabulary.ttl`. When the doors a contract IRI or a
+  catalog action IRI names run under different scopes, `urn:kernel:validate` answers
+  `` validate: `<action>` is ambiguous: doors with id `<id>` run under different scopes; name
+  one by its match IRI: <match IRIs> `` (for a contract IRI, "doors that carry this contract"):
+  one sentence that says what to do next and lists every choice as plain text.
 - **Listener refusals**: `src/listener.rs` names values that must be inline, nonblank bodies, unsupported faces, and the bounds on listener requests. When a
   run deadline ends a waiting drain, the message is `timeout: the listener run's deadline passed`;
   an ordinary elapsed wait with no cuts answers `cuts 0` instead.
@@ -173,4 +177,4 @@ technology, if you are comfortable sharing them. Anything security-sensitive goe
 | 2026-11-28 | List the practice text face of `ikigai_vocab::practices` and record its test (ledger #4562). |
 | 2026-12-31 | Document when an endpoint can cache a count or size refusal (ledger #5677). Runtime error text is unchanged. Documentation comprehension and assistive technology checks remain blocked. |
 | 2026-12-31 | List the chain as text, and the `+` that marks a corridor that crosses a mount in the trace's scope note and in `explain` (ledger #5659). |
-| 2027-01-01 | List the narrowed space: its refusal is the floor's sentence, `explain`'s kind word `narrow`, and the `ik:Narrow` and `ik:narrowsTo` prose (ledger #5674). |
+| 2027-01-01 | List the narrowed space: its refusal is the floor's sentence, `explain`'s kind word `narrow`, and the `ik:Narrow` and `ik:narrowsTo` prose (ledger #5674). Second round: the `validate` ambiguity sentence for doors that narrow differently, and the corrected `ik:Narrow` comment for an empty list. |

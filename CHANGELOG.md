@@ -12,15 +12,21 @@
   endpoint found under `space` with the caller's capability attenuated to `scopes`, inside the
   one request: contexts, deadline, depth, trace and dependencies go on as they are. The kernel
   narrows right after resolution and before the declared-capability floor, so a scope the space
-  was not given is refused with the floor's usual sentence and `Denial` scopes, and the endpoint
-  never runs. The caller's principal and exclusions are kept, and a scope the caller does not
-  hold is never added; nested `Narrow`s allow only the scopes all of them name. What the endpoint
+  was not given is refused with the floor's usual sentence and `Denial` scopes before the endpoint
+  runs. An endpoint that requires nothing still runs under an empty list, and a held exclusion
+  still satisfies a family floor. The caller's principal and exclusions are kept, a scope the
+  caller does not hold is never added, and a principal scope on the list is dropped when the
+  `Narrow` is built, so a root caller takes on no principal; nested `Narrow`s allow only the
+  scopes all of them name. A sibling that an endpoint inside a `Level` asks for is narrowed by
+  every `Narrow` around the level, as the asking endpoint is. What the endpoint
   asks for runs under the narrowed capability, also for a name outside the `Narrow`, and a host
   grant it acts under (`issue_granted`) is narrowed too. Answers are cached under the narrowed
   capability, so two callers share one only when they narrow to the same scopes, and
   `Kernel::is_cached` keys a narrowed name the same way. `urn:kernel:actions`,
   `Kernel::select_actions*`, `urn:kernel:validate` and `urn:kernel:explain` judge a door under a
-  `Narrow` by the narrowed capability, as dispatch does; `Meta`, `Exists` and every verb follow
+  `Narrow` by the narrowed capability, as dispatch does, and `urn:kernel:validate` with `action=`
+  refuses as ambiguous, naming the match IRIs, when the doors a contract or an id names run under
+  different scopes; `Meta`, `Exists` and every verb follow
   the same floor. Without a `Narrow` on the path nothing changes: the same cache keys, and one
   empty-list check per request. The topology reports it as the new `SpaceKind::Narrow { scopes }`
   (`ik:Narrow` with one `ik:narrowsTo` per scope, new in the vocabulary), and a declaration

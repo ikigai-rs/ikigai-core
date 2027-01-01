@@ -17,7 +17,13 @@
 //!   principal unless it is asked for by name; the narrowing asks for the caller's own,
 //!   so the caller stays who it is. Exclusions are never dropped by narrowing.
 //! - **Never more than the caller holds.** A scope on the list that the caller does not
-//!   hold is not granted; a root caller narrows to exactly the list.
+//!   hold is not granted; a root caller narrows to exactly the list. A principal scope
+//!   on the list is dropped when the `Narrow` is built, so no caller, root included,
+//!   takes on a principal it was not given.
+//! - **Wherever the endpoint was found from.** A sibling that an endpoint inside a
+//!   [`Level`](crate::Level) asks for is found in the level's own space, not through the
+//!   `Narrow`s around the level. The level's frame remembers them, so the sibling, its
+//!   `Meta` and a host grant it acts under are narrowed by them too.
 //! - **Nested wrappers only narrow further**: a name bound under two of them runs under
 //!   the scopes both allow.
 //!
@@ -73,6 +79,21 @@ use crate::topology::{SpaceKind, Topology};
 /// The list is the host's, fixed when it builds the space, as a [`Mount`](crate::Mount)'s
 /// prefix is. A host serving several callers builds a kernel for each, as a caller's
 /// grant for each source differs.
+///
+/// # How an outer space keeps it
+///
+/// The narrowing rides on the hit ([`Resolved`]), as the found levels do. A space that
+/// finds its answer in another passes that hit on, changed only through
+/// [`Resolution::map_endpoint`](crate::Resolution::map_endpoint),
+/// [`Resolved::with_endpoint`] and the other builders, and never builds a new `Resolved`
+/// from its parts: one built anew carries no narrowing. An overlay that holds several
+/// hits and chooses between them belongs INSIDE the `Narrow`, not around one, since the
+/// hit it hands on carries only the narrowing found on its own path.
+///
+/// An endpoint outside the wrapper that has its own host grant
+/// ([`Kernel::with_grants`](crate::Kernel::with_grants)) acts under that grant when an
+/// endpoint under the wrapper asks it something, as it does for any caller: the wrapper
+/// narrows what is found under it, not what the endpoints it asks were granted.
 pub struct Narrow {
     scopes: Arc<BTreeSet<String>>,
     inner: Arc<dyn Space>,
@@ -81,13 +102,26 @@ pub struct Narrow {
 
 impl Narrow {
     /// Narrow every endpoint found under `inner` to `scopes`.
+    ///
+    /// A principal scope on the list (`urn:cap:principal:…`) is dropped here: the
+    /// caller's own principal always stays, and a `Narrow` never names another one, so
+    /// even a root caller, which holds every scope, does not become a principal under
+    /// it. An empty list (or one of principals only) leaves an endpoint under it only
+    /// the caller's principal and exclusions: a door that requires a scope is refused,
+    /// and one that requires none still runs.
     pub fn new<I, S>(scopes: I, inner: Arc<dyn Space>) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
         Narrow {
-            scopes: Arc::new(scopes.into_iter().map(Into::into).collect()),
+            scopes: Arc::new(
+                scopes
+                    .into_iter()
+                    .map(Into::into)
+                    .filter(|scope: &String| !scope.starts_with(PRINCIPAL_SCOPE_PREFIX))
+                    .collect(),
+            ),
             inner,
             id: None,
         }
@@ -149,6 +183,11 @@ impl Narrowing {
         }
     }
 
+    /// Whether the two hold the same lists, by identity, in the same order.
+    pub(crate) fn same_as(&self, other: &Narrowing) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
     /// `capability` narrowed by every list: attenuated to each in turn, with the
     /// caller's own principal asked for by name, so it stays; exclusions stay as
     /// attenuation always keeps them. `None` when there is nothing to narrow.
@@ -171,10 +210,24 @@ fn narrow_once(capability: &Capability, scopes: &BTreeSet<String>) -> Capability
 }
 
 impl Resolved {
-    /// Report that this resolution was found under a [`Narrow`] allowing `scopes`.
+    /// Report that this resolution was found under a [`Narrow`] allowing `scopes`:
+    /// the endpoint runs under it, and so does a sibling found later in the space of
+    /// any level already on the found path, since that level lies inside the `Narrow`
+    /// too (ledger #5674).
     pub(crate) fn narrowed_to(mut self, scopes: Arc<BTreeSet<String>>) -> Self {
+        self.levels.narrowed_outside(&scopes);
         self.narrowing.push(scopes);
         self
+    }
+
+    /// Report every list of `narrowing` as [`narrowed_to`](Self::narrowed_to) does, in
+    /// place: what a hit found in a level's own space is narrowed by, the narrowing that
+    /// level was found under.
+    pub(crate) fn narrowed_by(&mut self, narrowing: &Narrowing) {
+        for scopes in &narrowing.0 {
+            self.levels.narrowed_outside(scopes);
+            self.narrowing.push(Arc::clone(scopes));
+        }
     }
 
     /// The narrowing found on this resolution's path.

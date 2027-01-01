@@ -151,7 +151,8 @@ fn the_callers_principal_and_exclusions_stay_and_no_scope_is_added() {
         format!("{DENY} urn:cap:principal:{ALICE} {A}"),
         "A kept, B dropped, C never given, the exclusion and alice kept, bob never given"
     );
-    // Root narrows to exactly the list: principals on it are not granted.
+    // Root narrows to exactly the list (a principal on it is dropped when the `Narrow`
+    // is built; see `a_principal_on_the_list_is_never_granted`).
     let root = Kernel::new(Arc::new(Narrow::new(
         [A, C],
         space("urn:n:who", who(counter())),
@@ -596,4 +597,529 @@ fn explain_judges_the_floor_under_the_narrowing_and_names_the_kind() {
         text.contains(&format!("denied      yes: the capability lacks {A}")),
         "{text}"
     );
+}
+
+// Second round ───────────────────────────────────────────────────────────────────────
+
+const G1: &str = "urn:cap:grant:one";
+const G2: &str = "urn:cap:grant:two";
+
+/// What an endpoint runs under: its capability and the host grant it acts under.
+fn who_grant() -> FnEndpoint {
+    FnEndpoint::new("who", |inv| {
+        Ok(text(format!(
+            "cap {} | grant {}",
+            line(inv.capability),
+            inv.grant().map(line).unwrap_or_default()
+        ))
+        .cacheable())
+    })
+}
+
+/// Asks `target` with the verb named by its `verb` argument (`source` or `meta`), and
+/// answers what came back.
+fn asker(target: &'static str) -> AsyncFnEndpoint {
+    AsyncFnEndpoint::new("asker", move |inv| {
+        Box::pin(async move {
+            let verb = match inv.optional_arg("verb")? {
+                Some(b"meta") => Verb::Meta,
+                _ => Verb::Source,
+            };
+            let answer = inv.issue(Request::new(verb, iri(target))).await?;
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                answer.bytes,
+            ))
+        })
+    })
+}
+
+/// A Meta renderer that prints the description, delegations included.
+struct Dbg;
+impl MetaRenderer for Dbg {
+    fn render(&self, d: &Description, _t: &ReprType) -> Result<Representation> {
+        Ok(Representation::new(
+            ReprType::new("text/plain"),
+            format!("{d:?}").into_bytes(),
+        ))
+    }
+}
+
+/// `Mount("urn:m:", Level(inner))`, with a `Narrow([G1])` outside the level or inside it,
+/// and a host grant of G1 and G2 over `urn:m:`.
+fn level_kernel(outside: bool) -> Kernel {
+    let inner: Arc<dyn Space> = Arc::new(
+        EndpointSpace::new()
+            .bind(Exact::new("urn:m:who"), who_grant())
+            .bind(Exact::new("urn:m:ask"), asker("urn:m:who")),
+    );
+    let inner: Arc<dyn Space> = if outside {
+        inner
+    } else {
+        Arc::new(Narrow::new([G1], inner))
+    };
+    let level: Arc<dyn Space> = Arc::new(Mount::new(
+        "urn:m:",
+        Arc::new(Level::new(iri("urn:example:level:m"), inner)),
+    ));
+    let root: Arc<dyn Space> = if outside {
+        Arc::new(Narrow::new([G1], level))
+    } else {
+        level
+    };
+    Kernel::with_meta_renderer(root, Arc::new(Dbg))
+        .with_grants(&Capability::root(), [("urn:m:", [G1, G2])])
+}
+
+fn ask(kernel: &Kernel, target: &str, verb: &str, caller: &Capability) -> String {
+    let request = source(target).with_arg("verb", ArgRef::Inline(verb.as_bytes().to_vec()));
+    String::from_utf8(block_on(kernel.issue(request, caller)).unwrap().bytes).unwrap()
+}
+
+/// Point 1, dispatch: a `Narrow` outside a `Level` and one inside it narrow the host grant
+/// of an endpoint asked directly and of a sibling asked by an endpoint in the level, whose
+/// request is found in the level's own space.
+#[test]
+fn a_grant_is_narrowed_in_a_level_asked_directly_and_by_a_sibling() {
+    let caller = Capability::scoped([G1, A]);
+    for outside in [true, false] {
+        let kernel = level_kernel(outside);
+        assert_eq!(
+            get(&kernel, "urn:m:who", &caller).unwrap(),
+            format!("cap {G1} | grant {G1}"),
+            "directly, narrow outside the level: {outside}"
+        );
+        assert_eq!(
+            ask(&kernel, "urn:m:ask", "source", &caller),
+            format!("cap {G1} | grant {G1}"),
+            "by a sibling, narrow outside the level: {outside}"
+        );
+    }
+}
+
+/// Point 1, `Meta`: the delegation a `Meta` states is the narrowed grant, asked directly
+/// and by a sibling, with the `Narrow` outside and inside the level.
+#[test]
+fn metas_delegation_is_narrowed_in_a_level_asked_directly_and_by_a_sibling() {
+    let caller = Capability::scoped([G1, A]);
+    for outside in [true, false] {
+        let kernel = level_kernel(outside);
+        let direct = String::from_utf8(
+            block_on(kernel.issue(Request::new(Verb::Meta, iri("urn:m:who")), &caller))
+                .unwrap()
+                .bytes,
+        )
+        .unwrap();
+        let sibling = ask(&kernel, "urn:m:ask", "meta", &caller);
+        for (how, meta) in [("directly", direct), ("by a sibling", sibling)] {
+            assert!(meta.contains("delegations: [Delegation"), "{how}: {meta}");
+            assert!(meta.contains(G1), "{how}, outside {outside}: {meta}");
+            assert!(!meta.contains(G2), "{how}, outside {outside}: {meta}");
+        }
+    }
+}
+
+/// Point 1 and 3, the leaf key: an answer a sibling computed under the narrowed grant is
+/// kept under that grant, so the same instance reached by the same name with the grant as
+/// configured (here through a host corridor with no `Narrow`) is not served it.
+#[test]
+fn the_leaf_key_carries_the_narrowed_grant_in_a_level() {
+    for outside in [true, false] {
+        let who: Arc<dyn Endpoint> = Arc::new(who_grant());
+        let inner: Arc<dyn Space> = Arc::new(
+            EndpointSpace::new()
+                .bind_arc(Exact::new("urn:m:who"), Arc::clone(&who))
+                .bind(Exact::new("urn:m:ask"), asker("urn:m:who")),
+        );
+        let inner: Arc<dyn Space> = if outside {
+            inner
+        } else {
+            Arc::new(Narrow::new([G1], inner))
+        };
+        let level: Arc<dyn Space> = Arc::new(Mount::new(
+            "urn:m:",
+            Arc::new(Level::new(iri("urn:example:level:m"), inner)),
+        ));
+        let root: Arc<dyn Space> = if outside {
+            Arc::new(Narrow::new([G1], level))
+        } else {
+            level
+        };
+        let kernel = Kernel::new(root)
+            .with_grants(&Capability::root(), [("urn:m:", [G1, G2])])
+            .with_leaf_key(true);
+        // The caller holds exactly what the narrowing keeps: only the grant differs.
+        let caller = Capability::scoped([G1]);
+        // Two chains (the root's, then one with an empty corridor), so the sibling's second
+        // run is not served the first's chain key but stored under the leaf key.
+        let corridor =
+            Scope::empty().with_named(iri("urn:example:ctx:empty"), Arc::new(EndpointSpace::new()));
+        for scope in [Scope::empty(), corridor] {
+            let request = source("urn:m:ask").with_arg("verb", ArgRef::Inline(b"source".to_vec()));
+            let answer = block_on(kernel.issue_in(request, &caller, scope)).unwrap();
+            assert_eq!(
+                String::from_utf8(answer.bytes).unwrap(),
+                format!("cap {G1} | grant {G1}"),
+                "outside {outside}"
+            );
+        }
+        assert_eq!(kernel.cache_counts().leaf_stores, 1, "outside {outside}");
+        let plain = Scope::empty().with_named(
+            iri("urn:example:ctx:plain"),
+            Arc::new(EndpointSpace::new().bind_arc(Exact::new("urn:m:who"), Arc::clone(&who))),
+        );
+        let answer = block_on(kernel.issue_in(source("urn:m:who"), &caller, plain)).unwrap();
+        assert_eq!(
+            String::from_utf8(answer.bytes).unwrap(),
+            format!("cap {G1} | grant {G1} {G2}"),
+            "outside {outside}"
+        );
+    }
+}
+
+/// Point 3, the leaf key without a level: the same instance at the same name, once under
+/// a `Narrow` (in a host corridor) and once at the root without one.
+#[test]
+fn the_leaf_key_keeps_a_narrowed_grant_apart_from_the_configured_one() {
+    let who: Arc<dyn Endpoint> = Arc::new(who_grant());
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind_arc(Exact::new("urn:g:who"), Arc::clone(&who)),
+    ))
+    .with_grants(&Capability::root(), [("urn:g:", [G1, G2])])
+    .with_leaf_key(true);
+    let caller = Capability::scoped([G1]);
+    // Two chains, so the second is not served the first's chain key: the first sighting
+    // takes the chain's key, the second stores under the leaf key.
+    let narrowed = |name: &str| {
+        Scope::empty().with_named(
+            iri(name),
+            Arc::new(Narrow::new(
+                [G1],
+                Arc::new(EndpointSpace::new().bind_arc(Exact::new("urn:g:who"), Arc::clone(&who))),
+            )),
+        )
+    };
+    for name in ["urn:example:ctx:one", "urn:example:ctx:two"] {
+        let answer =
+            block_on(kernel.issue_in(source("urn:g:who"), &caller, narrowed(name))).unwrap();
+        assert_eq!(
+            String::from_utf8(answer.bytes).unwrap(),
+            format!("cap {G1} | grant {G1}")
+        );
+    }
+    assert_eq!(
+        kernel.cache_counts().leaf_stores,
+        1,
+        "kept under the leaf key"
+    );
+    assert_eq!(
+        get(&kernel, "urn:g:who", &caller).unwrap(),
+        format!("cap {G1} | grant {G1} {G2}")
+    );
+}
+
+/// Point 3, `Meta`'s delegation without a level: a narrowed door states the narrowed grant.
+#[test]
+fn metas_delegation_states_the_narrowed_grant() {
+    let kernel = Kernel::with_meta_renderer(
+        Arc::new(Narrow::new([G1], space("urn:g:who", who_grant()))),
+        Arc::new(Dbg),
+    )
+    .with_grants(&Capability::root(), [("urn:g:", [G1, G2])]);
+    let meta = String::from_utf8(
+        block_on(kernel.issue(
+            Request::new(Verb::Meta, iri("urn:g:who")),
+            &Capability::root(),
+        ))
+        .unwrap()
+        .bytes,
+    )
+    .unwrap();
+    assert!(meta.contains("delegations: [Delegation"), "{meta}");
+    assert!(meta.contains(G1) && !meta.contains(G2), "{meta}");
+}
+
+/// Point 3, `forward_target`: a view's `Meta` projects its target only as far as the
+/// target's own `Meta` would show itself, judged under the target's narrowing.
+#[test]
+fn a_views_meta_does_not_project_a_target_its_narrowing_hides() {
+    let kernel = |narrow: &'static [&'static str]| {
+        let hidden = FnEndpoint::new("hidden", |_| Ok(text("ran".into()))).with_description(
+            Description::new("hidden")
+                .summary("The hidden door.")
+                .verb(Verb::Source)
+                .requires(A)
+                .existence_sensitive(),
+        );
+        let views = Alias::new(
+            Arc::new(AliasTable::new().exact_at_root("urn:v:hidden", "urn:n:hidden")),
+            Arc::new(EndpointSpace::new()),
+        );
+        Kernel::with_meta_renderer(
+            Arc::new(Fallback::new(vec![
+                Arc::new(views),
+                Arc::new(Narrow::new(
+                    narrow.iter().copied(),
+                    space("urn:n:hidden", hidden),
+                )),
+            ])),
+            Arc::new(Dbg),
+        )
+    };
+    let caller = Capability::scoped([A, B]);
+    let meta = |kernel: &Kernel| {
+        String::from_utf8(
+            block_on(kernel.issue(Request::new(Verb::Meta, iri("urn:v:hidden")), &caller))
+                .unwrap()
+                .bytes,
+        )
+        .unwrap()
+    };
+    let shown = meta(&kernel(&[A]));
+    assert!(shown.contains("The hidden door."), "{shown}");
+    let hidden = meta(&kernel(&[B]));
+    assert!(!hidden.contains("The hidden door."), "{hidden}");
+    assert!(hidden.contains("resolves to nothing here"), "{hidden}");
+}
+
+/// `urn:kernel:validate` with `action=`, answered or refused.
+fn validate_action(kernel: &Kernel, action: &str, caller: &Capability) -> Result<String> {
+    let request = source("urn:kernel:validate")
+        .with_arg("action", ArgRef::Inline(action.as_bytes().to_vec()));
+    block_on(kernel.issue(request, caller)).map(|r| String::from_utf8(r.bytes).unwrap())
+}
+
+/// Two doors carrying the same id and contract, `urn:n:door` first, each narrowed to its
+/// own list.
+fn two_doors(first: &'static [&'static str], second: &'static [&'static str]) -> Kernel {
+    Kernel::new(Arc::new(Fallback::new(vec![
+        Arc::new(Narrow::new(
+            first.iter().copied(),
+            space("urn:n:door", door_requiring_a()),
+        )),
+        Arc::new(Narrow::new(
+            second.iter().copied(),
+            space("urn:o:door", door_requiring_a()),
+        )),
+    ])))
+}
+
+fn contract_of_door() -> String {
+    door_requiring_a().describe().action_specs()[0].contract_iri("door")
+}
+
+/// Point 2 and 3: `validate action=` judges a door by the capability its narrowing leaves,
+/// in all three spellings.
+#[test]
+fn validate_action_judges_a_door_under_its_narrowing() {
+    let caller = Capability::scoped([A, B]);
+    for (narrow, lacking) in [(&[B][..], true), (&[A][..], false)] {
+        let kernel = Kernel::new(Arc::new(Narrow::new(
+            narrow.iter().copied(),
+            space("urn:n:door", door_requiring_a()),
+        )));
+        for action in [
+            "urn:ikigai:match:source:urn:n:door".to_string(),
+            contract_of_door(),
+            "urn:ikigai:endpoint:door:action:source".to_string(),
+        ] {
+            let answer = validate_action(&kernel, &action, &caller).unwrap();
+            assert_eq!(
+                answer.contains(&format!("does not grant `{A}`")),
+                lacking,
+                "{action} under {narrow:?}: {answer}"
+            );
+        }
+    }
+}
+
+/// Point 2: doors that share a contract or an id but narrow differently are refused as
+/// ambiguous, naming both match IRIs, in either order; narrowing alike changes nothing.
+#[test]
+fn validate_action_refuses_doors_that_narrow_differently_as_ambiguous() {
+    let caller = Capability::scoped([A, B]);
+    for (first, second) in [(&[A][..], &[B][..]), (&[B][..], &[A][..])] {
+        let kernel = two_doors(first, second);
+        for action in [
+            contract_of_door(),
+            "urn:ikigai:endpoint:door:action:source".to_string(),
+        ] {
+            let err = validate_action(&kernel, &action, &caller).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("is ambiguous"), "{message}");
+            assert!(message.contains("run under different scopes"), "{message}");
+            assert!(
+                message.contains("urn:ikigai:match:source:urn:n:door")
+                    && message.contains("urn:ikigai:match:source:urn:o:door"),
+                "{message}"
+            );
+        }
+        // A match IRI names one door: it is judged alone.
+        let one = validate_action(&kernel, "urn:ikigai:match:source:urn:n:door", &caller).unwrap();
+        assert_eq!(one.contains("does not grant"), first == [B], "{one}");
+    }
+    let kernel = two_doors(&[A], &[A, C]);
+    for action in [
+        contract_of_door(),
+        "urn:ikigai:endpoint:door:action:source".to_string(),
+    ] {
+        let answer = validate_action(&kernel, &action, &caller).unwrap();
+        assert!(!answer.contains("does not grant"), "{action}: {answer}");
+    }
+}
+
+/// Point 5: a principal on the list is not granted, to a root caller or a scoped one; the
+/// caller's own principal stays.
+#[test]
+fn a_principal_on_the_list_is_never_granted() {
+    const BOB: &str = "urn:cap:principal:urn:example:person:bob";
+    let narrow = Narrow::new([A, BOB], space("urn:n:who", who(counter())));
+    assert_eq!(
+        narrow.scopes().collect::<Vec<_>>(),
+        [A],
+        "stripped when built"
+    );
+    let kernel = Kernel::new(Arc::new(narrow));
+    assert_eq!(get(&kernel, "urn:n:who", &Capability::root()).unwrap(), A);
+    // A scoped caller that is not bob does not become bob.
+    let scoped = Capability::scoped([A, B]);
+    assert_eq!(get(&kernel, "urn:n:who", &scoped).unwrap(), A);
+    let alice = Capability::scoped([A, B]).with_principal(ALICE).unwrap();
+    assert_eq!(
+        get(&kernel, "urn:n:who", &alice).unwrap(),
+        format!("urn:cap:principal:{ALICE} {A}")
+    );
+}
+
+/// Point 6: an empty list refuses a door that requires a scope, runs one that requires
+/// none, and keeps a held exclusion.
+#[test]
+fn an_empty_list_still_runs_a_door_that_requires_nothing() {
+    let kernel = Kernel::new(Arc::new(Fallback::new(vec![
+        Arc::new(Narrow::new(
+            Vec::<String>::new(),
+            space("urn:n:who", who(counter())),
+        )),
+        Arc::new(Narrow::new(
+            Vec::<String>::new(),
+            space("urn:n:door", gated("door", A)),
+        )),
+    ])));
+    let caller = Capability::scoped([A, DENY]);
+    assert_eq!(get(&kernel, "urn:n:who", &caller).unwrap(), DENY);
+    assert!(matches!(
+        get(&kernel, "urn:n:door", &caller),
+        Err(Error::Denied(_))
+    ));
+}
+
+// 8, more ways: Confine both ways round, Rewrite, named and crossing corridors ─────────
+
+/// A confined endpoint under a `Narrow` runs narrowed, and so does what it asks in its
+/// corridor; a corridor holding a `Narrow` narrows what is found in it.
+#[test]
+fn confine_both_ways_round_runs_narrowed() {
+    let corridor = |narrowed: bool| -> Arc<dyn Space> {
+        let plain = space("urn:doc:who", who(counter()));
+        if narrowed {
+            Arc::new(Narrow::new([A], plain))
+        } else {
+            plain
+        }
+    };
+    let confined = |narrowed: bool| {
+        Confine::new(
+            iri("urn:example:confine:doc"),
+            corridor(narrowed),
+            Arc::new(AsyncFnEndpoint::new("asker", |inv| {
+                Box::pin(async move { inv.source(&iri("urn:doc:who")).await })
+            })),
+        )
+    };
+    let caller = Capability::scoped([A, B]);
+    // The `Narrow` around the confining endpoint's door.
+    let outside = Kernel::new(Arc::new(Narrow::new(
+        [A],
+        space("urn:c:ask", confined(false)),
+    )));
+    assert_eq!(get(&outside, "urn:c:ask", &caller).unwrap(), A);
+    // The `Narrow` inside the confinement's corridor.
+    let inside = Kernel::new(space("urn:c:ask", confined(true)));
+    assert_eq!(get(&inside, "urn:c:ask", &caller).unwrap(), A);
+}
+
+/// A `Rewrite` inside a `Narrow` and a `Narrow` inside a `Rewrite` both run narrowed.
+#[test]
+fn a_rewrite_either_side_of_the_narrow_runs_narrowed() {
+    let rule = |target: &Iri| {
+        target
+            .as_str()
+            .strip_prefix("urn:r:")
+            .map(|rest| iri(&format!("urn:n:{rest}")))
+    };
+    let caller = Capability::scoped([A, B]);
+    let outer = Kernel::new(Arc::new(Narrow::new(
+        [A],
+        Arc::new(Rewrite::new(space("urn:n:who", who(counter())), rule)),
+    )));
+    assert_eq!(get(&outer, "urn:r:who", &caller).unwrap(), A);
+    let inner = Kernel::new(Arc::new(Rewrite::new(
+        Arc::new(Narrow::new([A], space("urn:n:who", who(counter())))),
+        rule,
+    )));
+    assert_eq!(get(&inner, "urn:r:who", &caller).unwrap(), A);
+}
+
+/// A named corridor and a crossing corridor that hold a `Narrow` narrow what they answer,
+/// and keep it apart in the cache from the root's unnarrowed answer.
+#[test]
+fn a_named_and_a_crossing_corridor_holding_a_narrow_run_narrowed() {
+    let kernel = Kernel::new(space("urn:n:who", who(counter())));
+    let caller = Capability::scoped([A, B]);
+    let narrowed =
+        || -> Arc<dyn Space> { Arc::new(Narrow::new([A], space("urn:n:who", who(counter())))) };
+    let named = Scope::empty().with_named(iri("urn:example:ctx:named"), narrowed());
+    let crossing = Scope::empty().with_crossing(iri("urn:example:ctx:crossing"), narrowed());
+    for scope in [named, crossing] {
+        let answer = block_on(kernel.issue_in(source("urn:n:who"), &caller, scope)).unwrap();
+        assert_eq!(String::from_utf8(answer.bytes).unwrap(), A);
+    }
+    assert_eq!(
+        get(&kernel, "urn:n:who", &caller).unwrap(),
+        format!("{A} {B}")
+    );
+}
+
+/// Point 3: `validate action=` hides a door its narrowing hides, by every spelling, as the
+/// name bound nowhere; the same door narrowed to what it requires is there.
+#[test]
+fn validate_action_hides_a_door_its_narrowing_hides() {
+    let caller = Capability::scoped([A, B]);
+    let hidden = || {
+        FnEndpoint::new("hidden", |_| Ok(text("ran".into()))).with_description(
+            Description::new("hidden")
+                .verb(Verb::Source)
+                .requires(A)
+                .existence_sensitive(),
+        )
+    };
+    let contract = hidden().describe().action_specs()[0].contract_iri("hidden");
+    for (narrow, there) in [(&[B][..], false), (&[A][..], true)] {
+        let kernel = Kernel::new(Arc::new(Narrow::new(
+            narrow.iter().copied(),
+            space("urn:n:hidden", hidden()),
+        )));
+        for action in [
+            "urn:ikigai:match:source:urn:n:hidden".to_string(),
+            contract.clone(),
+            "urn:ikigai:endpoint:hidden:action:source".to_string(),
+        ] {
+            let answer = validate_action(&kernel, &action, &caller);
+            assert_eq!(
+                answer.is_ok(),
+                there,
+                "{action} under {narrow:?}: {answer:?}"
+            );
+        }
+    }
 }

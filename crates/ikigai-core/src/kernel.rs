@@ -3708,26 +3708,28 @@ impl Kernel {
             return Ok((description, verb, narrowed));
         }
         if let Some((id, verb, digest)) = crate::contract::parse_contract_iri(action) {
-            return self
+            let doors: Vec<(String, Description)> = self
                 .descriptions_for_id(&id)
                 .into_iter()
                 .filter(|(pattern, description)| shown(description, verb, pattern))
-                .find(|(_, description)| {
+                .filter(|(_, description)| {
                     description
                         .action_specs()
                         .iter()
                         .any(|spec| spec.verb == verb && spec.contract_id(&id) == digest)
                 })
-                .map(|(pattern, description)| {
-                    let narrowed = self.narrowed_at(&pattern, capability);
-                    (description, verb, narrowed)
-                })
-                .ok_or_else(|| {
-                    Error::Endpoint(format!(
-                        "validate: no bound endpoint carries `{}`",
-                        crate::contract::contract_iri_of(&id, verb, &digest)
-                    ))
-                });
+                .collect();
+            let Some((pattern, first)) = doors.first() else {
+                return Err(Error::Endpoint(format!(
+                    "validate: no bound endpoint carries `{}`",
+                    crate::contract::contract_iri_of(&id, verb, &digest)
+                )));
+            };
+            let narrowed = self.narrowed_at(pattern, capability);
+            self.narrowed_alike(action, verb, &doors, narrowed.as_ref(), capability, || {
+                "doors that carry this contract".to_string()
+            })?;
+            return Ok((first.clone(), verb, narrowed));
         }
         let rest = action.strip_prefix("urn:ikigai:endpoint:").ok_or_else(|| {
             Error::Endpoint(format!(
@@ -3766,7 +3768,44 @@ impl Kernel {
             )));
         }
         let narrowed = self.narrowed_at(&doors[0].0, capability);
+        self.narrowed_alike(action, verb, &doors, narrowed.as_ref(), capability, || {
+            format!("doors with id `{id}`")
+        })?;
         Ok((first.clone(), verb, narrowed))
+    }
+
+    /// Refuse `action` as ambiguous when the `doors` it names run under different
+    /// capabilities (ledger #5674): dispatch judges each under the narrowing it is found
+    /// under, so judging the first would answer for a door the caller may not reach, or
+    /// refuse one it may. `first` is the first door's narrowed capability. Free when no
+    /// `Narrow` is on any door's path, and silent when every door narrows alike.
+    fn narrowed_alike(
+        &self,
+        action: &str,
+        verb: Verb,
+        doors: &[(String, Description)],
+        first: Option<&Capability>,
+        capability: &Capability,
+        which: impl FnOnce() -> String,
+    ) -> Result<()> {
+        let first = first.unwrap_or(capability);
+        let differs = doors.iter().skip(1).any(|(pattern, _)| {
+            let narrowed = self.narrowed_at(pattern, capability);
+            narrowed.as_ref().unwrap_or(capability) != first
+        });
+        if !differs {
+            return Ok(());
+        }
+        let names: Vec<String> = doors
+            .iter()
+            .map(|(pattern, _)| crate::contract::match_iri(verb, pattern))
+            .collect();
+        Err(Error::Endpoint(format!(
+            "validate: `{action}` is ambiguous: {} run under different scopes; name one by \
+             its match IRI: {}",
+            which(),
+            names.join(", ")
+        )))
     }
 
     /// `capability` narrowed by every [`Narrow`](crate::Narrow) the door at `pattern` is

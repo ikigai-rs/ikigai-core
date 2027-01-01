@@ -494,7 +494,7 @@ ik:Confine a rdfs:Class ;
 ik:Narrow a rdfs:Class ;
     rdfs:subClassOf ik:Space ;
     rdfs:label "Narrow" ;
-    rdfs:comment "A narrowing: every endpoint found in the ik:space it encloses runs with the caller's capability narrowed to the scopes its ik:narrowsTo names, the caller's principal and exclusions kept. The narrowing happens inside the one request, before the declared-capability floor, so the floor refuses a scope the space was not given; the endpoint's sub-requests run under the narrowed capability too, and nested narrowings allow only the scopes every one of them names. A scope the caller does not hold is never granted by one. With no ik:narrowsTo, nothing under it runs with any scope." .
+    rdfs:comment "A narrowing: every endpoint found in the ik:space it encloses runs with the caller's capability narrowed to the scopes its ik:narrowsTo names, the caller's principal and exclusions kept. The narrowing happens inside the one request, before the declared-capability floor, so the floor refuses a scope the space was not given; the endpoint's sub-requests run under the narrowed capability too, and nested narrowings allow only the scopes every one of them names. A scope the caller does not hold is never granted by one, nor is a principal other than the caller's. With no ik:narrowsTo, an endpoint under it runs with the caller's principal and exclusions only: a door that requires a scope is refused, one that requires none still runs, and a held exclusion still satisfies a family floor." .
 
 ik:narrowsTo a rdf:Property ;
     rdfs:domain ik:Narrow ;
