@@ -58,8 +58,8 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
 - **Coalescing** (ledger #5124, only on a kernel built `with_coalescing(true)`): the
   `urn:kernel:cache` text face adds three label-and-value lines, `coalesced served  N`,
   `released  cut N, budget N, failure N, one-shot N, abandoned N` and `computations shared now
-  N`; a request served by the computation it joined carries the trace note `coalesced = served
-  by the computation it joined` (`COALESCED_NOTE`); and a request whose run deadline passes
+  N`; a request served after it waited carries the trace note `coalesced = served
+  after waiting for another caller's computation of it` (`COALESCED_NOTE`); and a request whose run deadline passes
   while it waits answers `timeout: the run's deadline passed while it waited for the same
   request computed by another caller`. All plain words, no color or escapes; with the switch
   off nothing here is printed.

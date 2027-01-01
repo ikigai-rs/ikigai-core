@@ -48,6 +48,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use async_trait::async_trait;
+use futures_util::TryFutureExt as _;
 
 use crate::alias::{Alias, AliasHop, AliasTable, Canonical};
 use crate::arg::ArgRef;
@@ -4721,6 +4722,12 @@ impl Kernel {
     /// computation ends (an answer, a failure, a panic, a dropped future), its waiters are
     /// woken. Counts are at `urn:kernel:cache`.
     ///
+    /// The computation runs inside the first caller's own future. If that future is kept but
+    /// not polled (held beside a `select!`, say), its waiters wait with it, to their own
+    /// deadlines and without one for as long as it is kept: drive it or drop it. An endpoint
+    /// that waits on purpose (a long poll) makes identical callers wait in turn the first
+    /// time, until the kernel has seen that its answers are not shared.
+    ///
     /// Off, nothing of this is allocated, locked or counted.
     pub fn with_coalescing(mut self, enabled: bool) -> Self {
         self.cache.set_coalescing(enabled);
@@ -6483,6 +6490,7 @@ impl Kernel {
     #[allow(clippy::too_many_arguments)] // the facts of the resolution the description is for
     fn meta_answering<'a>(
         &'a self,
+        key: &'a CacheKey,
         endpoint: &'a Arc<dyn Endpoint>,
         delegated: Option<Arc<crate::grant::Grant>>,
         request: &'a Request,
@@ -6500,7 +6508,7 @@ impl Kernel {
         clean: &'a mut bool,
         why: &'a mut Uncached,
     ) -> MetaAnswering<'a> {
-        Box::pin(async move {
+        let answering = async move {
             // Selection-driven Meta: the renderer emits the endpoint's description in its
             // *canonical* serializations (Turtle, and JSON/text where the renderer supports
             // them). Any other requested type is produced by transrepting the canonical
@@ -6574,7 +6582,11 @@ impl Kernel {
                 rendered = rendered.depends_on(name.as_str());
             }
             Ok(rendered.with_expiry(expiry))
-        })
+        }
+        // A failure like any other (§3.5 of the coalescing design): its waiters are released
+        // together. Here and not at the await, which is in the frame the nesting stacks.
+        .inspect_err(move |_| self.cache.settle(key, crate::coalesce::Ended::Failure));
+        Box::pin(answering)
     }
 
     /// A `urn:kernel:*` operation's answer, served or computed: the kernel-operation arm of
@@ -7090,6 +7102,7 @@ impl Kernel {
         self.note_resend_unsafe(&run, &resolved.endpoint, &request);
         let representation = if request.verb == Verb::Meta {
             self.meta_answering(
+                &key,
                 &resolved.endpoint,
                 // The grant an invocation here would run under (ledger #4163), by the very
                 // rule dispatch uses below, so the description states what a `Source`
@@ -7229,7 +7242,7 @@ impl Kernel {
             let (representation, notes, wrote_nothing) = self.invoked(
                 representation,
                 &invocation,
-                &request,
+                (&request, &key),
                 incoming.as_ref(),
                 &mut why,
                 &trace,
@@ -8234,7 +8247,7 @@ impl Kernel {
         &self,
         representation: Representation<Body>,
         invocation: &Invocation<'_>,
-        request: &Request,
+        (request, key): (&Request, &CacheKey),
         incoming: Option<&Provenance>,
         why: &mut Uncached,
         trace: &Option<TraceScope>,
@@ -8248,6 +8261,9 @@ impl Kernel {
         ),
     ) -> Result<(Representation<Body>, Vec<(String, String)>, bool)> {
         if representation.is_revalidated() {
+            if request.verb.is_cacheable() {
+                self.cache.settle(key, crate::coalesce::Ended::Failure);
+            }
             return Err(self.unoffered(request, invocation.wrote_nothing()));
         }
         let nothing_written = invocation.wrote_nothing();
@@ -8418,8 +8434,11 @@ impl Kernel {
             incoming,
         );
         let cached_until = depended.failure_until;
-        self.cache
-            .settle(&key, crate::coalesce::Ended::failed(cached_until.is_some()));
+        // A write is never shared, so its failure says nothing about a key a read can have.
+        if cacheable_verb {
+            self.cache
+                .settle(&key, crate::coalesce::Ended::failed(cached_until.is_some()));
+        }
         // Facts the endpoint noted before it failed, and why the failure was not cached.
         let mut trace_notes = Vec::new();
         let live_clock = cacheable_verb && invocation.read_live_clock();

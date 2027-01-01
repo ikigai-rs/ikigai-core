@@ -5,7 +5,7 @@
 //! registers it in a flight) rather than for time to pass. Every wait has a limit, so a lost
 //! wake fails the test instead of stalling it.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -134,6 +134,17 @@ fn until(kernel: &Kernel, what: &str, done: impl Fn(&ikigai_core::CacheCounts) -
     }
 }
 
+/// Wait until `count` computations have started. A caller that missed has not reached its
+/// endpoint yet, so a test that holds "the first run" waits for this, not for the miss,
+/// before it lets a caller that will not join compute.
+fn until_started(runs: &AtomicUsize, count: usize) {
+    let started = Instant::now();
+    while runs.load(Ordering::SeqCst) < count {
+        assert!(started.elapsed() < LIMIT, "never: {count} computations");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn misses(c: &ikigai_core::CacheCounts) -> u64 {
     c.miss_never + c.miss_cut + c.miss_expired + c.miss_evicted + c.miss_unusable
 }
@@ -196,7 +207,7 @@ fn concurrent_misses_compute_once_and_all_are_served() {
 fn different_capability_fingerprints_never_share() {
     let w = world(|run| run == 0, Arc::new(ok));
     let held = spawn(&w.kernel, source("urn:test:e"), cap("urn:cap:test:a"));
-    until(&w.kernel, "the first caller missed", |c| misses(c) == 1);
+    until_started(&w.runs, 1);
     let other = spawn(&w.kernel, source("urn:test:e"), cap("urn:cap:test:b"));
     let other = answer(&other).expect("the second capability answered while the first is held");
     assert!(body(&other).contains("urn:cap:test:b"), "{}", body(&other));
@@ -237,7 +248,7 @@ fn different_scope_and_argument_fingerprints_never_share() {
         cap("urn:cap:test:a"),
         scope("urn:ctx:test:one"),
     );
-    until(&w.kernel, "the first caller missed", |c| misses(c) == 1);
+    until_started(&w.runs, 1);
     let other = spawn_in(
         &w.kernel,
         source("urn:test:e"),
@@ -254,7 +265,7 @@ fn different_scope_and_argument_fingerprints_never_share() {
         source("urn:test:e").with_arg("n", ikigai_core::ArgRef::Inline(value.to_vec()))
     };
     let held = spawn(&w.kernel, with(b"1"), cap("urn:cap:test:a"));
-    until(&w.kernel, "the first caller missed", |c| misses(c) == 1);
+    until_started(&w.runs, 1);
     let other = spawn(&w.kernel, with(b"2"), cap("urn:cap:test:a"));
     answer(&other).expect("the second argument set answered while the first is held");
     w.gate.open();
@@ -267,10 +278,11 @@ fn different_scope_and_argument_fingerprints_never_share() {
 /// before the cut or after it, and each recomputes and sees the new state. (The note's
 /// "a waiter that joined before the cut is served" needs validity intervals, B2; under
 /// B1's cheap case any cut since the leader's snapshot releases.) The writer's own read
-/// after its write is one such waiter.
+/// after its write is one such waiter. Of the two, the slower may find the other's new answer
+/// already stored when it looks again, and is then served that.
 #[test]
 fn a_waiter_that_arrived_after_a_cut_is_released() {
-    let w = world(|run| run == 0 || run == 3, Arc::new(ok));
+    let w = world(|_| true, Arc::new(ok));
     let leader = spawn(&w.kernel, source("urn:test:e"), cap("urn:cap:test:a"));
     until(&w.kernel, "the leader missed", |c| misses(c) == 1);
     let before = spawn(&w.kernel, source("urn:test:e"), cap("urn:cap:test:a"));
@@ -286,9 +298,10 @@ fn a_waiter_that_arrived_after_a_cut_is_released() {
     assert!(body(&answer(&before).unwrap()).contains(" v1 "));
     assert!(body(&answer(&after).unwrap()).contains(" v1 "));
     let c = w.kernel.cache_counts();
-    assert_eq!(c.coalesced_served, 0);
-    assert_eq!(c.released_cut, 2);
-    assert_eq!(w.runs.load(Ordering::SeqCst), 3);
+    assert!(c.released_cut >= 1);
+    assert_eq!(c.released_cut + c.coalesced_served, 2);
+    assert_eq!(w.runs.load(Ordering::SeqCst) as u64, 1 + c.released_cut);
+    let served = c.coalesced_served;
     // With no cut, a waiter is served.
     w.gate.close();
     w.kernel.cut(THREAD);
@@ -303,7 +316,7 @@ fn a_waiter_that_arrived_after_a_cut_is_released() {
         body(&answer(&waiter).unwrap())
     );
     assert_eq!(w.runs.load(Ordering::SeqCst), runs + 1);
-    assert_eq!(w.kernel.cache_counts().coalesced_served, 1);
+    assert_eq!(w.kernel.cache_counts().coalesced_served, served + 1);
 }
 
 /// T5. Dropping the leader's future hands the key to a waiter, which completes; and a
@@ -462,13 +475,16 @@ fn stress_child() {
     let runs = Arc::new(AtomicUsize::new(0));
     let version = Arc::new(AtomicUsize::new(0));
     let fail = Arc::new(Mutex::new(Rng(seed ^ 0x9e37_79b9)));
+    let failures = Arc::new(AtomicBool::new(true));
     let mut space = EndpointSpace::new();
     for k in 0..4 {
         let (runs, version, fail) = (runs.clone(), version.clone(), fail.clone());
+        let failures = failures.clone();
         space = space.bind(
             Exact::new(format!("urn:test:k{k}")),
             AsyncFnEndpoint::new("k", move |inv| {
                 let (runs, version, fail) = (runs.clone(), version.clone(), fail.clone());
+                let failures = failures.clone();
                 let holder = format!("{:?}", inv.capability);
                 Box::pin(async move {
                     runs.fetch_add(1, Ordering::SeqCst);
@@ -479,7 +495,7 @@ fn stress_child() {
                         (rng.below(2_000), rng.below(100) < 2)
                     };
                     thread::sleep(Duration::from_micros(pause));
-                    if failing {
+                    if failing && failures.load(Ordering::SeqCst) {
                         return Err(Error::Unavailable("a failure with no expiry".into()));
                     }
                     Ok(text(&format!("{holder}|{seen}")).cacheable())
@@ -593,7 +609,12 @@ fn stress_child() {
         invoked <= asked,
         "{invoked} invocations for {asked} callers"
     );
-    // With no writes, concurrent cold misses on one key compute far fewer times than asked.
+    // With no writes and no failures, concurrent cold misses on one key compute far fewer
+    // times than asked. The key is stored once first: a failure during the load may have
+    // left it marked as one not to wait for.
+    failures.store(false, Ordering::SeqCst);
+    kernel.cut(THREAD);
+    block_on(kernel.issue(source("urn:test:k3"), &caps[1])).expect("the key stores again");
     kernel.cut(THREAD);
     let before = runs.load(Ordering::SeqCst);
     let quiet: Vec<_> = (0..READERS)
@@ -601,7 +622,7 @@ fn stress_child() {
             let kernel = kernel.clone();
             let capability = caps[1].clone();
             thread::spawn(move || {
-                while block_on(kernel.issue(source("urn:test:k3"), &capability)).is_err() {}
+                block_on(kernel.issue(source("urn:test:k3"), &capability)).unwrap();
             })
         })
         .collect();
@@ -738,7 +759,7 @@ fn a_waiters_deadline_binds_and_a_short_leader_is_not_joined() {
     };
     // A leader with a long deadline, held; a waiter with a short one times out on its own.
     let leader = issue(Some(run_until(60_000)));
-    until(&kernel, "the leader missed", |c| misses(c) == 1);
+    until_started(&runs, 1);
     let waiter = issue(Some(run_until(50)));
     let timed_out = answer(&waiter);
     assert!(matches!(timed_out, Err(Error::Timeout(_))), "{timed_out:?}");
@@ -793,7 +814,7 @@ fn a_one_shot_answer_is_not_shared_and_the_hint_skips_the_wait() {
     // The hint: a second caller does not wait on a held computation of the key.
     gate.close();
     let held = spawn(&kernel, source("urn:test:e"), cap("urn:cap:test:a"));
-    until(&kernel, "the held caller missed", |c| misses(c) == 4);
+    until_started(&runs, 3);
     let next = spawn(&kernel, source("urn:test:e"), cap("urn:cap:test:a"));
     assert_eq!(body(&answer(&next).unwrap()), "run 3");
     gate.open();
@@ -920,4 +941,87 @@ fn a_one_shot_body_is_not_shared() {
     assert_eq!(body(&answer(&waiter).unwrap()), "stream 1");
     let c = kernel.cache_counts();
     assert_eq!((c.released_one_shot, c.coalesced_served), (1, 0));
+}
+
+/// T6 for a `Meta`: a description that cannot be rendered is a failure like any other, so its
+/// waiters are released together and not handed the key one after another.
+#[test]
+fn a_failed_meta_releases_every_waiter_at_once() {
+    struct Broken(Arc<AtomicUsize>, Arc<Gate>);
+    impl ikigai_core::MetaRenderer for Broken {
+        fn render(&self, _: &ikigai_core::Description, _: &ReprType) -> Result<Representation> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.1.pass();
+            }
+            Err(Error::Unavailable("no renderer today".into()))
+        }
+    }
+    const N: usize = 5;
+    let (renders, gate) = (Arc::new(AtomicUsize::new(0)), Arc::new(Gate::default()));
+    let endpoint = AsyncFnEndpoint::new("e", |_| Box::pin(async { Ok(text("e").cacheable()) }));
+    let space = EndpointSpace::new().bind(Exact::new("urn:test:e"), endpoint);
+    let kernel = Arc::new(
+        Kernel::with_meta_renderer(
+            Arc::new(Threaded::new(Arc::new(space), THREAD)),
+            Arc::new(Broken(renders.clone(), gate.clone())),
+        )
+        .with_coalescing(true),
+    );
+    let meta = || Request::new(Verb::Meta, iri("urn:test:e"));
+    let callers: Vec<_> = (0..N)
+        .map(|_| spawn(&kernel, meta(), cap("urn:cap:test:a")))
+        .collect();
+    until(&kernel, "every caller missed", |c| misses(c) >= N as u64);
+    gate.open();
+    assert!(callers.iter().all(|rx| answer(rx).is_err()));
+    let c = kernel.cache_counts();
+    assert_eq!(
+        (c.released_failure, c.released_abandoned),
+        (N as u64 - 1, 0)
+    );
+}
+
+/// A write is never shared, so a failed one says nothing about a read's key: more of them than
+/// the hint remembers leave a key that is known not to be shareable known.
+#[test]
+fn failed_writes_do_not_push_reads_out_of_the_hint() {
+    let (runs, gate) = (Arc::new(AtomicUsize::new(0)), Arc::new(Gate::default()));
+    let endpoint = {
+        let (runs, gate) = (runs.clone(), gate.clone());
+        AsyncFnEndpoint::new("e", move |inv| {
+            let run = match inv.request.verb {
+                Verb::Source => runs.fetch_add(1, Ordering::SeqCst),
+                _ => usize::MAX,
+            };
+            if run == 1 {
+                gate.pass();
+            }
+            // A write fails; a read is not marked cacheable, so there is nothing to share.
+            Box::pin(async move {
+                if run == usize::MAX {
+                    return Err(Error::Unavailable("read-only today".into()));
+                }
+                Ok(text(&format!("run {run}")))
+            })
+        })
+    };
+    let space = EndpointSpace::new().bind(Exact::new("urn:test:e"), endpoint);
+    let kernel = Arc::new(
+        Kernel::new(Arc::new(Threaded::new(Arc::new(space), THREAD))).with_coalescing(true),
+    );
+    let capability = cap("urn:cap:test:a");
+    block_on(kernel.issue(source("urn:test:e"), &capability)).unwrap();
+    for n in 0..4_100 {
+        let write = Request::new(Verb::Sink, iri("urn:test:e")).with_arg(
+            "content",
+            ikigai_core::ArgRef::Inline(format!("{n}").into_bytes()),
+        );
+        block_on(kernel.issue(write, &capability)).unwrap_err();
+    }
+    let held = spawn(&kernel, source("urn:test:e"), cap("urn:cap:test:a"));
+    until_started(&runs, 2);
+    let next = spawn(&kernel, source("urn:test:e"), cap("urn:cap:test:a"));
+    assert_eq!(body(&answer(&next).unwrap()), "run 2");
+    gate.open();
+    assert_eq!(body(&answer(&held).unwrap()), "run 1");
 }

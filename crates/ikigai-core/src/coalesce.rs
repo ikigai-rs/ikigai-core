@@ -31,13 +31,13 @@ use std::task::{Context, Poll, Waker};
 use crate::cache::{CacheCounts, CacheKey, ReprCache};
 use crate::repr::Time;
 
-/// The [`TraceEvent::notes`](crate::TraceEvent::notes) key on the event of a request served
-/// what the computation it joined stored (ledger #5124), paired with
-/// [`COALESCED_NOTE_TEXT`]. The event is a hit, as a cache hit's is.
+/// The [`TraceEvent::notes`](crate::TraceEvent::notes) key on the event of a request
+/// served from the cache after it waited on another caller's computation of the same answer
+/// (ledger #5124), paired with [`COALESCED_NOTE_TEXT`]. The event is a hit, as a cache hit's is.
 pub const COALESCED_NOTE: &str = "coalesced";
 
 /// The value of [`COALESCED_NOTE`].
-pub const COALESCED_NOTE_TEXT: &str = "served by the computation it joined";
+pub const COALESCED_NOTE_TEXT: &str = "served after waiting for another caller's computation of it";
 
 /// The `Timeout` of a waiter whose deadline passed first. Out of line, like [`note`].
 #[inline(never)]
