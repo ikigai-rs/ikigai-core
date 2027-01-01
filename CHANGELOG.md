@@ -18,7 +18,10 @@
   caller does not hold is never added, and a principal scope on the list is dropped when the
   `Narrow` is built, so a root caller takes on no principal; nested `Narrow`s allow only the
   scopes all of them name. A sibling that an endpoint inside a `Level` asks for is narrowed by
-  every `Narrow` around the level, as the asking endpoint is. What the endpoint
+  every `Narrow` around the level, as the asking endpoint is, and the narrowing a level was
+  found under is part of the key of the scope an endpoint inside it runs in, so one level
+  mounted at two doors narrowed differently never shares a sibling's cached answer between
+  them (the chain's trace text does not name the narrowing). What the endpoint
   asks for runs under the narrowed capability, also for a name outside the `Narrow`, and a host
   grant it acts under (`issue_granted`) is narrowed too. Answers are cached under the narrowed
   capability, so two callers share one only when they narrow to the same scopes, and

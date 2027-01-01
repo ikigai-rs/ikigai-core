@@ -1123,3 +1123,236 @@ fn validate_action_hides_a_door_its_narrowing_hides() {
         }
     }
 }
+
+// Third round ────────────────────────────────────────────────────────────────────────
+
+const G3: &str = "urn:cap:grant:three";
+
+/// One `Level` instance behind two doors: `urn:a:` under `Narrow(a_list)` (or bare when
+/// `None`) and `urn:b:` under `Narrow(b_list)` (or bare). In the level, `urn:a:ask` and
+/// `urn:b:ask` both ask the sibling `urn:m:who`, which is found in the level's own space
+/// and acts under a host grant of G1, G2 and G3, given at the bare door `urn:m:` onto the
+/// same level.
+fn two_doors_one_level(
+    a_list: Option<&'static [&'static str]>,
+    b_list: Option<&'static [&'static str]>,
+    leaf_key: bool,
+) -> Kernel {
+    let level: Arc<dyn Space> = Arc::new(Level::new(
+        iri("urn:example:level:shared"),
+        Arc::new(
+            EndpointSpace::new()
+                .bind(Exact::new("urn:m:who"), who_grant())
+                .bind(Exact::new("urn:a:ask"), asker("urn:m:who"))
+                .bind(Exact::new("urn:b:ask"), asker("urn:m:who")),
+        ),
+    ));
+    let door = |prefix: &str, list: Option<&'static [&'static str]>| -> Arc<dyn Space> {
+        let inner: Arc<dyn Space> = match list {
+            Some(list) => Arc::new(Narrow::new(list.iter().copied(), Arc::clone(&level))),
+            None => Arc::clone(&level),
+        };
+        Arc::new(Mount::new(prefix, inner))
+    };
+    let root: Arc<dyn Space> = Arc::new(Fallback::new(vec![
+        door("urn:a:", a_list),
+        door("urn:b:", b_list),
+        // The door the grant is enumerated under: the sibling's instance, at its name.
+        door("urn:m:", None),
+    ]));
+    Kernel::with_meta_renderer(root, Arc::new(Dbg))
+        .with_grants(&Capability::root(), [("urn:m:", [G1, G2, G3])])
+        .with_leaf_key(leaf_key)
+}
+
+/// What the sibling `urn:m:who` says when `urn:<door>:ask` asks it: for `source`, the
+/// grant it acted under; for `meta`, the scopes of its stated delegation.
+fn sibling_grant(kernel: &Kernel, door: &str, verb: &str, caller: &Capability) -> String {
+    let answer = ask(kernel, &format!("urn:{door}:ask"), verb, caller);
+    if verb == "source" {
+        return answer;
+    }
+    assert!(answer.contains("delegations: [Delegation"), "{answer}");
+    [G1, G2, G3]
+        .into_iter()
+        .filter(|g| answer.contains(g))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Point 1: the narrowing a level was found under is part of its scope's identity. One
+/// level at two doors with different lists, and one level narrowed at one door and bare at
+/// the other: the caller's capability comes out the same (it holds only G1), the sibling's
+/// answer may be cached, and each door still gets the grant its own narrowing leaves, in
+/// both orders, for dispatch and `Meta`'s delegations, with the leaf key on and off.
+#[test]
+fn a_level_at_two_doors_narrowed_differently_keeps_apart_cached_answers() {
+    const ONE: &[&str] = &[G1];
+    const TWO: &[&str] = &[G1, G2];
+    let caller = Capability::scoped([G1]);
+    type Case = (
+        Option<&'static [&'static str]>,
+        Option<&'static [&'static str]>,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let cases: [Case; 2] = [
+        (Some(ONE), Some(TWO), &[G1], &[G1, G2]),
+        (Some(ONE), None, &[G1], &[G1, G2, G3]),
+    ];
+    for (a_list, b_list, a_grant, b_grant) in cases {
+        for leaf_key in [false, true] {
+            for verb in ["source", "meta"] {
+                for order in [["a", "b"], ["b", "a"]] {
+                    let kernel = two_doors_one_level(a_list, b_list, leaf_key);
+                    for door in order {
+                        let grant = if door == "a" { a_grant } else { b_grant };
+                        let expected = if verb == "source" {
+                            let mut sorted = grant.to_vec();
+                            sorted.sort_unstable();
+                            format!("cap {G1} | grant {}", sorted.join(" "))
+                        } else {
+                            grant.join(" ")
+                        };
+                        assert_eq!(
+                            sibling_grant(&kernel, door, verb, &caller),
+                            expected,
+                            "door {door}, order {order:?}, {verb}, leaf key {leaf_key}, \
+                             lists {a_list:?} / {b_list:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Point 2, three steps: `Narrow([G1])` around a `Level` holding `front` and a second
+/// `Level` that holds `mid` and `board`. `front` asks `mid`, found in the outer level's
+/// space; `mid` asks `board`, found in the inner level's own space; `board` acts under a
+/// host grant of G1 and G2. The inner level lies inside the `Narrow` too, though the hit
+/// that found it (`mid`) was found in the outer level's space and never passed the
+/// `Narrow` itself: `board` acts under G1 alone.
+#[test]
+fn three_steps_through_two_levels_stay_narrowed() {
+    let inner: Arc<dyn Space> = Arc::new(Level::new(
+        iri("urn:example:level:inner"),
+        Arc::new(
+            EndpointSpace::new()
+                .bind(Exact::new("urn:t:mid"), asker("urn:t:board"))
+                .bind(Exact::new("urn:t:board"), who_grant()),
+        ),
+    ));
+    let outer: Arc<dyn Space> = Arc::new(Level::new(
+        iri("urn:example:level:outer"),
+        Arc::new(Fallback::new(vec![
+            space("urn:t:front", asker("urn:t:mid")),
+            inner,
+        ])),
+    ));
+    let root: Arc<dyn Space> = Arc::new(Mount::new("urn:t:", Arc::new(Narrow::new([G1], outer))));
+    for leaf_key in [false, true] {
+        let kernel = Kernel::new(Arc::clone(&root))
+            .with_grants(&Capability::root(), [("urn:t:board", [G1, G2])])
+            .with_leaf_key(leaf_key);
+        for caller in [Capability::root(), Capability::scoped([G1, G2])] {
+            assert_eq!(
+                get(&kernel, "urn:t:front", &caller).unwrap(),
+                format!("cap {G1} | grant {G1}"),
+                "leaf key {leaf_key}, caller {}",
+                line(&caller)
+            );
+        }
+    }
+}
+
+/// Point 4: a swapped space holding a `Level`, under a `Narrow`, with a host grant that is
+/// really given. A grant is never given to a door reached through a `Swappable` (its hits
+/// are wrapped per resolution, so the grant table finds no one instance there), so the
+/// grant is given at a bare door `urn:m:` onto the same level, where `urn:m:who` acts under
+/// G1 and G2. Through the swap and the `Narrow` at `urn:s:`, `urn:s:ask` asks its sibling
+/// `urn:m:who`, found in the level's own space as the very instance the grant was given to:
+/// it acts under G1 alone, before and after a swap that puts the same level back, and the
+/// bare door's answer stays whole.
+#[test]
+fn a_swapped_level_with_a_given_grant_stays_narrowed() {
+    let level: Arc<dyn Space> = Arc::new(Level::new(
+        iri("urn:example:level:swapped"),
+        Arc::new(
+            EndpointSpace::new()
+                .bind(Exact::new("urn:m:who"), who_grant())
+                .bind(Exact::new("urn:s:ask"), asker("urn:m:who")),
+        ),
+    ));
+    let swap = Arc::new(Swappable::new("levels").with_initial(Arc::clone(&level)));
+    let kernel = Kernel::new(Arc::new(Fallback::new(vec![
+        Arc::new(Mount::new(
+            "urn:s:",
+            Arc::new(Narrow::new([G1], swap.clone())),
+        )),
+        Arc::new(Mount::new("urn:m:", Arc::clone(&level))),
+    ])))
+    .with_grants(&Capability::root(), [("urn:m:", [G1, G2])]);
+    let caller = Capability::scoped([G1, A]);
+    for when in ["before the swap", "after the same level is swapped back in"] {
+        assert_eq!(
+            ask(&kernel, "urn:s:ask", "source", &caller),
+            format!("cap {G1} | grant {G1}"),
+            "{when}"
+        );
+        assert_eq!(
+            get(&kernel, "urn:m:who", &caller).unwrap(),
+            format!("cap {G1} {A} | grant {G1} {G2}"),
+            "{when}"
+        );
+        swap.swap(&kernel, Arc::clone(&level));
+    }
+}
+
+/// Point 4: a listener in the same arrangement. The sibling's answer, computed under the
+/// narrowed capability and the narrowed grant, is kept under the narrowed capability, so a
+/// listener with that capability hears its cut and one with the caller's whole grant does
+/// not.
+#[test]
+fn a_listener_hears_a_siblings_narrowed_answer_in_a_level() {
+    let thread = "urn:example:thread:level";
+    let who = FnEndpoint::new("who", move |inv| {
+        Ok(text(format!(
+            "cap {} | grant {}",
+            line(inv.capability),
+            inv.grant().map(line).unwrap_or_default()
+        ))
+        .cacheable()
+        .depends_on(thread))
+    });
+    let kernel = Kernel::new(Arc::new(Mount::new(
+        "urn:m:",
+        Arc::new(Narrow::new(
+            [G1, CAP_LISTEN],
+            Arc::new(Level::new(
+                iri("urn:example:level:heard"),
+                Arc::new(
+                    EndpointSpace::new()
+                        .bind(Exact::new("urn:m:who"), who)
+                        .bind(Exact::new("urn:m:ask"), asker("urn:m:who")),
+                ),
+            )),
+        )),
+    )))
+    .with_grants(&Capability::root(), [("urn:m:", [G1, G2])]);
+    let caller = Capability::scoped([G1, A, CAP_LISTEN]);
+    let narrowed = caller.attenuate([G1, CAP_LISTEN]);
+    let whole = kernel
+        .listen(ListenSpec::new().exact(thread), &caller)
+        .unwrap();
+    let heard = kernel
+        .listen(ListenSpec::new().exact(thread), &narrowed)
+        .unwrap();
+    assert_eq!(
+        ask(&kernel, "urn:m:ask", "source", &caller),
+        format!("cap {G1} {CAP_LISTEN} | grant {G1}")
+    );
+    kernel.cut(thread);
+    assert_eq!(heard.drain().events.len(), 1);
+    assert!(whole.drain().events.is_empty());
+}

@@ -183,6 +183,24 @@ impl Narrowing {
         }
     }
 
+    /// Whether it holds no list: the hit was found under no [`Narrow`].
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Feed the lists' contents, in order, each with its length and the count of lists
+    /// first, so two different sets of lists never feed alike (ledger #5674, third round):
+    /// part of the identity of a scope whose level was found under them.
+    pub(crate) fn feed(&self, hasher: &mut blake3::Hasher) {
+        crate::hashing::feed_u64(hasher, self.0.len() as u64);
+        for list in &self.0 {
+            crate::hashing::feed_u64(hasher, list.len() as u64);
+            for scope in list.iter() {
+                crate::hashing::feed_str(hasher, scope);
+            }
+        }
+    }
+
     /// Whether the two hold the same lists, by identity, in the same order.
     pub(crate) fn same_as(&self, other: &Narrowing) -> bool {
         self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| Arc::ptr_eq(a, b))
