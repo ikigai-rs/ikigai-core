@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use ikigai_core::{Error, FailureClass, Iri, Verb};
+use ikigai_core::{Error, FailureClass, Iri, LoopMount, Verb};
 use oxrdf::{Term, Triple};
 
 const IK: &str = "https://ikigai-rs.dev/ns#";
@@ -50,6 +50,14 @@ fn text(graph: &[Triple], predicate: &str) -> String {
     match object(graph, predicate) {
         Some(Term::Literal(literal)) => literal.value().to_string(),
         other => panic!("ik:{predicate}: {other:?}"),
+    }
+}
+
+fn looped() -> Error {
+    Error::Looped {
+        target: Iri::parse("urn:shared:x").unwrap(),
+        hosts: 2,
+        through: Some(LoopMount::new("urn:shared:", "b.sock")),
     }
 }
 
@@ -170,6 +178,7 @@ fn every_kind_has_a_turtle_face_with_only_its_own_numbers() {
             depth: 65,
             target: Iri::parse("urn:x:self").unwrap(),
         },
+        looped(),
         Error::RetryAfter {
             delay: Some(Duration::from_micros(1_200)),
             detail: "held off".into(),
@@ -203,6 +212,11 @@ fn every_kind_has_a_turtle_face_with_only_its_own_numbers() {
             count(&graph, "retryAfterMillis"),
             error.retry_after_millis()
         );
+        let hosts = match &error {
+            Error::Looped { hosts, .. } => Some(u64::from(*hosts)),
+            _ => None,
+        };
+        assert_eq!(count(&graph, "hostsPassed"), hosts, "{error}");
         // And its JSON face reads back to the same error, at millisecond precision.
         let back = Error::from_json(&error.to_json()).unwrap();
         assert_eq!(back.to_string(), error.to_string(), "{error}");
@@ -218,6 +232,7 @@ fn the_turtle_face_uses_only_vocabulary_terms() {
         .collect();
     let faces = [
         gave_up(),
+        looped(),
         Error::RetryAfter {
             delay: Some(Duration::from_secs(1)),
             detail: String::new(),

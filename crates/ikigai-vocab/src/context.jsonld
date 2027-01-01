@@ -400,6 +400,10 @@
       "@id": "ik:honoredWithin",
       "@type": "xsd:duration"
     },
+    "hostsPassed": {
+      "@id": "ik:hostsPassed",
+      "@type": "xsd:nonNegativeInteger"
+    },
     "id": "ik:id",
     "inForce": "ik:inForce",
     "inReplyTo": {

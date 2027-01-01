@@ -1,5 +1,5 @@
 {
-  "about": "Inputs for failure_class_vectors.json (crates/ikigai-vocab/tests/failure_class_vectors.rs). Each `error` names a variant by its kind word and gives its payload: `iri`, `name`, `detail`, `message`, `depth` and `target`, `verb` (as ikigai_core::Verb serializes, omitted for none), `delay_us` (microseconds, omitted for none), `attempts` and `elapsed_us` (microseconds).",
+  "about": "Inputs for failure_class_vectors.json (crates/ikigai-vocab/tests/failure_class_vectors.rs). Each `error` names a variant by its kind word and gives its payload: `iri`, `name`, `detail`, `message`, `depth` and `target`, `hosts` and `through` (an object of `prefix` and `origin`, omitted for none), `verb` (as ikigai_core::Verb serializes, omitted for none), `delay_us` (microseconds, omitted for none), `attempts` and `elapsed_us` (microseconds).",
   "cases": [
     {
       "name": "unresolved",
@@ -82,6 +82,26 @@
         "kind": "depth-exceeded",
         "depth": 65,
         "target": "urn:x:self"
+      }
+    },
+    {
+      "name": "looped/through-a-mount-the-caller-may-list",
+      "error": {
+        "kind": "looped",
+        "target": "urn:shared:x",
+        "hosts": 2,
+        "through": {
+          "prefix": "urn:shared:",
+          "origin": "b.sock"
+        }
+      }
+    },
+    {
+      "name": "looped/no-mount-named",
+      "error": {
+        "kind": "looped",
+        "target": "urn:shared:x",
+        "hosts": 1
       }
     },
     {

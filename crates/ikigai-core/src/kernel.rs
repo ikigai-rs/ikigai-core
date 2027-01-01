@@ -5275,7 +5275,8 @@ impl Kernel {
         let stated = stated?;
         // A denial has no thread to cut; a miss already hangs one; a depth refusal is
         // never cached (B.7): it is answered for the depth it was refused at, and a
-        // shallower request would not be refused.
+        // shallower request would not be refused. A loop refusal is never cached either
+        // (ledger #5606): stored, it would outlive the fix to the mount that sent it round.
         //
         // ★ AND NEITHER IS A REFUSAL THE RUN CONTEXT DECIDED (ledger #3869). Depth and the
         // run context (the memory and retry pools, the deadline, the time left) are
@@ -5293,6 +5294,7 @@ impl Kernel {
                 | Error::NotFound(_)
                 | Error::Unresolved(_)
                 | Error::DepthExceeded { .. }
+                | Error::Looped { .. }
                 | Error::Timeout(_)
                 | Error::GaveUp { .. }
         ) {
@@ -8920,6 +8922,20 @@ impl Kernel {
     ) -> Result<Answer> {
         let mut ctx = ctx;
         ctx.run = ctx.run.with_request_limit(self.max_requests);
+        // A run that arrives from an issuer at a depth (`IssueContext::with_depth`, ledger
+        // #5606) runs one deeper, so the nesting budget holds across hosts. There is no
+        // depth past `u32::MAX`: refused there, never wrapped to 0.
+        if let Some(issuer) = ctx.run.take_arrival() {
+            match issuer.checked_add(1) {
+                Some(depth) => ctx.depth = depth,
+                None => {
+                    return Err(Error::DepthExceeded {
+                        depth: u32::MAX,
+                        target: request.target.clone(),
+                    })
+                }
+            }
+        }
         let Some(retries) = self.cut_retries else {
             return self.issue_answer(request, capability, ctx).await;
         };

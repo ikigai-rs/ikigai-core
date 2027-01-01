@@ -433,6 +433,12 @@ ik:retryAfterMillis a rdf:Property ;
     rdfs:label "retryAfterMillis" ;
     rdfs:comment "On a retry-after failure that states a delay: how long to wait before re-issuing, in whole milliseconds rounded up, the form the wire carries (ikigai_core::Error::retry_after_millis). Absent when the error says not now without a time." .
 
+ik:hostsPassed a rdf:Property ;
+    rdfs:domain ik:Failure ;
+    rdfs:range xsd:nonNegativeInteger ;
+    rdfs:label "hostsPassed" ;
+    rdfs:comment "On a looped failure: how many hosts the request had passed when it came back to one it had already passed, the count of tags on its path (ikigai_core::Error::Looped, ledger #5606)." .
+
 # ---- topology (urn:kernel:topology — the arrangement as a resource) ----------
 # The resolution arrangement is itself a resource (the formalism's §8.2: doors,
 # corridors and the rules of resolution are resources among resources).

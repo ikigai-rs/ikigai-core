@@ -1472,8 +1472,10 @@ impl<'a> Invocation<'a> {
         self
     }
 
-    /// How deeply this invocation is nested: 0 for a request the host issued, and
-    /// one more for each sub-request between that and this one. Every sub-request
+    /// How deeply this invocation is nested: 0 for a request the host issued (or `n + 1`
+    /// for one issued under [`IssueContext::with_depth(n)`](crate::IssueContext::with_depth),
+    /// a call another host forwarded), and one more for each sub-request between that and
+    /// this one. Every sub-request
     /// this invocation issues — through [`issue`](Self::issue), [`source`](Self::source),
     /// the attenuated forms, [`fan_out`](Self::fan_out) across a spawn, or a
     /// [`scope_sync`](Self::scope_sync) bridge — runs at `depth() + 1`, and the
@@ -1655,6 +1657,13 @@ impl<'a> Invocation<'a> {
         Ok(Some(std::time::Duration::from_millis(
             deadline.as_millis().saturating_sub(now.as_millis()),
         )))
+    }
+
+    /// The host's path value for this run, as `T` ([`IssueContext::with_path`](crate::IssueContext::with_path),
+    /// ledger #5606): the value the request was issued with, inherited unchanged by
+    /// every sub-request. `None` when the run carries none, or one of another type.
+    pub fn path<T: std::any::Any>(&self) -> Option<&T> {
+        self.run.path::<T>()
     }
 
     /// The run's whole context, for an endpoint that forwards a request to another kernel
@@ -2313,7 +2322,7 @@ impl<'a> Invocation<'a> {
                 self.span,
                 trace,
                 self.scope.clone(),
-                self.depth + 1,
+                self.depth.saturating_add(1),
                 self.issuing_run(self.run.clone()),
             )
             .await;
@@ -2322,7 +2331,7 @@ impl<'a> Invocation<'a> {
         // fallback, and that fallback must hang from something — from the name it
         // asked for AND from what the failure itself read (`carried`).
         self.recorded
-            .record(&requested, &result, carried, self.depth + 1);
+            .record(&requested, &result, carried, self.depth.saturating_add(1));
         result
     }
 
@@ -2359,12 +2368,12 @@ impl<'a> Invocation<'a> {
                 self.span,
                 self.trace.clone(),
                 self.scope.clone(),
-                self.depth + 1,
+                self.depth.saturating_add(1),
                 self.issuing_run(run),
             )
             .await;
         self.recorded
-            .record(&requested, &result, carried, self.depth + 1);
+            .record(&requested, &result, carried, self.depth.saturating_add(1));
         result
     }
 
@@ -2854,7 +2863,7 @@ impl<'a> Invocation<'a> {
                 let scope = self.scope.clone();
                 // …and the nesting depth: a spawned branch is one deeper than
                 // this invocation, exactly as a sequential `issue` would be.
-                let depth = self.depth + 1;
+                let depth = self.depth.saturating_add(1);
                 // …and the run: one pool and one deadline across the spawn, carrying
                 // this invocation's grant as the issuer's (ledger #4856).
                 let run = self.issuing_run(self.run.clone());
@@ -2878,7 +2887,7 @@ impl<'a> Invocation<'a> {
                 .take()
                 .expect("spawned fan-out task completed");
             self.recorded
-                .record(requested, &result, carried, self.depth + 1);
+                .record(requested, &result, carried, self.depth.saturating_add(1));
             results.push(result);
         }
         results
@@ -3078,6 +3087,8 @@ impl<'a> Invocation<'a> {
     ///   already hangs its caller from a thread named after it, and a depth refusal
     ///   must never reach a shallower request. Neither is a write's failure: only a
     ///   cacheable verb's.
+    /// - [`Looped`](Error::Looped) is never cached (ledger #5606): a stored loop refusal
+    ///   would outlive the fix to the mount that sent the request round.
     /// - [`Timeout`](Error::Timeout) and [`GaveUp`](Error::GaveUp) are never cached.
     ///   [`OverBudget`](Error::OverBudget) requires [`failure_is_own_bound`](Self::failure_is_own_bound)
     ///   and no intervening run limit (ledger #3869). Depth and the run context (the memory and retry

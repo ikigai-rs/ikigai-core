@@ -4,6 +4,23 @@
 
 ### Added
 
+- **A request started at a depth, the path it carries, and an error for a loop** (ledger #5606,
+  build item 4 of the mount-crossing design). `IssueContext::with_depth(n)` starts a run as a
+  sub-request of an issuer at depth `n`, what a server reads from a forwarded call: the request
+  runs at `n + 1` and `Invocation::depth` reads that back, so the kernel's nesting budget holds
+  across hosts. Past the budget it is refused with `DepthExceeded` before anything resolves, and
+  never stored; at `u32::MAX` it is refused with `depth: u32::MAX`, never wrapped, and an
+  invocation's sub-request depth saturates instead of overflowing.
+  `IssueContext::with_path(value)` carries a host's opaque path value, which the kernel never
+  reads and every sub-request inherits unchanged; `IssueContext::path::<T>()` and
+  `Invocation::path::<T>()` read it back. New `Error::Looped { target, hosts, through }` with
+  `LoopMount`: class `Permanent`, kind word `looped`, never stored by the failure store even
+  under a stated failure expiry, and its display is the design's sentence word for word
+  (`loop: the request for urn:shared:x came back to a host it had already passed, 2 hosts
+  later. …`). Its JSON face carries `target`, `hosts` and `through` (`prefix`, `origin`); its
+  Turtle face adds the count `ik:hostsPassed` (new in the vocabulary). The shared failure
+  vectors gain two `looped` rows, wire tag 15 and HTTP status 508. A host that sets neither
+  seam runs exactly as before (`tests/mount_path.rs`).
 - `Invocation::failure_is_own_bound` lets an endpoint cache an `OverBudget` refusal
   for its own repeatable count or size limit when it also states a failure expiry
   (ledger #5677). Run limits and elapsed time do not qualify.
