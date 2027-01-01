@@ -4700,9 +4700,30 @@ impl Kernel {
     pub fn with_cache_policy(mut self, policy: Arc<dyn CachePolicy>) -> Self {
         let (on, shadow) = (self.cone_validity, self.cache.cone_shadowing());
         let overlap_counting = self.cache.overlap_counting();
+        let coalescing = self.cache.coalescing();
         self.cache = ReprCache::new(policy);
         self.cache.set_cone_validity(on, shadow);
         self.cache.set_overlap_counting(overlap_counting);
+        self.cache.set_coalescing(coalescing);
+        self
+    }
+
+    /// Share one computation between concurrent misses on one chain key (off by default;
+    /// ledger #5124, `docs/design/cut-in-flight-and-coalescing.md` §3).
+    ///
+    /// A miss on a cacheable request (no leaf plan, no piped upstream, no revalidation
+    /// offer) whose key another request is already computing waits for that computation,
+    /// then looks the key up once more. It is served only what the cache would serve it
+    /// then, so a waiter never shares an answer cut in flight, a one-shot body, an `Always`
+    /// answer or a failure with no stated expiry, and the key holds the capability and
+    /// scope fingerprints, so callers with different authority never share. A miss joins
+    /// only a computation whose deadline is none or at or after its own. However the
+    /// computation ends (an answer, a failure, a panic, a dropped future), its waiters are
+    /// woken. Counts are at `urn:kernel:cache`.
+    ///
+    /// Off, nothing of this is allocated, locked or counted.
+    pub fn with_coalescing(mut self, enabled: bool) -> Self {
+        self.cache.set_coalescing(enabled);
         self
     }
 
@@ -5017,6 +5038,8 @@ impl Kernel {
                 stored
             })
         };
+        // A waiter served what the computation it joined stored (ledger #5124).
+        let coalesced = miss.was_woken().then(crate::coalesce::note);
         if self.cache.has_failures() {
             if let Some(cached) = self.cache.get_failure(key, started, incoming, admit) {
                 if let Some(recording) = trace {
@@ -5028,6 +5051,7 @@ impl Kernel {
                         ),
                     ];
                     notes.extend(hit.provenance());
+                    notes.extend(coalesced);
                     self.trace_record(
                         recording,
                         request,
@@ -5153,6 +5177,7 @@ impl Kernel {
         });
         if let Some(recording) = trace {
             let mut notes = hit.provenance();
+            notes.extend(coalesced);
             if let (Some((_, plan)), true) = (leaf, leaf_hit) {
                 notes.push((LEAF_NOTE.to_string(), plan.identity.label()));
                 if !varies.is_empty() {
@@ -6871,7 +6896,7 @@ impl Kernel {
             mut run,
             mut failed,
             buffer,
-            served_hit,
+            mut served_hit,
             attempt,
             taken,
             alias,
@@ -6993,11 +7018,14 @@ impl Kernel {
         // which turns an answer of "still valid until T" into the stored body. A cut entry
         // is never offered. Keep the active miss guard in this frame through computation,
         // without holding the lookup lock across an await.
-        let mut miss = Miss::default();
+        let mut miss = Miss::until(run.not_after(), depth);
         // ★ A CACHED FAILURE IS SERVED LIKE AN ENTRY (ledger #2657): an error the
         // endpoint answered with a stated expiry, until that expiry or a cut of a thread
         // it hung from (`served_from_cache`).
-        if cacheable_verb {
+        // ★ A MISS THAT JOINED A LEADER WAITS, THEN LOOKS ONCE MORE (ledger #5124,
+        // `crate::coalesce`): served what the leader stored, or released to compute.
+        let mut looking = cacheable_verb;
+        while looking {
             if let Some(served) = self.cached_answer(
                 (&key, leaf_key.as_ref().zip(leaf.as_deref())),
                 &request,
@@ -7009,9 +7037,23 @@ impl Kernel {
                 incoming.as_ref(),
                 &mut miss,
                 failed.as_deref_mut(),
-                served_hit,
+                served_hit.as_deref_mut(),
             ) {
+                if miss.was_woken() {
+                    self.cache.note_coalesced_served();
+                }
                 return served;
+            }
+            // Boxed and built out of line, so a kernel that never waits adds one pointer
+            // to the frame the nesting stacks (ledger #4672).
+            let Some(waiting) = self.joined(&miss) else {
+                looking = false;
+                continue;
+            };
+            match waiting.await {
+                Some(ended) => miss.woken(ended),
+                // A waiter's own deadline binds (§3.3), as its own computation's would.
+                None => return Err(crate::coalesce::waited_past()),
             }
         }
         // An offer of a stale entry under the chain's key is revalidated the ordinary way
@@ -8064,6 +8106,15 @@ impl Kernel {
         Some(served)
     }
 
+    /// The wait of a miss that joined a computation of its key (ledger #5124), bounded by the
+    /// run's deadline on the kernel's timer: `None` when it joined none.
+    #[inline(never)]
+    fn joined(&self, miss: &Miss<'_>) -> Option<crate::BoxFuture<Option<crate::coalesce::Ended>>> {
+        let wait = miss.wait()?;
+        let sleep = crate::coalesce::sleep_until(self.timer(), self.now_stamp(), miss.deadline);
+        Some(Box::pin(crate::coalesce::within(wait, sleep)))
+    }
+
     /// A `Source` whose own action says it is unsafe to resend makes the run unsafe to retry
     /// (ledger #4724). Out of line, so its `describe()` temporaries stay out of the frame of
     /// the resolution path (ledger #4672).
@@ -8367,6 +8418,8 @@ impl Kernel {
             incoming,
         );
         let cached_until = depended.failure_until;
+        self.cache
+            .settle(&key, crate::coalesce::Ended::failed(cached_until.is_some()));
         // Facts the endpoint noted before it failed, and why the failure was not cached.
         let mut trace_notes = Vec::new();
         let live_clock = cacheable_verb && invocation.read_live_clock();
@@ -8623,6 +8676,8 @@ impl Kernel {
                     Err(declined) => why.declined = Some(declined),
                 }
             }
+            self.cache
+                .settle(&key, crate::coalesce::Ended::of(tally.stored, &why));
             if !why.is_empty() {
                 why.attempts = attempt;
                 tally.reasons = why.kinds();
@@ -9301,6 +9356,20 @@ impl Kernel {
                         p.whole_keys,
                         p.prefix_keys,
                         p.untracked
+                    ));
+                }
+                // Coalescing (ledger #5124): printed only with the switch on.
+                if self.cache.coalescing() {
+                    body.push_str(&format!(
+                        "  coalesced served  {}\n  released  cut {}, budget {}, failure {}, \
+                         one-shot {}, abandoned {}\n  computations shared now  {}\n",
+                        c.coalesced_served,
+                        c.released_cut,
+                        c.released_budget,
+                        c.released_failure,
+                        c.released_one_shot,
+                        c.released_abandoned,
+                        self.cache.flights_open()
                     ));
                 }
                 if overlap_counting {

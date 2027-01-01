@@ -4,6 +4,22 @@
 
 ### Added
 
+- **`Kernel::with_coalescing(true)`: concurrent misses on one chain key share one computation**
+  (ledger #5124, build item B1 of `docs/design/cut-in-flight-and-coalescing.md`). Off by default,
+  and off it allocates, locks and counts nothing new. On, a miss on a cacheable request with no
+  leaf plan, no piped upstream and no revalidation offer joins the computation of its key (request,
+  capability fingerprint, scope fingerprint) already in progress, waits for it to end, and looks
+  the key up once more: it is served only what that computation stored, so an answer cut in
+  flight, a one-shot body, an `Always` answer and a failure with no stated expiry are never
+  shared, and callers with different authority never wait on one another. A waiter that is not
+  served computes alone, so an unshared failure releases every waiter at once. A miss joins only a
+  computation whose deadline is none or at or after its own, and only one at its own nesting
+  depth or deeper, so no chain of waits can close into a cycle. Every way a computation ends (an
+  answer, a failure, a panic, a dropped future) wakes its waiters; after a panic or a dropped
+  future, the first waiter to look again computes for the rest. New `CacheCounts` fields
+  `coalesced_served`, `released_cut`, `released_budget`, `released_failure`, `released_one_shot`
+  and `released_abandoned`, and, with the switch on, `coalesced served`, `released` and
+  `computations shared now` lines at `urn:kernel:cache`.
 - `Invocation::failure_is_own_bound` lets an endpoint cache an `OverBudget` refusal
   for its own repeatable count or size limit when it also states a failure expiry
   (ledger #5677). Run limits and elapsed time do not qualify.
