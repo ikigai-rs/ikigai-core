@@ -166,6 +166,13 @@
 
 ### Fixed
 
+- **View descriptions follow at most eight forwards** (ledger #5555). On a chain of
+  nine views, `Meta` now reports the last forwarder's own contract, as
+  `urn:kernel:catalog` and `Kernel::describe` do. The summary explains the limit or
+  possible cycle. A view whose template target misses the test name keeps its row,
+  explains why the target contract could not be read and leaves the walk incomplete.
+  Hidden targets still read as missing to the caller. No persisted data changes.
+
 - **Cache probes recognize reads shared by scope set** (ledger #5492). `is_cached` and
   `is_cached_in` now choose the same partition as serving, including the floor for the
   arguments given. A served name's probe still resolves and invokes nothing and does not

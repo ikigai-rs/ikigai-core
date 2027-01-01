@@ -3574,29 +3574,7 @@ impl Kernel {
     /// ));
     /// ```
     pub fn describe_outcome(&self, iri: &Iri) -> crate::DescribeOutcome {
-        self.describe_outcome_within(iri, crate::forward::MAX_FORWARDS)
-    }
-
-    /// [`describe_outcome`](Self::describe_outcome), following at most `left` forwards: a
-    /// view onto a door whose contract could not be obtained cannot say what it takes
-    /// either, as its `Meta` cannot. A view onto an absent target keeps its own contract.
-    fn describe_outcome_within(&self, iri: &Iri, left: usize) -> crate::DescribeOutcome {
-        // Through the shared probe, so a limited name is absent here as it is
-        // unresolved on the issue path: describing a hole would reveal it.
-        let Some(resolved) = crate::select::probe(&self.described(), iri.clone()) else {
-            return crate::DescribeOutcome::Absent(
-                crate::Absence::Unbound,
-                crate::Persistence::UntilRebind,
-            );
-        };
-        if let (Some(forward), Some(left)) = (resolved.endpoint.forwards(), left.checked_sub(1)) {
-            if let unresolved @ crate::DescribeOutcome::Unresolved(_) =
-                self.describe_outcome_within(&forward.target, left)
-            {
-                return unresolved;
-            }
-        }
-        resolved.endpoint.describe_outcome()
+        crate::select::describe_iri(&self.described(), iri)
     }
 
     /// Every action this kernel's bindings declare a [`Sharing`](crate::Sharing) level on
@@ -10398,21 +10376,35 @@ impl Kernel {
         let Some(forward) = endpoint.forwards() else {
             return Ok(own);
         };
-        let target = self.forward_target(
-            &forward.target,
+        self.project_meta(
+            &forward,
+            own,
             scope,
             capability,
             crate::forward::MAX_FORWARDS,
-        )?;
-        Ok(crate::forward::project(&forward, own, target.as_ref()))
+        )
     }
 
-    /// What a forward's `target` is described as from `scope`: its own description, or a
-    /// forwarder's projection; `None` for a name that resolves to nothing, to ⊥, or to an
-    /// endpoint whose existence is hidden from `capability` (a view must not tell a caller
-    /// what the target's own `Meta` would not), to an endpoint that says it is absent, and
-    /// past `left` forwards. The classified error when the target's contract could not be
-    /// obtained (ledger #5554): a view onto it cannot say what it takes either.
+    /// Count each forward before looking up its target. A hidden target and an absent
+    /// one must give the same answer, even through a chain of views.
+    fn project_meta(
+        &self,
+        forward: &crate::Forward,
+        own: Description,
+        scope: &Scope,
+        capability: &Capability,
+        remaining: usize,
+    ) -> Result<Description> {
+        use crate::forward::{after_forward, project, NoTarget};
+        let left = match after_forward(remaining) {
+            Ok(left) => left,
+            Err(reason) => return Ok(project(forward, own, Err(reason))),
+        };
+        let target = self.forward_target(&forward.target, scope, capability, left)?;
+        Ok(project(forward, own, target.ok_or(NoTarget::Missing)))
+    }
+
+    /// Resolve an already counted forward. Keep peer failures distinct from absence.
     fn forward_target(
         &self,
         target: &Iri,
@@ -10451,13 +10443,8 @@ impl Kernel {
                 // A forward found in a level forwards from that level (ledger #3867), as
                 // its own invocation would.
                 let inner_scope = scope.descend(resolved.levels().clone());
-                let inner = match left.checked_sub(1) {
-                    Some(left) => {
-                        self.forward_target(&forward.target, &inner_scope, capability, left)?
-                    }
-                    None => None,
-                };
-                Ok(Some(crate::forward::project(&forward, own, inner.as_ref())))
+                self.project_meta(&forward, own, &inner_scope, capability, left)
+                    .map(Some)
             }
         }
     }
