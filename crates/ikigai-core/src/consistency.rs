@@ -139,6 +139,9 @@ impl Monotone {
 
 /// Which authority decides a [`Coordination`] point. None of them implies coordination
 /// across independent authorities. Serialized as its hyphenated word.
+///
+/// A reader refuses a word it does not know, and the whole contract with it. Release a new
+/// authority here before any action declares it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -232,8 +235,8 @@ pub fn coordination_node(action_iri: &str, decision: &str) -> String {
 /// The Turtle that says an action's declarations (ledger #4211), in the `ik:` prefix: the
 /// predicate-object pairs for the action's own node (`ik:monotone` and `ik:coordination`,
 /// each naming a node of its own under the contract IRI, as an input node is), and one
-/// statement per declaration node (`ik:factSet`, or `ik:decision` and `ik:authority`,
-/// with `ik:part` when the promise covers a named part only). The Meta face's action node
+/// statement per declaration node (`ik:factSet`, or `ik:coordinationDecision` and `ik:coordinationAuthority`,
+/// with `ik:effectPart` when the promise covers a named part only). The Meta face's action node
 /// and the `ik:ActionMatch` rows of `urn:kernel:actions` both use it, so the two say one
 /// thing. Both empty when nothing is declared.
 ///
@@ -256,7 +259,7 @@ pub fn coordination_node(action_iri: &str, decision: &str) -> String {
 ///     nodes,
 ///     [
 ///         "<urn:c:monotone:source-event-ids> a ik:MonotoneFacts ;\n    ik:factSet \"source-event-ids\" .",
-///         "<urn:c:coordination:tuple-attempt> a ik:CoordinationPoint ;\n    ik:decision \"tuple-attempt\" ;\n    ik:authority ik:LayerHost ;\n    ik:part \"take\" .",
+///         "<urn:c:coordination:tuple-attempt> a ik:CoordinationPoint ;\n    ik:coordinationDecision \"tuple-attempt\" ;\n    ik:coordinationAuthority ik:LayerHost ;\n    ik:effectPart \"take\" .",
 ///     ]
 /// );
 /// assert_eq!(turtle("urn:c", &[], &[]), (vec![], vec![]));
@@ -268,7 +271,7 @@ pub fn turtle(
 ) -> (Vec<String>, Vec<String>) {
     let part = |part: &Option<String>| {
         part.as_deref()
-            .map(|p| format!(" ;\n    ik:part {}", crate::turtle_literal(p)))
+            .map(|p| format!(" ;\n    ik:effectPart {}", crate::turtle_literal(p)))
             .unwrap_or_default()
     };
     let (mut pairs, mut nodes) = (Vec::new(), Vec::new());
@@ -285,7 +288,7 @@ pub fn turtle(
         let node = coordination_node(action_iri, &c.decision);
         pairs.push(format!("ik:coordination <{node}>"));
         nodes.push(format!(
-            "<{node}> a ik:CoordinationPoint ;\n    ik:decision {} ;\n    ik:authority ik:{}{} .",
+            "<{node}> a ik:CoordinationPoint ;\n    ik:coordinationDecision {} ;\n    ik:coordinationAuthority ik:{}{} .",
             crate::turtle_literal(&c.decision),
             c.authority.term(),
             part(&c.part)

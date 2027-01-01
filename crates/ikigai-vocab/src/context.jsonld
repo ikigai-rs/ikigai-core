@@ -141,10 +141,6 @@
       "@id": "ik:authenticatedBy",
       "@type": "@id"
     },
-    "authority": {
-      "@id": "ik:authority",
-      "@type": "@id"
-    },
     "batchAt": {
       "@id": "ik:batchAt",
       "@type": "xsd:positiveInteger"
@@ -253,6 +249,11 @@
       "@id": "ik:coordination",
       "@type": "@id"
     },
+    "coordinationAuthority": {
+      "@id": "ik:coordinationAuthority",
+      "@type": "@id"
+    },
+    "coordinationDecision": "ik:coordinationDecision",
     "corridor": {
       "@id": "ik:corridor",
       "@type": "@id"
@@ -286,7 +287,6 @@
       "@id": "ik:cutCount",
       "@type": "xsd:nonNegativeInteger"
     },
-    "decision": "ik:decision",
     "declaration": {
       "@id": "ik:declaration",
       "@type": "@id"
@@ -314,6 +314,7 @@
       "@id": "ik:droppedItems",
       "@type": "xsd:nonNegativeInteger"
     },
+    "effectPart": "ik:effectPart",
     "elapsedMillis": {
       "@id": "ik:elapsedMillis",
       "@type": "xsd:nonNegativeInteger"
@@ -570,7 +571,6 @@
       "@type": "@id"
     },
     "params": "ik:params",
-    "part": "ik:part",
     "passcode": "ik:passcode",
     "path": "ik:path",
     "pattern": "ik:pattern",

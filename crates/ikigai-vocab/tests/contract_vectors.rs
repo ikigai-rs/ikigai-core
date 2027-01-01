@@ -777,7 +777,7 @@ fn resend_vectors_pin_the_tail_and_the_action_triples() {
 /// Ledger #4211: monotone facts and coordination. A declared action is v2 and fed LAST, as
 /// the byte `11` and its fact sets, then `12` and its decisions with their authorities;
 /// an absent declaration (or an empty array) feeds nothing, so a contract that declares
-/// neither keeps its digest. The `core/consistency` door pins the triples: one blank node
+/// neither keeps its digest. The `core/consistency` door pins the triples: one named node
 /// per declaration on the action node, and nothing on the read.
 #[test]
 fn consistency_vectors_pin_the_tail_and_the_action_triples() {
@@ -868,21 +868,21 @@ fn consistency_vectors_pin_the_tail_and_the_action_triples() {
         BTreeSet::from([Kind::Literal("source-event-ids".into())])
     );
     assert_eq!(
-        objects("decision"),
+        objects("coordinationDecision"),
         BTreeSet::from([
             Kind::Literal("claim-epoch".into()),
             Kind::Literal("tuple-attempt".into())
         ])
     );
     assert_eq!(
-        objects("authority"),
+        objects("coordinationAuthority"),
         BTreeSet::from([
             Kind::Iri(format!("{}StoreTransaction", ikigai_vocab::NS)),
             Kind::Iri(format!("{}LayerHost", ikigai_vocab::NS))
         ])
     );
     assert_eq!(
-        objects("part"),
+        objects("effectPart"),
         BTreeSet::from([Kind::Literal("take".into())])
     );
 }

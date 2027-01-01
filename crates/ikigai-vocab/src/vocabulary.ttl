@@ -361,11 +361,11 @@ ik:refusesUndeclared a rdf:Property ;
 ik:monotone a rdf:Property ;
     rdfs:range ik:MonotoneFacts ;
     rdfs:label "monotone" ;
-    rdfs:comment "On an ik:Action node (or an ik:ActionMatch in urn:kernel:actions): the action keeps a registered fact set monotone. For that fact set, every successful call keeps the facts already there, and independent calls over it commute. The value is the declaration's own node, the contract IRI followed by :monotone: and the fact set, with ik:factSet and, when the promise covers a named part of the effect only, ik:part. Written only when declared; absent, the action makes no promise. Implies neither a safe resend nor coordination. Part of the contract: a declaring action is a different content-addressed contract, and one that declares none keeps its IRI (ledger #4211)." .
+    rdfs:comment "On an ik:Action node (or an ik:ActionMatch in urn:kernel:actions): the action keeps a registered fact set monotone. For that fact set, every successful call keeps the facts already there, and independent calls over it commute. The value is the declaration's own node, the contract IRI followed by :monotone: and the fact set, with ik:factSet and, when the promise covers a named part of the effect only, ik:effectPart. Written only when declared; absent, the action makes no promise. Implies neither a safe resend nor coordination. Part of the contract: a declaring action is a different content-addressed contract, and one that declares none keeps its IRI (ledger #4211)." .
 
 ik:MonotoneFacts a rdfs:Class ;
     rdfs:label "MonotoneFacts" ;
-    rdfs:comment "The value of ik:monotone: one registered fact set (ik:factSet) an action keeps monotone, with ik:part when the promise covers a named part of the effect only (ledger #4211)." .
+    rdfs:comment "The value of ik:monotone: one registered fact set (ik:factSet) an action keeps monotone, with ik:effectPart when the promise covers a named part of the effect only (ledger #4211)." .
 
 ik:factSet a rdf:Property ;
     rdfs:range xsd:string ;
@@ -375,30 +375,30 @@ ik:factSet a rdf:Property ;
 ik:coordination a rdf:Property ;
     rdfs:range ik:CoordinationPoint ;
     rdfs:label "coordination" ;
-    rdfs:comment "On an ik:Action node (or an ik:ActionMatch in urn:kernel:actions): the action takes part in a registered decision. For that decision, outcomes and the resulting state match a legal sequential history that respects real-time precedence, decided by the named authority. The value is the declaration's own node, the contract IRI followed by :coordination: and the decision, with ik:decision, ik:authority and, when the promise covers a named part of the effect only, ik:part. Says which decision, never who holds it now. Written only when declared; absent, the action makes no promise. Implies neither a safe resend nor monotone facts. Part of the contract: a declaring action is a different content-addressed contract, and one that declares none keeps its IRI (ledger #4211)." .
+    rdfs:comment "On an ik:Action node (or an ik:ActionMatch in urn:kernel:actions): the action takes part in a registered decision. For that decision, outcomes and the resulting state match a legal sequential history that respects real-time precedence, decided by the named authority. The value is the declaration's own node, the contract IRI followed by :coordination: and the decision, with ik:coordinationDecision, ik:coordinationAuthority and, when the promise covers a named part of the effect only, ik:effectPart. Says which decision, never who holds it now. Written only when declared; absent, the action makes no promise. Implies neither a safe resend nor monotone facts. Part of the contract: a declaring action is a different content-addressed contract, and one that declares none keeps its IRI (ledger #4211)." .
 
 ik:CoordinationPoint a rdfs:Class ;
     rdfs:label "CoordinationPoint" ;
-    rdfs:comment "The value of ik:coordination: one registered decision (ik:decision) and the authority that serializes it (ik:authority), with ik:part when the promise covers a named part of the effect only (ledger #4211)." .
+    rdfs:comment "The value of ik:coordination: one registered decision (ik:coordinationDecision) and the authority that serializes it (ik:coordinationAuthority), with ik:effectPart when the promise covers a named part of the effect only (ledger #4211)." .
 
-ik:decision a rdf:Property ;
+ik:coordinationDecision a rdf:Property ;
     rdfs:range xsd:string ;
-    rdfs:label "decision" ;
+    rdfs:label "coordinationDecision" ;
     rdfs:comment "On an ik:CoordinationPoint node: the registered identifier of the decision, such as claim-epoch or tuple-attempt. The registry is ikigai_core::consistency::DECISIONS, and each identifier has documented, testable semantics (ledger #4211)." .
 
-ik:authority a rdf:Property ;
+ik:coordinationAuthority a rdf:Property ;
     rdfs:range ik:CoordinationAuthority ;
-    rdfs:label "authority" ;
+    rdfs:label "coordinationAuthority" ;
     rdfs:comment "On an ik:CoordinationPoint node: which authority serializes the decision. None of the authorities implies coordination across independent authorities (ledger #4211)." .
 
-ik:part a rdf:Property ;
+ik:effectPart a rdf:Property ;
     rdfs:range xsd:string ;
-    rdfs:label "part" ;
+    rdfs:label "effectPart" ;
     rdfs:comment "On an ik:MonotoneFacts or ik:CoordinationPoint node: the named part of the action's effect the promise covers. Absent, the promise covers the whole effect (ledger #4211)." .
 
 ik:CoordinationAuthority a rdfs:Class ;
     rdfs:label "CoordinationAuthority" ;
-    rdfs:comment "Who serializes a coordination decision: one of a small closed set. The value of ik:authority (ledger #4211)." .
+    rdfs:comment "Who serializes a coordination decision: one of a small closed set. The value of ik:coordinationAuthority (ledger #4211)." .
 
 ik:StoreTransaction a ik:CoordinationAuthority , owl:NamedIndividual ;
     rdfs:label "store-transaction" ;

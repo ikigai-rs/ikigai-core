@@ -187,7 +187,7 @@ fn the_action_manifold_says_the_declarations_on_the_match_row() {
         "{turtle}"
     );
     assert!(turtle.contains(&format!(
-        "<{node}> a ik:CoordinationPoint ;\n    ik:decision \"claim-epoch\" ;\n    ik:authority ik:StoreTransaction ;\n    ik:part \"holder and epoch\" ."
+        "<{node}> a ik:CoordinationPoint ;\n    ik:coordinationDecision \"claim-epoch\" ;\n    ik:coordinationAuthority ik:StoreTransaction ;\n    ik:effectPart \"holder and epoch\" ."
     )));
     let read_start = turtle
         .find("<urn:ikigai:match:source:urn:ledger:main>")
@@ -214,5 +214,5 @@ fn the_capability_filter_still_hides_a_declaring_action() {
     }
     // The holder of the scope sees it.
     let claimer = Capability::scoped(["urn:cap:ledger:claim"]);
-    assert!(manifold(&kernel, &claimer).contains("ik:decision \"claim-epoch\""));
+    assert!(manifold(&kernel, &claimer).contains("ik:coordinationDecision \"claim-epoch\""));
 }

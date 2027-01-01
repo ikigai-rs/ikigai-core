@@ -12,9 +12,9 @@
   and no declaration means no promise. They round-trip through the JSON contract
   (`"monotone"`, `"coordination"`), the Turtle Meta face (new terms `ik:monotone`,
   `ik:MonotoneFacts`, `ik:factSet`, `ik:coordination`, `ik:CoordinationPoint`,
-  `ik:decision`, `ik:authority`, `ik:part`, `ik:CoordinationAuthority`,
-  `ik:StoreTransaction`, `ik:LayerHost`, `ik:EndpointInstance`) and the `ik:ActionMatch`
-  rows of `urn:kernel:actions`, under its existing capability filter
+  `ik:coordinationDecision`, `ik:coordinationAuthority`, `ik:effectPart`,
+  `ik:CoordinationAuthority`, `ik:StoreTransaction`, `ik:LayerHost`, `ik:EndpointInstance`)
+  and the `ik:ActionMatch` rows of `urn:kernel:actions`, under its existing capability filter
   (`ActionWalk::consistency`). No live lock or holder is disclosed. The new
   `ikigai_core::consistency` module holds the registry (`FACT_SETS`: `source-event-ids`;
   `DECISIONS`: `claim-epoch`, `tuple-attempt`) and says how a module registers an
