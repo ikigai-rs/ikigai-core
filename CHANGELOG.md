@@ -166,6 +166,12 @@
 
 ### Fixed
 
+- **An error message no longer prints an argument name raw** (ledger #5375). The `Display` of
+  `Error::InvalidArgument` and `Error::MissingArgument` shows a control character in the name
+  escaped (`\u{1b}`, `\n`), with the helper the undeclared-argument refusal already used (now
+  in `error.rs`, one copy), so a caller's name cannot color a terminal or split a log line. The
+  `name` field, `to_json` and `from_json` keep the name exactly as given, and a name with no
+  control character prints as before.
 - **Cache probes recognize reads shared by scope set** (ledger #5492). `is_cached` and
   `is_cached_in` now choose the same partition as serving, including the floor for the
   arguments given. A served name's probe still resolves and invokes nothing and does not

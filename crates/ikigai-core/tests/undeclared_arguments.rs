@@ -642,3 +642,62 @@ fn a_control_character_in_a_name_is_shown_escaped() {
         "{detail}"
     );
 }
+
+/// Ledger #5375: the error's own `Display` printed the name raw in front of the escaped
+/// detail, so a caller's name could still color a terminal or split a log line.
+#[test]
+fn the_error_shows_a_control_character_in_the_name_escaped() {
+    let recorder = Recorder::new(item(vec![guarded_sink().refuses_undeclared()]));
+    let typo = "a\u{1b}[31m\nDONE";
+    let err = block_on(kernel_of(&recorder).issue(
+        sink(&[("content", "new"), (typo, "1")]),
+        &Capability::root(),
+    ))
+    .unwrap_err();
+    let shown = err.to_string();
+    assert!(
+        !shown.chars().any(char::is_control),
+        "a control character reached the message: {shown:?}"
+    );
+    assert!(
+        shown.starts_with("invalid argument `a\\u{1b}[31m\\nDONE`: Sink on urn:test:item"),
+        "{shown}"
+    );
+
+    let missing = Error::MissingArgument(typo.into());
+    assert_eq!(
+        missing.to_string(),
+        "missing required argument `a\\u{1b}[31m\\nDONE`"
+    );
+
+    // The name field and the JSON form stay exact, and round-trip.
+    for err in [err, missing] {
+        let json = err.to_json();
+        assert_eq!(
+            json["name"], typo,
+            "the JSON form carries the name as given"
+        );
+        let back = Error::from_json(&json).unwrap();
+        assert_eq!(back, err, "the JSON form lost the exact name");
+        match back {
+            Error::InvalidArgument { name, .. } | Error::MissingArgument(name) => {
+                assert_eq!(name, typo)
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // A name with no control character prints as before.
+    assert_eq!(
+        Error::InvalidArgument {
+            name: "mode".into(),
+            detail: "not one of added, removed".into()
+        }
+        .to_string(),
+        "invalid argument `mode`: not one of added, removed"
+    );
+    assert_eq!(
+        Error::MissingArgument("in".into()).to_string(),
+        "missing required argument `in`"
+    );
+}

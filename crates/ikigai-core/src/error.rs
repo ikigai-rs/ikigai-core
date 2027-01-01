@@ -996,13 +996,37 @@ impl Error {
     }
 }
 
+/// An argument name as text to print: the caller chose it, so a control character is
+/// written as an escape (`\u{1b}`, `\n`) and cannot split or color a line. The one spelling
+/// for the `Display` of [`Error::MissingArgument`] and [`Error::InvalidArgument`], the
+/// undeclared-argument refusal, the `undeclared` trace note and `urn:kernel:explain`'s line.
+/// A name with no control character is printed as it is.
+pub(crate) fn printable(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// An argument name in backticks, [`printable`] (ledger #5328, #5375).
+pub(crate) fn shown(name: &str) -> String {
+    format!("`{}`", printable(name))
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Unresolved(iri) => write!(f, "no endpoint resolved for {iri}"),
-            Error::MissingArgument(name) => write!(f, "missing required argument `{name}`"),
+            Error::MissingArgument(name) => {
+                write!(f, "missing required argument {}", shown(name))
+            }
             Error::InvalidArgument { name, detail } => {
-                write!(f, "invalid argument `{name}`: {detail}")
+                write!(f, "invalid argument {}: {detail}", shown(name))
             }
             Error::Endpoint(msg) => write!(f, "endpoint error: {msg}"),
             Error::Denied(msg) => write!(f, "denied: {msg}"),

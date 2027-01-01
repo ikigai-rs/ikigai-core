@@ -186,21 +186,6 @@ pub enum Undeclared {
 /// more": a large contract does not make the sentence a paragraph.
 pub const UNDECLARED_LISTED: usize = 12;
 
-/// An argument name as text to print: the caller chose it, so a control character is
-/// written as an escape and cannot split or color a line. The one spelling for the refusal,
-/// the `undeclared` trace note and `urn:kernel:explain`'s line.
-pub(crate) fn printable(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for c in name.chars() {
-        if c.is_control() {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// The kernel's refusal of `undeclared`, the names a request with `verb` on `target` gave
 /// that `spec` does not accept (ledger #5328): one
 /// [`InvalidArgument`](crate::Error::InvalidArgument), named for the first exactly as
@@ -214,14 +199,11 @@ pub(crate) fn undeclared_refusal(
     target: &str,
     undeclared: &[&str],
 ) -> crate::Error {
-    fn shown(name: &str) -> String {
-        format!("`{}`", printable(name))
-    }
     fn listed(names: &[&str], last_joiner: &str) -> String {
         let more = names.len().saturating_sub(UNDECLARED_LISTED);
         let quoted: Vec<String> = names[..names.len().min(UNDECLARED_LISTED)]
             .iter()
-            .map(|n| shown(n))
+            .map(|n| crate::error::shown(n))
             .collect();
         if more > 0 {
             return format!("{}, and {more} more", quoted.join(", "));
