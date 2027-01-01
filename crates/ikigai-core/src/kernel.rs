@@ -66,7 +66,6 @@ use crate::request::Request;
 use crate::seal::{SealError, SealOwner, Seals};
 use crate::select::{ActionMatch, TransreptionPolicy, TransreptionStep};
 use crate::space::{Fallback, LevelPath, Resolution, Scope, Space, SpaceEntry};
-use crate::thread_set::ThreadSet;
 use crate::uncached::{Declined, Uncached, UncachedLog};
 use crate::verb::Verb;
 
@@ -186,7 +185,10 @@ pub struct TraceEvent {
     /// thread id) — so a fan-out's branches show up on different workers.
     pub thread: String,
     /// When the invocation started / finished, per the injected [`Clock`] (`None`
-    /// if the kernel has no clock).
+    /// if the kernel has no clock): when the request was sent and when it was
+    /// answered. Both are `None` on a refusal, which was never sent to an endpoint.
+    /// The event is recorded once the request is answered, so a request that was
+    /// sent but never answered has no event.
     pub started: Option<Time>,
     pub ended: Option<Time>,
     /// Whether the representation cache served it (vs computed now).
@@ -202,7 +204,8 @@ pub struct TraceEvent {
     /// a grant boundary — is visible in the tree, node by node: "under which
     /// capability" alongside "against which cache state".
     pub capability: Option<Vec<String>>,
-    /// Kernel facts (including [`VERB_NOTE`] and opt-in [`DEPENDS_ON_NOTE`]) and
+    /// Kernel facts (including [`VERB_NOTE`], opt-in [`DEPENDS_ON_NOTE`] and opt-in
+    /// [`DIGEST_NOTE`]) and
     /// facts the endpoint attached via [`Invocation::trace_note`]. Notes from a
     /// remote subtree are preserved when it is stitched into the caller's trace.
     pub notes: Vec<(String, String)>,
@@ -233,11 +236,59 @@ pub const DEPENDS_ON_MORE_NOTE: &str = "depends-on-more";
 
 const TRACE_DEPENDENCY_LIMIT: usize = 32;
 
+/// The [`TraceEvent::notes`] key for the digest of the answer the caller received:
+/// the [`ContentId`](crate::ContentId) of its bytes, e.g. `b3:9f…`, computed with the
+/// same content hash the kernel addresses content by. Recorded only when the tracer
+/// [asks for it](Tracer::wants_digests), so a tracer that does not ask pays no hash.
+///
+/// A cache hit carries the digest of the bytes served from the entry. An answer that
+/// is a stream (a [`Body::Replay`] or a [`Body::Once`]) has no digest until it is read,
+/// and the kernel never reads a stream only to hash it: its event carries
+/// `("digest", "stream")` ([`DIGEST_STREAM`]). An event for a request that failed or
+/// was refused carries no digest; its class is in [`FAILED_NOTE`], [`DENIED_NOTE`],
+/// [`DEPTH_NOTE`] or [`LIMITED_NOTE`].
+///
+/// ```
+/// use ikigai_core::{DIGEST_NOTE, DIGEST_STREAM};
+///
+/// assert_eq!(DIGEST_NOTE, "digest");
+/// assert_eq!(DIGEST_STREAM, "stream");
+/// ```
+pub const DIGEST_NOTE: &str = "digest";
+
+/// The [`DIGEST_NOTE`] value for an answer that is a stream, which has no digest
+/// until it is read.
+pub const DIGEST_STREAM: &str = "stream";
+
+#[cfg(test)]
+thread_local! {
+    /// How many answer digests this thread computed: the proof that a tracer which
+    /// does not ask for digests costs no hash.
+    static DIGESTS_COMPUTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The [`DIGEST_NOTE`] value for `bytes` the caller received.
+fn digest_of(bytes: &[u8]) -> String {
+    #[cfg(test)]
+    DIGESTS_COMPUTED.with(|count| count.set(count.get() + 1));
+    crate::ContentId::of(bytes).to_string()
+}
+
+/// The [`DIGEST_NOTE`] value for a body: its digest when it is a buffer, else
+/// [`DIGEST_STREAM`] (never read here).
+fn body_digest(body: &Body) -> String {
+    match body.as_bytes() {
+        Some(bytes) => digest_of(bytes),
+        None => DIGEST_STREAM.to_string(),
+    }
+}
+
 /// Borrow the set in the form the answer already holds it. Resolve its names
 /// only after both the tracing and dependency gates, without flattening it.
 enum TraceDependencies<'a> {
     Answer(&'a Answer),
-    Threads(&'a ThreadSet),
+    /// A computed answer: its threads, and its body for the digest.
+    Body(&'a Representation<Body>),
     Failure(&'a BTreeSet<Thread>),
     None,
 }
@@ -261,10 +312,21 @@ fn append_dependency_notes<'a>(
 }
 
 impl TraceDependencies<'_> {
+    /// The [`DIGEST_NOTE`] value for the answer, if there is one: none for a failure.
+    fn digest(&self) -> Option<String> {
+        match self {
+            Self::Answer(Answer::Body(r)) => Some(body_digest(&r.bytes)),
+            Self::Answer(Answer::Streamed(..)) => Some(DIGEST_STREAM.to_string()),
+            Self::Answer(Answer::Buffer(r)) => Some(digest_of(&r.bytes)),
+            Self::Body(r) => Some(body_digest(&r.bytes)),
+            Self::Failure(_) | Self::None => None,
+        }
+    }
+
     fn append(self, notes: &mut Vec<(String, String)>) {
         let threads = match self {
             Self::Answer(answer) => answer.thread_set(),
-            Self::Threads(threads) => threads,
+            Self::Body(r) => r.thread_set(),
             Self::Failure(threads) => {
                 append_dependency_notes(notes, threads.len(), threads.iter());
                 return;
@@ -994,6 +1056,15 @@ pub trait Tracer: Send + Sync {
     fn wants_dependencies(&self) -> bool {
         false
     }
+
+    /// Whether to include the digest of each answer ([`DIGEST_NOTE`]) in this
+    /// resolution's spans. Defaults to `false`, and then no answer is hashed: a digest
+    /// costs a hash of every answer, so only a tracer that asks pays for it. A tracer
+    /// that wraps another must pass this through, as it passes
+    /// [`wants_dependencies`](Self::wants_dependencies).
+    fn wants_digests(&self) -> bool {
+        false
+    }
 }
 
 /// The tracer behind [`TraceScope::delegated`].
@@ -1006,6 +1077,10 @@ struct Delegated {
 impl Tracer for Delegated {
     fn wants_dependencies(&self) -> bool {
         self.inner.wants_dependencies()
+    }
+
+    fn wants_digests(&self) -> bool {
+        self.inner.wants_digests()
     }
 
     fn record(&self, mut event: TraceEvent) {
@@ -5553,6 +5628,11 @@ impl Kernel {
         // rendered here, inside the tracing gate, so an untraced issue never pays
         // for the string.
         notes.extend(scope_notes(scope));
+        if recording.tracer.wants_digests() {
+            if let Some(digest) = dependencies.digest() {
+                notes.push((DIGEST_NOTE.to_string(), digest));
+            }
+        }
         if recording.tracer.wants_dependencies() {
             dependencies.append(&mut notes);
         }
@@ -6736,11 +6816,7 @@ impl Kernel {
         } else {
             vec![(UNCACHED_NOTE.to_string(), why.to_string())]
         };
-        record(
-            false,
-            notes,
-            TraceDependencies::Threads(representation.thread_set()),
-        );
+        record(false, notes, TraceDependencies::Body(&representation));
         Ok(Answer::Body(representation))
     }
 
@@ -8690,7 +8766,7 @@ impl Kernel {
                 false,
                 trace_notes,
                 &scope,
-                TraceDependencies::Threads(representation.thread_set()),
+                TraceDependencies::Body(&representation),
             );
         }
         self.record_resolution(&request, started, Outcome::Computed, tally);
@@ -15420,6 +15496,37 @@ mod tests {
                 "each leaf links to the fan parent"
             );
         }
+    }
+
+    /// Ledger #5709: a digest costs a hash of every answer, so a tracer that does not
+    /// ask for digests must cost none, computed or served from the cache; one that asks
+    /// pays one per answer.
+    #[test]
+    fn a_tracer_that_does_not_ask_for_digests_computes_no_hash() {
+        struct Rec<const DIGESTS: bool>;
+        impl<const DIGESTS: bool> Tracer for Rec<DIGESTS> {
+            fn record(&self, _: TraceEvent) {}
+            fn wants_digests(&self) -> bool {
+                DIGESTS
+            }
+        }
+        let kernel = Kernel::new(Arc::new(EndpointSpace::new().bind(
+            Exact::new("urn:doc"),
+            FnEndpoint::new("doc", |_| {
+                Ok(Representation::new(ReprType::new("text/plain"), b"doc".to_vec()).cacheable())
+            }),
+        )));
+        let read = || Request::new(Verb::Source, iri("urn:doc"));
+        let computed = || DIGESTS_COMPUTED.with(std::cell::Cell::get);
+        let before = computed();
+        for _ in 0..3 {
+            block_on(kernel.issue_traced(read(), &Capability::root(), Arc::new(Rec::<false>)))
+                .unwrap();
+        }
+        assert!(kernel.is_cached(&read(), &Capability::root()));
+        assert_eq!(computed(), before, "no digest was asked for");
+        block_on(kernel.issue_traced(read(), &Capability::root(), Arc::new(Rec::<true>))).unwrap();
+        assert_eq!(computed(), before + 1, "one answer, one digest");
     }
 
     /// Ledger #39: the `urn:kernel:*` arm looked up and stored the cache without a
