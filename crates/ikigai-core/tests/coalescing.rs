@@ -488,7 +488,10 @@ fn stress_child() {
         );
     }
     let kernel = Arc::new(
-        Kernel::new(Arc::new(Threaded::new(Arc::new(space), THREAD))).with_coalescing(true),
+        Kernel::new(Arc::new(Threaded::new(Arc::new(space), THREAD)))
+            .with_clock(Arc::new(Still))
+            .with_timer(Arc::new(ThreadTimer))
+            .with_coalescing(true),
     );
     let caps = [cap("urn:cap:test:a"), cap("urn:cap:test:b")];
     // Set by the writer once a write's cut has completed.
@@ -539,7 +542,17 @@ fn stress_child() {
                     let target = format!("urn:test:k{}", rng.below(4));
                     let arrived = completed.load(Ordering::SeqCst);
                     callers.fetch_add(1, Ordering::SeqCst);
-                    let mut future = Box::pin(kernel.issue(source(&target), capability));
+                    // A tenth of the callers have a deadline shorter than a computation, a
+                    // tenth a long one, and the rest none.
+                    let run = match rng.below(10) {
+                        0 => ikigai_core::IssueContext::new()
+                            .with_not_after(ikigai_core::Time::from_millis(START + 1)),
+                        1 => ikigai_core::IssueContext::new()
+                            .with_not_after(ikigai_core::Time::from_millis(START + 60_000)),
+                        _ => ikigai_core::IssueContext::new(),
+                    };
+                    let mut future =
+                        Box::pin(kernel.issue_with_context(source(&target), capability, run));
                     if rng.below(100) < 5 {
                         // Dropped after its first poll: a leader abandons its flight.
                         let waker = futures::task::noop_waker();
@@ -548,7 +561,12 @@ fn stress_child() {
                         drop(future);
                         continue;
                     }
-                    if let Ok(answer) = block_on(future) {
+                    let answer = match block_on(future) {
+                        Ok(answer) => answer,
+                        Err(Error::Timeout(_) | Error::Unavailable(_)) => continue,
+                        Err(other) => panic!("a reader failed: {other}"),
+                    };
+                    {
                         let answer = body(&answer);
                         let (holder, seen) = answer.rsplit_once('|').unwrap();
                         assert_eq!(
@@ -850,4 +868,56 @@ fn a_failure_with_a_stated_expiry_is_shared() {
     assert!(matches!(answer(&waiter), Err(Error::Unavailable(_))));
     assert_eq!(runs.load(Ordering::SeqCst), 1, "one invocation");
     assert_eq!(kernel.cache_counts().coalesced_served, 1);
+}
+
+/// An endpoint whose answer is a one-shot body, declared cacheable: the body still says it
+/// cannot be read again.
+struct OneShotBody {
+    runs: Arc<AtomicUsize>,
+    gate: Arc<Gate>,
+}
+
+#[async_trait::async_trait]
+impl ikigai_core::Endpoint for OneShotBody {
+    async fn invoke(&self, inv: &ikigai_core::Invocation<'_>) -> Result<Representation> {
+        let budget = inv.memory_budget().expect("the kernel mints a byte pool");
+        self.invoke_body(inv).await?.collect_within(budget).await
+    }
+
+    async fn invoke_body(
+        &self,
+        _inv: &ikigai_core::Invocation<'_>,
+    ) -> Result<Representation<ikigai_core::Body>> {
+        let run = self.runs.fetch_add(1, Ordering::SeqCst);
+        if run == 0 {
+            self.gate.pass();
+        }
+        let chunk = ikigai_core::Bytes::from(format!("stream {run}"));
+        let body = ikigai_core::Body::once(futures::stream::iter([Ok(chunk)]));
+        Ok(Representation::from_body(ReprType::new("text/plain"), body).cacheable())
+    }
+}
+
+/// T7, for a one-shot body: its waiter is released (`one-shot`) and reads its own stream.
+#[test]
+fn a_one_shot_body_is_not_shared() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Gate::default());
+    let endpoint = OneShotBody {
+        runs: runs.clone(),
+        gate: gate.clone(),
+    };
+    let space = EndpointSpace::new().bind(Exact::new("urn:test:e"), endpoint);
+    let kernel = Arc::new(
+        Kernel::new(Arc::new(Threaded::new(Arc::new(space), THREAD))).with_coalescing(true),
+    );
+    let leader = spawn(&kernel, source("urn:test:e"), cap("urn:cap:test:a"));
+    until(&kernel, "the leader missed", |c| misses(c) == 1);
+    let waiter = spawn(&kernel, source("urn:test:e"), cap("urn:cap:test:a"));
+    until(&kernel, "the waiter joined", |c| misses(c) == 2);
+    gate.open();
+    assert_eq!(body(&answer(&leader).unwrap()), "stream 0");
+    assert_eq!(body(&answer(&waiter).unwrap()), "stream 1");
+    let c = kernel.cache_counts();
+    assert_eq!((c.released_one_shot, c.coalesced_served), (1, 0));
 }
