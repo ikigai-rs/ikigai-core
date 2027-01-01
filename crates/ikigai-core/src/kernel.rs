@@ -7877,6 +7877,9 @@ impl Kernel {
         if request.verb != Verb::Source
             || self.cone_validity
             || references
+            // A chain with a context that crosses: the answer depends on that context's
+            // definition (ledger #5659), so it is keyed by the chain, never shared across.
+            || scope.crossing().next().is_some()
             || !earlier
             || request
                 .args
@@ -8045,6 +8048,11 @@ impl Kernel {
                 self.grant_at(&request.target, probed_as, answering)
             });
         invocation.recording_cones(self.cone_validity);
+        // A context that crosses (ledger #5659): the answer depends on its definition,
+        // whether or not it bound the name, so it hangs from the thread named for it.
+        for name in scope.crossing() {
+            invocation.depends_on(name.as_str());
+        }
         if self.prefix_shadow.is_some() {
             invocation.recording_prefix(true);
         }

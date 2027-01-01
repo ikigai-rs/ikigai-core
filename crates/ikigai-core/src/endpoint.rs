@@ -1409,6 +1409,19 @@ impl<'a> Invocation<'a> {
         self.scope.instant()
     }
 
+    /// The **names** of the contexts this request runs in that cross a mount
+    /// ([`Scope::with_crossing`], ledger #5659), in stacking order, outermost first. What a
+    /// mount sends its peer: names, never a space, and never the name of a corridor the
+    /// host injected unmarked. Empty when the request runs in none, and for an invocation
+    /// the kernel did not build.
+    ///
+    /// Nothing to record: an answer computed in a chain with a marked corridor is already
+    /// keyed by that chain and hangs from each marked corridor's thread, whether or not
+    /// the endpoint reads this.
+    pub fn crossing_contexts(&self) -> Vec<Iri> {
+        self.scope.crossing().cloned().collect()
+    }
+
     /// Attach the resolution chain the request was resolved in (set by the
     /// kernel), so sub-requests resolve in the same chain. Crate-private on
     /// purpose: a public setter would let an endpoint hand a widening chain to its

@@ -155,6 +155,11 @@ struct Chain {
     /// itself (the corridor's identity already is); read by the leaf key, which keeps
     /// the temporal corridor and nothing else of the chain.
     temporal: Option<Iri>,
+    /// Whether each injected corridor was marked as one that **crosses** a mount
+    /// ([`Scope::with_crossing`], ledger #5659), parallel to `identities`. A confined
+    /// corridor is never marked. Fingerprinted only when one is, so a chain with none
+    /// hashes the bytes it hashed before.
+    crosses: Vec<bool>,
 }
 
 /// What a corridor is fingerprinted by: the name its injector claimed for it, or
@@ -219,6 +224,7 @@ impl Scope {
         self.edit(|chain| {
             chain.injected.push(space);
             chain.identities.push(identity);
+            chain.crosses.push(false);
         })
     }
 
@@ -254,6 +260,7 @@ impl Scope {
         self.edit(|chain| {
             chain.injected.push(space);
             chain.identities.push(identity);
+            chain.crosses.push(false);
         })
     }
 
@@ -378,10 +385,64 @@ impl Scope {
         self.edit(|chain| {
             chain.injected.push(space);
             chain.identities.push(identity);
+            chain.crosses.push(false);
             chain.instant = Some(clock.now());
             chain.clock = Some(clock);
             chain.temporal = Some(name);
         })
+    }
+
+    /// Inject a **named corridor that crosses** (ledger #5659): exactly
+    /// [`with_named`](Self::with_named), and marked, so an endpoint reads its name
+    /// through [`Invocation::crossing_contexts`](crate::Invocation::crossing_contexts)
+    /// (a mount sends those names to its peer, which resolves under its own definitions
+    /// of them). The name is all that is readable: never the space, and never the name of
+    /// a corridor injected unmarked.
+    ///
+    /// An answer computed in a chain with a marked corridor **depends on that corridor's
+    /// definition**, whether or not the corridor bound the name: it hangs from the
+    /// thread named for the corridor, so [`Kernel::cut`](crate::Kernel::cut) of that name
+    /// drops it, the answer the root gave through the corridor included. Marking is part
+    /// of the chain's identity (the same corridors with and without the mark are two
+    /// chains); a chain with no marked corridor keys exactly as it did before marking
+    /// existed.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use ikigai_core::{EndpointSpace, Iri, Scope};
+    ///
+    /// let ctx = |name: &str| Iri::parse(name).unwrap();
+    /// let space = || Arc::new(EndpointSpace::new());
+    /// let scope = Scope::empty()
+    ///     .with_crossing(ctx("urn:ctx:tenant:7"), space())
+    ///     .with_named(ctx("urn:ctx:local"), space())
+    ///     .with_crossing(ctx("urn:ctx:locale:en"), space());
+    /// // Stacking order, outermost first; the unmarked corridor is not among them.
+    /// let names: Vec<_> = scope.crossing().map(Iri::as_str).collect();
+    /// assert_eq!(names, ["urn:ctx:tenant:7", "urn:ctx:locale:en"]);
+    /// ```
+    pub fn with_crossing(self, name: Iri, space: Arc<dyn Space>) -> Self {
+        let identity = claim(name, &space);
+        self.edit(|chain| {
+            chain.injected.push(space);
+            chain.identities.push(identity);
+            chain.crosses.push(true);
+        })
+    }
+
+    /// The names of the corridors marked as crossing ([`with_crossing`](Self::with_crossing)),
+    /// in stacking order: **outermost first**, the order they were injected and stacked
+    /// (the reverse of the order they are consulted). Empty for a chain with none. Names
+    /// only: no space and no unmarked corridor is reachable through it.
+    pub fn crossing(&self) -> impl Iterator<Item = &Iri> + '_ {
+        let chain = self.chain.as_deref();
+        chain
+            .into_iter()
+            .flat_map(|chain| chain.identities.iter().zip(&chain.crosses))
+            .filter_map(|(identity, &crosses)| match identity {
+                CorridorIdentity::Named(name) if crosses => Some(name),
+                _ => None,
+            })
     }
 
     /// The chain's clock — the one its innermost temporal corridor derived
@@ -520,11 +581,13 @@ impl Scope {
         };
         let (behind, host) = other.injected.split_at(other.confined);
         let (behind_ids, host_ids) = other.identities.split_at(other.confined);
+        let (behind_crosses, host_crosses) = other.crosses.split_at(other.confined);
         self.edit(|chain| {
             // The host's pushes append after `self`'s injected corridors (the
             // confined prefix is untouched by a push).
             chain.injected.extend(host.iter().cloned());
             chain.identities.extend(host_ids.iter().cloned());
+            chain.crosses.extend(host_crosses.iter().copied());
             // `inner`'s confinement replaces `self`'s, as `confined` replayed would:
             // it drops every earlier confined corridor and goes behind the host's.
             if !behind.is_empty() {
@@ -534,6 +597,9 @@ impl Scope {
                 chain
                     .identities
                     .splice(0..chain.confined, behind_ids.iter().cloned());
+                chain
+                    .crosses
+                    .splice(0..chain.confined, behind_crosses.iter().copied());
                 chain.confined = behind.len();
                 chain.levels = LevelPath::default();
             }
@@ -595,6 +661,9 @@ impl Scope {
             chain
                 .identities
                 .splice(0..chain.confined, std::iter::once(identity));
+            chain
+                .crosses
+                .splice(0..chain.confined, std::iter::once(false));
             chain.confined = 1;
             chain.levels = LevelPath::default();
             chain.severed = true;
@@ -664,6 +733,7 @@ impl Scope {
                 clock: None,
                 instant: None,
                 temporal: None,
+                crosses: Vec::new(),
             },
             Some(shared) => Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone()),
         };
@@ -1321,6 +1391,15 @@ impl Chain {
             hasher.update(&(self.confined as u64).to_le_bytes());
             for level in &self.levels.0 {
                 crate::hashing::feed_str(&mut hasher, level.name.as_str());
+            }
+        }
+        // The corridors marked as crossing (ledger #5659), only when one is, so a chain
+        // with none hashes exactly the bytes it hashed before. An endpoint can read
+        // their names, so a chain that marks one is not the chain that does not.
+        if self.crosses.iter().any(|&crosses| crosses) {
+            crate::hashing::feed_u8(&mut hasher, 6);
+            for (index, _) in self.crosses.iter().enumerate().filter(|(_, c)| **c) {
+                hasher.update(&(index as u64).to_le_bytes());
             }
         }
         let digest = hasher.finalize();

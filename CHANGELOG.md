@@ -4,6 +4,16 @@
 
 ### Added
 
+- **A corridor marked as one that crosses, and its names readable by an endpoint** (ledger
+  #5659, build item 16 of the contexts design). `Scope::with_crossing(name, space)` injects a
+  named corridor exactly as `with_named` does, and marks it. `Scope::crossing()` and
+  `Invocation::crossing_contexts()` give the marked corridors' **names**, in stacking order
+  (outermost first), and never a space or the name of an unmarked corridor. An answer computed
+  in a chain with a marked corridor hangs from the thread named for it, whether or not the
+  corridor bound the name, so `Kernel::cut(name)` drops it; such an answer is keyed by the chain
+  and never takes the leaf key. Marking is part of the chain's fingerprint only when a corridor
+  is marked: a chain with none keeps its cache key byte for byte (pinned in
+  `tests/crossing_contexts.rs`).
 - **An action can refuse arguments it does not declare** (ledger #5328, step 1 of
   `docs/design/undeclared-arguments.md`). `ActionSpec::refuses_undeclared()` (JSON
   `"undeclared": "refused"`, omitted when not set; `ik:refusesUndeclared true` on the contract
