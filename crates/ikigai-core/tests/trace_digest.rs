@@ -283,6 +283,24 @@ fn a_stream_is_never_read_to_be_hashed() {
     assert_eq!(pulled.load(Ordering::SeqCst), 2);
 }
 
+#[test]
+fn a_stream_collected_for_the_caller_is_still_recorded_as_a_stream() {
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let kernel = Kernel::new(Arc::new(
+        EndpointSpace::new().bind(Exact::new("urn:live"), Streaming(Arc::clone(&pulled))),
+    ));
+    let collect = Arc::new(Collect::<true>::default());
+    let answer = block_on(kernel.issue_traced(
+        Request::new(Verb::Source, iri("urn:live")),
+        &Capability::root(),
+        collect.clone(),
+    ))
+    .unwrap();
+    assert_eq!(answer.bytes, b"onetwo");
+    let [event] = collect.take().try_into().unwrap();
+    assert_eq!(note(&event, DIGEST_NOTE), Some(DIGEST_STREAM));
+}
+
 /// One send: span, parent, target, verb and when.
 type Sent = (u64, Option<u64>, String, Verb, Option<Time>);
 

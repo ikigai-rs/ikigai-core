@@ -244,7 +244,8 @@ const TRACE_DEPENDENCY_LIMIT: usize = 32;
 /// A cache hit carries the digest of the bytes served from the entry. An answer that
 /// is a stream (a [`Body::Replay`] or a [`Body::Once`]) has no digest until it is read,
 /// and the kernel never reads a stream only to hash it: its event carries
-/// `("digest", "stream")` ([`DIGEST_STREAM`]). An event for a request that failed or
+/// `("digest", "stream")` ([`DIGEST_STREAM`]), also when the caller asked for a buffer and
+/// collects it: the event is recorded first. An event for a request that failed or
 /// was refused carries no digest; its class is in [`FAILED_NOTE`], [`DENIED_NOTE`],
 /// [`DEPTH_NOTE`] or [`LIMITED_NOTE`].
 ///
@@ -1073,8 +1074,10 @@ pub trait Tracer: Send + Sync {
     ///
     /// An event is recorded only when its request is answered, so a span that was sent
     /// and never recorded is a request with no recorded answer: for a write, its outcome
-    /// is unknown. A refusal and a cache hit are never sent, so they are recorded with
-    /// no call here. A tracer that wraps another must pass this through, as it passes
+    /// is unknown. What the kernel answers itself is recorded with no call here: a
+    /// refusal, a cache hit, a `Meta`, and a name of its own (`urn:kernel:…`). So an event
+    /// with no call before it is not a missing one. A tracer that wraps another must pass
+    /// this through, as it passes
     /// [`wants_dependencies`](Self::wants_dependencies).
     fn sent(&self, span: u64, parent: Option<u64>, target: &str, verb: Verb, at: Option<Time>) {
         let _ = (span, parent, target, verb, at);
