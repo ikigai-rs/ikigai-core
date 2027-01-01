@@ -644,3 +644,18 @@ fn the_trace_scope_note_and_explain_show_the_mark() {
         .map(|(_, value)| value.as_str());
     assert_eq!(note, Some("+urn:ctx:tenant:7 root"));
 }
+
+/// The same when the OUTER chain was confined already: the inner confinement replaces it, its
+/// mark with it, so the marks stay on the names they were given to.
+#[test]
+fn stacking_a_confined_chain_on_a_confined_one_keeps_the_marks_on_their_names() {
+    let outer = Scope::empty()
+        .with_named(iri("urn:ctx:plain"), corridor("plain"))
+        .confined(iri("urn:ctx:old"), corridor("old"));
+    let inner = Scope::empty()
+        .with_crossing(iri("urn:ctx:marked"), corridor("marked"))
+        .confined(iri("urn:ctx:new"), corridor("new"));
+    let stacked = outer.stack(&inner);
+    let names: Vec<&str> = stacked.crossing().map(Iri::as_str).collect();
+    assert_eq!(names, ["urn:ctx:marked"]);
+}
