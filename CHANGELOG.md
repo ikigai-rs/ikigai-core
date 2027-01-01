@@ -4,9 +4,9 @@
 
 ### Added
 
-- `Invocation::endpoint_over_budget` constructs an endpoint-owned bound refusal eligible
-  for negative caching when the endpoint also states a failure expiry (ledger #5677).
-  Return the constructed error directly; its documentation describes the identity limit.
+- `Invocation::failure_is_own_bound` lets an endpoint cache an `OverBudget` refusal
+  for its own repeatable count or size limit when it also states a failure expiry
+  (ledger #5677). Run limits and elapsed time do not qualify.
 
 - **An action can refuse arguments it does not declare** (ledger #5328, step 1 of
   `docs/design/undeclared-arguments.md`). `ActionSpec::refuses_undeclared()` (JSON

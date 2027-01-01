@@ -198,6 +198,8 @@ pub(crate) const REQUEST_LIMIT_EXCEEDED: &str = "request limit exceeded";
 
 #[derive(Debug)]
 struct PoolCell {
+    // Count failed draws even when the caller catches the error or drops the handle.
+    refusals: AtomicU64,
     left: AtomicU64,
     parent: Option<Pool>,
 }
@@ -205,6 +207,7 @@ struct PoolCell {
 impl Pool {
     fn new(amount: u64) -> Self {
         Pool(Arc::new(PoolCell {
+            refusals: AtomicU64::new(0),
             left: AtomicU64::new(amount),
             parent: None,
         }))
@@ -221,6 +224,20 @@ impl Pool {
         least
     }
 
+    // A narrower handle may run on another task. Its refusal counts against every
+    // pool it draws on, even when the narrowest pool alone was too small.
+    fn note_refusal(&self) {
+        let mut pool = Some(self);
+        while let Some(p) = pool {
+            p.0.refusals.fetch_add(1, Ordering::Release);
+            pool = p.0.parent.as_ref();
+        }
+    }
+
+    fn refusals(&self) -> u64 {
+        self.0.refusals.load(Ordering::Acquire)
+    }
+
     /// Take `amount` here and in every pool above, or nothing at all: a pool that cannot
     /// cover it gives back what this call took below it.
     fn try_take(&self, amount: u64) -> bool {
@@ -228,6 +245,7 @@ impl Pool {
         let mut pool = Some(self);
         while let Some(p) = pool {
             if !take(&p.0.left, amount) {
+                self.note_refusal();
                 for p in taken {
                     p.0.left.fetch_add(amount, Ordering::AcqRel);
                 }
@@ -253,6 +271,7 @@ impl Pool {
             return self.clone();
         }
         Pool(Arc::new(PoolCell {
+            refusals: AtomicU64::new(0),
             left: AtomicU64::new(limit),
             parent: Some(self.clone()),
         }))
@@ -475,6 +494,11 @@ impl MemoryBudget {
     /// above it.
     pub fn remaining(&self) -> u64 {
         self.0.remaining()
+    }
+
+    /// A known length can refuse a collect before the first draw.
+    pub(crate) fn note_refusal(&self) {
+        self.0.note_refusal();
     }
 
     /// Draw `bytes`: `true` if they were left (and are now drawn, here and in every pool
@@ -797,6 +821,17 @@ impl IssueContext {
     /// Requests remaining in the shared pool, or `None` before the kernel admits it.
     pub fn requests_remaining(&self) -> Option<u64> {
         self.requests.as_ref().map(Pool::remaining)
+    }
+
+    /// Compare at entry and exit so an earlier refusal in the run does not count.
+    pub(crate) fn pool_refusals(&self) -> (u64, u64, u64) {
+        (
+            self.memory.as_ref().map_or(0, |budget| budget.0.refusals()),
+            self.requests.as_ref().map_or(0, Pool::refusals),
+            self.retries
+                .as_ref()
+                .map_or(0, |budget| budget.0.refusals()),
+        )
     }
 
     /// Charge issued requests, including cache hits, before lookup or evaluation.

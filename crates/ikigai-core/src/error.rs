@@ -234,8 +234,7 @@ pub enum Error {
     /// **Never cached**, even with a stated failure expiry (ledger #3869): a wait is bounded
     /// by the run's deadline, which is not in the cache key, so a later run with more time
     /// must not be served this one's timeout. The same holds for run-bound `OverBudget` and
-    /// [`GaveUp`](Error::GaveUp); an endpoint-owned bound can opt in through
-    /// [`Invocation::endpoint_over_budget`](crate::Invocation::endpoint_over_budget).
+    /// [`GaveUp`](Error::GaveUp).
     Timeout(String),
     /// A dependency or transport is unavailable (down, connection refused,
     /// unreachable). **Transient**, like [`Timeout`](Error::Timeout).
@@ -303,6 +302,10 @@ pub enum Error {
     /// decompression past its size bound, fuel run out. Class
     /// [`OverBudget`](FailureClass::OverBudget). **Never retried** by anything in the
     /// chain: only a holder of a LARGER bound can clear it, with a new request.
+    ///
+    /// Cached only for a repeatable count or size limit with a stated expiry and
+    /// [`Invocation::failure_is_own_bound`](crate::Invocation::failure_is_own_bound).
+    /// Elapsed time can vary even for the same request and time budget.
     ///
     /// Distinct from [`Timeout`](Error::Timeout), which keeps the meaning "a wait on
     /// something else ran out" and is worth repeating; and from

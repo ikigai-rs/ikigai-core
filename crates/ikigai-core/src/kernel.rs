@@ -5170,9 +5170,8 @@ impl Kernel {
                 .map(|until| self.on_kernel_clock(until, invocation.scope().now()));
             self.cache_failure(
                 key,
-                request,
+                invocation,
                 error,
-                invocation.is_endpoint_budget_error(error),
                 stated,
                 &depended,
                 taken,
@@ -5205,9 +5204,8 @@ impl Kernel {
     fn cache_failure(
         &self,
         key: CacheKey,
-        request: &Request,
+        invocation: &Invocation<'_>,
         error: &Error,
-        endpoint_budget: bool,
         stated: Option<Time>,
         depended: &Dependencies,
         taken: crate::cache::CutSnapshot,
@@ -5227,7 +5225,7 @@ impl Kernel {
         // that ran out (`Timeout`) and a retry layer that stopped (`GaveUp`) are each what
         // a run with a larger budget, a later deadline or more retries would not answer,
         // so a stated expiry on one would serve that run this run's refusal. Endpoint-owned
-        // bounds may opt in separately. The kernel
+        // counts and sizes may opt in separately if no run limit intervened. The kernel
         // cannot tell which producer derived a `Timeout` from the deadline (a retry
         // overlay does) and which did not (an origin's 504), so the variant decides.
         if matches!(
@@ -5241,10 +5239,10 @@ impl Kernel {
         ) {
             return None;
         }
-        if matches!(error, Error::OverBudget { .. }) && !endpoint_budget {
+        let now = self.now_stamp()?;
+        if matches!(error, Error::OverBudget { .. }) && !invocation.may_cache_own_bound(now) {
             return None;
         }
-        let now = self.now_stamp()?;
         let ceiling = u64::try_from(self.failure_ceiling.as_millis()).unwrap_or(u64::MAX);
         let mut expiry =
             Expiry::At(stated.min(now.plus_millis(ceiling))).most_restrictive(depended.expiry);
@@ -5262,7 +5260,7 @@ impl Kernel {
         self.cache
             .store_failure(
                 key,
-                request.target.as_str().to_string(),
+                invocation.request.target.as_str().to_string(),
                 error,
                 until,
                 &threads,

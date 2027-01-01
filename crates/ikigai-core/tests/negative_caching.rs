@@ -509,29 +509,45 @@ fn a_cached_failure_costs_one_request() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+fn row_limit() -> Error {
+    Error::OverBudget {
+        detail: "row limit".into(),
+    }
+}
+
 #[test]
 fn endpoint_bound_refusal_can_be_reused() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&calls);
-    let kernel = Kernel::new(Arc::new(EndpointSpace::new().bind(
-        Exact::new("urn:bound"),
-        AsyncFnEndpoint::new("bound", move |inv| {
-            let counted = Arc::clone(&counted);
-            Box::pin(async move {
-                counted.fetch_add(1, Ordering::SeqCst);
-                inv.failure_expires_in(Duration::from_secs(60));
-                Err(inv.endpoint_over_budget("row limit"))
-            })
-        }),
-    )))
-    .with_clock(Moving::at(START));
-    for _ in 0..2 {
-        assert!(matches!(
-            block_on(kernel.issue(source("urn:bound"), &Capability::root())),
-            Err(Error::OverBudget { .. })
-        ));
+    for (state_bound, state_expiry, expected) in
+        [(true, true, 1), (false, true, 2), (true, false, 2)]
+    {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let kernel = Kernel::new(Arc::new(EndpointSpace::new().bind(
+            Exact::new("urn:bound"),
+            AsyncFnEndpoint::new("bound", move |inv| {
+                let counted = Arc::clone(&counted);
+                Box::pin(async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    if state_expiry {
+                        inv.failure_expires_in(Duration::from_secs(60));
+                    }
+                    if state_bound {
+                        inv.failure_is_own_bound();
+                    }
+                    let original = row_limit();
+                    Err(original.clone())
+                })
+            }),
+        )))
+        .with_clock(Moving::at(START));
+        for _ in 0..2 {
+            assert!(matches!(
+                block_on(kernel.issue(source("urn:bound"), &Capability::root())),
+                Err(Error::OverBudget { .. })
+            ));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), expected);
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -550,7 +566,8 @@ fn endpoint_bound_obeys_cut_expiry_ceiling_and_composite() {
                         counted.fetch_add(1, Ordering::SeqCst);
                         inv.source(&iri("urn:feed:ok")).await?;
                         inv.failure_expires_in(Duration::from_secs(60));
-                        Err(inv.endpoint_over_budget("row limit"))
+                        inv.failure_is_own_bound();
+                        Err(row_limit())
                     })
                 }),
             )
@@ -610,7 +627,8 @@ fn endpoint_bound_expires_at_its_stated_time() {
             Box::pin(async move {
                 counted.fetch_add(1, Ordering::SeqCst);
                 inv.failure_expires_in(Duration::from_secs(2));
-                Err(inv.endpoint_over_budget("row limit"))
+                inv.failure_is_own_bound();
+                Err(row_limit())
             })
         }),
     )))
@@ -628,7 +646,7 @@ fn endpoint_bound_expires_at_its_stated_time() {
 }
 
 #[test]
-fn run_limits_are_not_the_constructed_endpoint_refusal() {
+fn run_limits_override_the_own_bound_statement() {
     use ikigai_core::IssueContext;
     for deadline in [false, true] {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -640,7 +658,7 @@ fn run_limits_are_not_the_constructed_endpoint_refusal() {
                 Box::pin(async move {
                     counted.fetch_add(1, Ordering::SeqCst);
                     inv.failure_expires_in(Duration::from_secs(60));
-                    let unused = inv.endpoint_over_budget("endpoint row bound");
+                    inv.failure_is_own_bound();
                     if deadline {
                         if inv.time_left_checked()? == Some(Duration::ZERO) {
                             return Err(Error::Timeout("deadline passed".into()));
@@ -648,7 +666,6 @@ fn run_limits_are_not_the_constructed_endpoint_refusal() {
                     } else {
                         let _held = inv.memory_budget().unwrap().reserve(10)?;
                     }
-                    drop(unused);
                     Ok(text("ok").cacheable())
                 })
             }),
@@ -681,7 +698,7 @@ fn run_limits_are_not_the_constructed_endpoint_refusal() {
 }
 
 #[test]
-fn constructed_marker_does_not_cache_other_refusals_or_subrequests() {
+fn own_bound_statement_does_not_cache_other_refusals_or_subrequests() {
     for error in [
         Error::Timeout("deadline".into()),
         Error::GaveUp {
@@ -697,40 +714,54 @@ fn constructed_marker_does_not_cache_other_refusals_or_subrequests() {
             detail: "subrequest limit".into(),
         },
     ] {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counted = calls.clone();
-        let kernel = Kernel::new(Arc::new(
-            EndpointSpace::new()
-                .bind(
-                    Exact::new("urn:other"),
-                    AsyncFnEndpoint::new("other", move |_| {
-                        let error = error.clone();
-                        Box::pin(async move { Err(error) })
-                    }),
-                )
-                .bind(
-                    Exact::new("urn:bound"),
-                    AsyncFnEndpoint::new("bound", move |inv| {
-                        let counted = counted.clone();
-                        Box::pin(async move {
-                            counted.fetch_add(1, Ordering::SeqCst);
-                            inv.failure_expires_in(Duration::from_secs(60));
-                            let _unused = inv.endpoint_over_budget("endpoint limit");
-                            inv.source(&iri("urn:other")).await
-                        })
-                    }),
-                ),
-        ))
-        .with_clock(Moving::at(START));
-        for _ in 0..2 {
-            assert!(block_on(kernel.issue(source("urn:bound"), &Capability::root())).is_err());
+        // Also return the three unconditional exclusions directly, without
+        // a volatile sub-request that would independently prevent storage.
+        for direct in [false, true] {
+            if direct && matches!(error, Error::OverBudget { .. }) {
+                continue;
+            }
+            let child_error = error.clone();
+            let own_error = error.clone();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counted = calls.clone();
+            let kernel = Kernel::new(Arc::new(
+                EndpointSpace::new()
+                    .bind(
+                        Exact::new("urn:other"),
+                        AsyncFnEndpoint::new("other", move |_| {
+                            let error = child_error.clone();
+                            Box::pin(async move { Err(error) })
+                        }),
+                    )
+                    .bind(
+                        Exact::new("urn:bound"),
+                        AsyncFnEndpoint::new("bound", move |inv| {
+                            let counted = counted.clone();
+                            let own_error = own_error.clone();
+                            Box::pin(async move {
+                                counted.fetch_add(1, Ordering::SeqCst);
+                                inv.failure_expires_in(Duration::from_secs(60));
+                                inv.failure_is_own_bound();
+                                if direct {
+                                    Err(own_error)
+                                } else {
+                                    inv.source(&iri("urn:other")).await
+                                }
+                            })
+                        }),
+                    ),
+            ))
+            .with_clock(Moving::at(START));
+            for _ in 0..2 {
+                assert!(block_on(kernel.issue(source("urn:bound"), &Capability::root())).is_err());
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
 
 #[test]
-fn body_pool_failure_after_constructing_a_marker_is_not_cached() {
+fn body_pool_failure_after_an_own_bound_statement_is_not_cached() {
     use ikigai_core::{Body, IssueContext};
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
@@ -741,7 +772,7 @@ fn body_pool_failure_after_constructing_a_marker_is_not_cached() {
             Box::pin(async move {
                 counted.fetch_add(1, Ordering::SeqCst);
                 inv.failure_expires_in(Duration::from_secs(60));
-                let _unused = inv.endpoint_over_budget("endpoint limit");
+                inv.failure_is_own_bound();
                 let bytes = Body::once(futures::stream::iter([Ok(b"123456".to_vec().into())]))
                     .collect_within(inv.memory_budget().unwrap())
                     .await?;
@@ -783,7 +814,8 @@ fn endpoint_bound_remains_uncacheable_after_a_volatile_read_or_on_a_write() {
                             inv.source(&iri("urn:volatile")).await?;
                         }
                         inv.failure_expires_in(Duration::from_secs(60));
-                        Err(inv.endpoint_over_budget("row limit"))
+                        inv.failure_is_own_bound();
+                        Err(row_limit())
                     })
                 }),
             ),
@@ -799,4 +831,185 @@ fn endpoint_bound_remains_uncacheable_after_a_volatile_read_or_on_a_write() {
         }
     }
     assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+// A caught limit must veto the statement even when the endpoint builds a fresh
+// error. Count calls independently of the text the endpoint chooses to return.
+fn check_bound_reads(
+    space: EndpointSpace,
+    expected_calls: usize,
+    answer: impl for<'a, 'b> Fn(&'a ikigai_core::Invocation<'b>) -> ikigai_core::InvokeFuture<'a>
+        + Send
+        + Sync
+        + 'static,
+) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let kernel = Kernel::new(Arc::new(space.bind(
+        Exact::new("urn:bound"),
+        AsyncFnEndpoint::new("bound", move |inv| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            inv.failure_expires_in(Duration::from_secs(60));
+            inv.failure_is_own_bound();
+            answer(inv)
+        }),
+    )))
+    .with_clock(Moving::at(START))
+    .with_stream_memory(100, 100)
+    .with_max_requests(1)
+    .with_retry_budget(1, 1);
+    for _ in 0..3 {
+        assert!(matches!(
+            block_on(kernel.issue(source("urn:bound"), &Capability::root())),
+            Err(Error::OverBudget { .. })
+        ));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+}
+
+#[test]
+fn caught_subrequest_refusal_even_from_cache_vetoes_own_bound() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let space = EndpointSpace::new().bind(
+        Exact::new("urn:child"),
+        AsyncFnEndpoint::new("child", move |inv| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            inv.failure_is_own_bound();
+            inv.failure_expires_in(Duration::from_secs(30));
+            Box::pin(async { Err(row_limit()) })
+        }),
+    );
+    check_bound_reads(space, 3, |inv| {
+        Box::pin(async move {
+            let caught = inv.source(&iri("urn:child")).await.unwrap_err();
+            assert_eq!(caught.to_string(), row_limit().to_string());
+            drop(caught);
+            Err(row_limit())
+        })
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+// Free the original string before allocating another with the same text.
+// The result must be independent of whether the allocator reuses its address.
+fn rebuild_refusal(caught: Error) -> Error {
+    let Error::OverBudget { ref detail } = caught else {
+        panic!("expected a budget refusal, got {caught:?}")
+    };
+    let text = detail.clone();
+    drop(caught);
+    let rebuilt = Error::OverBudget {
+        detail: text.clone(),
+    };
+    assert_eq!(rebuilt.to_string(), format!("over budget: {text}"));
+    rebuilt
+}
+
+#[test]
+fn dropped_error_and_same_text_cannot_hide_a_pool_refusal() {
+    check_bound_reads(EndpointSpace::new(), 3, |inv| {
+        Box::pin(async move {
+            let caught = inv.memory_budget().unwrap().reserve(101).unwrap_err();
+            inv.failure_is_own_bound();
+            Err(rebuild_refusal(caught))
+        })
+    });
+}
+
+#[test]
+fn derived_pool_refusal_on_another_task_vetoes_own_bound() {
+    check_bound_reads(EndpointSpace::new(), 3, |inv| {
+        Box::pin(async move {
+            let narrow = inv.with_memory_limit(1);
+            let pool = narrow
+                .with_not_after(Time::from_millis(START + 1))
+                .memory_budget()
+                .unwrap()
+                .clone();
+            let caught = std::thread::spawn(move || {
+                let mut held = pool.reserve(1).unwrap();
+                held.try_grow(1).unwrap_err()
+            })
+            .join()
+            .unwrap();
+            assert_eq!(inv.memory_budget().unwrap().remaining(), 100);
+            Err(rebuild_refusal(caught))
+        })
+    });
+}
+
+#[test]
+fn forwarded_request_limit_vetoes_own_bound() {
+    // Forward the run to another kernel. Only its request pool reports back to
+    // this endpoint, so a volatile dependency cannot mask a missing charge record.
+    let forward = Arc::new(Kernel::new(Arc::new(EndpointSpace::new().bind(
+        Exact::new("urn:forward"),
+        AsyncFnEndpoint::new("forward", |inv| {
+            Box::pin(async move { inv.source(&iri("urn:leaf")).await })
+        }),
+    ))));
+    check_bound_reads(EndpointSpace::new(), 3, move |inv| {
+        let forward = forward.clone();
+        Box::pin(async move {
+            let context = inv.with_request_limit(0).issue_context().clone();
+            let refused = forward
+                .issue_with_context(source("urn:forward"), inv.capability, context)
+                .await;
+            Err(rebuild_refusal(refused.unwrap_err()))
+        })
+    });
+}
+
+#[test]
+fn known_length_pool_refusal_vetoes_own_bound() {
+    struct Large;
+    impl ikigai_core::Replay for Large {
+        fn open(&self) -> ikigai_core::ByteStream {
+            panic!("length alone exceeds the pool")
+        }
+        fn len_hint(&self) -> Option<u64> {
+            Some(101)
+        }
+    }
+    check_bound_reads(EndpointSpace::new(), 3, |inv| {
+        Box::pin(async move {
+            assert!(matches!(
+                inv.collect(ikigai_core::Body::replay(Large)).await,
+                Err(Error::OverBudget { .. })
+            ));
+            Err(row_limit())
+        })
+    });
+}
+
+#[test]
+fn derived_deadline_vetoes_own_bound() {
+    check_bound_reads(EndpointSpace::new(), 3, |inv| {
+        Box::pin(async move {
+            let expired = inv.with_not_after(Time::from_millis(START));
+            assert_eq!(expired.not_after(), Some(Time::from_millis(START)));
+            Err(row_limit())
+        })
+    });
+}
+
+#[test]
+fn endpoint_collect_size_limit_is_its_own_bound() {
+    check_bound_reads(EndpointSpace::new(), 1, |_| {
+        Box::pin(async {
+            let body = ikigai_core::Body::Bytes(b"123".to_vec().into());
+            Err(body.collect(2).await.unwrap_err())
+        })
+    });
+}
+
+#[test]
+fn refused_retry_pool_vetoes_own_bound() {
+    check_bound_reads(EndpointSpace::new(), 3, |inv| {
+        Box::pin(async move {
+            assert!(!inv.with_retries(0).retry_budget().unwrap().try_spend());
+            Err(row_limit())
+        })
+    });
 }

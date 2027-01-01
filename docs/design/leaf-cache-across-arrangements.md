@@ -283,7 +283,7 @@ of `Invocation`, the only handle an endpoint gets from the kernel during a run:
 | `operational_now` | not chain context | the kernel's clock, documented not to affect cacheability (a time-bucketed answer states `cacheable_until`) |
 | `transport_arguments` | not chain context | the kernel's registry of door names (ledger #5328), fixed when the kernel is built: one value for every run of that kernel |
 | `stale` | never set on a leaf run | an offer turns the request back into an ordinary one |
-| `depends_on`, `failure_expires_at`, `failure_expires_in`, `endpoint_over_budget`, `nothing_written` | not reads | recorded on the entry; failures and writes are never leaf answers |
+| `depends_on`, `failure_expires_at`, `failure_expires_in`, `failure_is_own_bound`, `nothing_written` | not reads | recorded on the entry; failures and writes are never leaf answers |
 | `trace_span`, `trace_note`, `record_subtree` | not chain context | observability only |
 | `with_bindings`, `confine`, `with_retries`, `with_memory_limit`, `with_request_limit`, `with_not_after` | derive a handle | they matter only through the sub-requests the derived handle issues, which mark |
 | `detached`, `with_issuer`, `with_clock`, `with_operational_clock`, `with_stale` | not on a kernel run | constructors and test seams: an endpoint holds a borrowed invocation and cannot rebuild it |
