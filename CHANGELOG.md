@@ -4,6 +4,9 @@
 
 ### Added
 
+- Shared handler capability vectors computed through the kernel pin the caller view and
+  reference path ACL for the Python and TypeScript faces (ledger #4393).
+
 - `Invocation::failure_is_own_bound` lets an endpoint cache an `OverBudget` refusal
   for its own repeatable count or size limit when it also states a failure expiry
   (ledger #5677). Run limits and elapsed time do not qualify.
