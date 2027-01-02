@@ -202,6 +202,9 @@ fn a_blocked_check_needs_no_date() {
     assert!(report.conforms, "{report:#?}");
 }
 
+const ONE_CLAIM: &str = "a practice statement has exactly one claim";
+const LOG_RETENTION: &str = "urn:iki:practice:host:example:version:2:statement:id:log-retention";
+
 #[test]
 fn a_statement_with_both_retention_claims_is_refused() {
     let data = EXAMPLE.replace(
@@ -209,13 +212,13 @@ fn a_statement_with_both_retention_claims_is_refused() {
         "ik:keptFor \"P30D\"^^xsd:duration ; ik:keptUntil \"a person deletes the item\" ;",
     );
     assert_ne!(data, EXAMPLE);
-    assert!(!report(&data).conforms);
+    refused_with(&data, LOG_RETENTION, ONE_CLAIM);
 }
 
 #[test]
 fn a_statement_needs_exactly_one_claim_even_when_values_match() {
     let no_claim = EXAMPLE.replace("    ik:keptFor \"P30D\"^^xsd:duration ;\n", "");
-    assert!(!report(&no_claim).conforms);
+    refused_with(&no_claim, LOG_RETENTION, ONE_CLAIM);
     let duplicate_value = EXAMPLE.replace(
         "ik:keptFor \"P30D\"^^xsd:duration ;",
         "ik:keptUntil \"same\" ; ik:storeKind \"same\" ;",

@@ -522,6 +522,22 @@
     sh:targetClass ik:PracticeStatement ;
     sh:targetSubjectsOf ik:practiceCheck ;
     sh:targetObjectsOf ik:practiceStatement ;
+    sh:nodeKind sh:IRI ;
+    sh:message "a practice statement is a named IRI (…:version:{n}:statement:id:{id}), never a blank node" ;
+    sh:property <urn:ikigai:shape:practice-statement:check> ,
+                <urn:ikigai:shape:practice-statement:result> ,
+                <urn:ikigai:shape:practice-statement:area> ,
+                <urn:ikigai:shape:practice-statement:subject> ,
+                <urn:ikigai:shape:practice-statement:claim> ,
+                <urn:ikigai:shape:practice-statement:kept-until> .
+
+# Its own shape, so a validator that reports the message below says what is wrong: the one
+# above is about the statement's name.
+<urn:ikigai:shape:practice-statement:one-claim> a sh:NodeShape ;
+    rdfs:comment "One practice makes exactly one claim, even when two claims have the same value." ;
+    sh:targetClass ik:PracticeStatement ;
+    sh:targetSubjectsOf ik:practiceCheck ;
+    sh:targetObjectsOf ik:practiceStatement ;
     sh:xone (
         [ sh:property [ sh:path ik:keptFor ; sh:minCount 1 ] ]
         [ sh:property [ sh:path ik:keptUntil ; sh:minCount 1 ] ]
@@ -531,14 +547,7 @@
         [ sh:property [ sh:path ik:storeKind ; sh:minCount 1 ] ]
         [ sh:property [ sh:path ik:disclosureProcess ; sh:minCount 1 ] ]
     ) ;
-    sh:nodeKind sh:IRI ;
-    sh:message "a practice statement is a named IRI (…:version:{n}:statement:id:{id}), never a blank node" ;
-    sh:property <urn:ikigai:shape:practice-statement:check> ,
-                <urn:ikigai:shape:practice-statement:result> ,
-                <urn:ikigai:shape:practice-statement:area> ,
-                <urn:ikigai:shape:practice-statement:subject> ,
-                <urn:ikigai:shape:practice-statement:claim> ,
-                <urn:ikigai:shape:practice-statement:kept-until> .
+    sh:message "a practice statement has exactly one claim" .
 
 <urn:ikigai:shape:practice-statement:check> a sh:PropertyShape ;
     sh:path ik:practiceCheck ;
