@@ -102,7 +102,7 @@ Result rules, borrowed from ACCESSIBILITY.md:
 |---|---|---|
 | Retention | ikigai-log segments are kept for at most *D*, then deleted. | Scan: list segment files and fail if any is older than *D* plus the sweep interval. Test: with a test clock, write a segment, advance past *D*, run the sweep, assert it is gone. |
 | Retention | Sessions expire after *D* idle and *M* absolute, and are then removed from storage. | Test: create a session, advance a test clock past each bound, assert the door refuses it and the store holds no record. Scan: count stored sessions older than *M*; must be zero. |
-| Retention | Ledger items and comments are kept for *D* (or indefinitely, said as such). | Scan: oldest item's age against *D*; a stated "indefinitely" is checked by stating it, and is reviewed. |
+| Retention | Ledger items and comments are kept for *D* (`ik:keptFor`), or with no time limit until an event such as a person deleting the item (`ik:keptUntil`). | Scan: oldest item's age against *D*; review the stated event and the absence of a time limit against the host's behavior. |
 | Non-collection (observation) | Reads, visits and browsing (Source, Exists and Meta) record nothing per party: no principal, no per-scope capability, no identifier; an anonymous caller is `anon`. Only aggregate counts are kept. | Test: run a Source, an Exists and a Meta under a capability naming a principal, then scan every log segment, trace sink and metrics store for that principal IRI and its scopes; any hit is Fail. Scan, on each release: the log writes no `principal=` and no `cap=urn:cap:principal:` column for an observation. Today's finding above says this is Fail until the log is changed. |
 | Attribution (acts) | Writes, claims, closes, and grant and authority changes (Sink and Delete) name their author, as a commit does; this store keeps *what* about authors, readable by *whom*, for *D*. | Test: a Sink and a Delete under a capability naming a principal are recorded with that author, and an observation in the same run is not. Review: the stated readers and *D* match the store's configuration. |
 | Non-collection | Aggregate counts are not broken down finer than *k* parties. | Test: a count with fewer than *k* contributors is suppressed or merged in every face. |
@@ -218,7 +218,7 @@ added beyond the first draft: `ik:AttributionArea`, for the attribution half of 
 | `ik:practiceSignature` | property | From a version to its signature, `urn:iki:practice:host:{host}:version:{n}:signature`. |
 | `ik:practiceArea` | property | A concept of the scheme `ik:PracticeArea`: `ik:RetentionArea`, `ik:NonCollectionArea` (observation), `ik:AttributionArea` (acts), `ik:KeyArea`, `ik:RevocationArea`, `ik:DisclosureArea`. |
 | `ik:practiceSubject` | property | What the statement is about, as a store kind in words (`xsd:string`). |
-| `ik:keptFor`, `ik:neverRecorded`, `ik:rotatesWithin`, `ik:honoredWithin`, `ik:storeKind`, `ik:disclosureProcess` | properties | The claim. Durations are `xsd:duration`. |
+| `ik:keptFor`, `ik:keptUntil`, `ik:neverRecorded`, `ik:rotatesWithin`, `ik:honoredWithin`, `ik:storeKind`, `ik:disclosureProcess` | properties | The claim. Durations are `xsd:duration`; `ik:keptUntil` is an `xsd:string` naming what ends keeping with no time limit. |
 | `ik:practiceConfigKey` | property | The configuration key the value is read from. |
 | `ik:practiceEffective` | property | The date a version took effect; earlier versions link with `prov:wasRevisionOf`. |
 | `ik:checkMethod` | property | A concept of the scheme `ik:CheckMethod`: `ik:TestMethod`, `ik:ScanMethod`, `ik:ProbeMethod`, `ik:ReviewMethod`. |
@@ -235,6 +235,7 @@ subject.
 
 | Slot | Chosen | Existing term it avoids | Why |
 |---|---|---|---|
+| Retention without a time limit | `ik:keptUntil` | `ik:storeKind` | `ik:storeKind` describes key-store protection, not when retention ends. Organization code search found no existing `keptUntil` or `KeptUntil` name. |
 | What a statement is about | `ik:practiceSubject` | `ik:about` | `ik:about` has `rdfs:domain ik:Explanation`, so every statement would be inferred an `ik:Explanation`, and it ranges over browse resources, not words. |
 | A check's result | `ik:checkResult` | `ik:result` | `ik:result` has `rdfs:domain ik:Process` (a plan's answering step), so every check would be inferred an `ik:Process`. |
 | A review check's method | `ik:ReviewMethod` | `ik:Review` | `ik:Review` is already a class, an archived LLM review pass; using it as a method value would make a published class a method too. The other methods take the same `…Method` form, so none is a bare word. |
@@ -253,7 +254,7 @@ and `ik:failureClass` do. None of the chosen names was declared in `vocabulary.t
 any case.
 
 The shapes in `shapes.ttl` (`urn:ikigai:shape:practice-*`) require every statement to have
-exactly one check with exactly one result, in one area; every Pass or Fail to have a summary and
+exactly one claim and one check with exactly one result, in one area; every Pass or Fail to have a summary and
 a date; and every version, statement and check to be an IRI, never a blank node. Each shape
 also targets the subjects of the property only its class carries, so an untyped blank node is
 refused too.

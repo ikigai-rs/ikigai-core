@@ -522,12 +522,23 @@
     sh:targetClass ik:PracticeStatement ;
     sh:targetSubjectsOf ik:practiceCheck ;
     sh:targetObjectsOf ik:practiceStatement ;
+    sh:xone (
+        [ sh:property [ sh:path ik:keptFor ; sh:minCount 1 ] ]
+        [ sh:property [ sh:path ik:keptUntil ; sh:minCount 1 ] ]
+        [ sh:property [ sh:path ik:neverRecorded ; sh:minCount 1 ] ]
+        [ sh:property [ sh:path ik:rotatesWithin ; sh:minCount 1 ] ]
+        [ sh:property [ sh:path ik:honoredWithin ; sh:minCount 1 ] ]
+        [ sh:property [ sh:path ik:storeKind ; sh:minCount 1 ] ]
+        [ sh:property [ sh:path ik:disclosureProcess ; sh:minCount 1 ] ]
+    ) ;
     sh:nodeKind sh:IRI ;
     sh:message "a practice statement is a named IRI (…:version:{n}:statement:id:{id}), never a blank node" ;
     sh:property <urn:ikigai:shape:practice-statement:check> ,
                 <urn:ikigai:shape:practice-statement:result> ,
                 <urn:ikigai:shape:practice-statement:area> ,
-                <urn:ikigai:shape:practice-statement:subject> .
+                <urn:ikigai:shape:practice-statement:subject> ,
+                <urn:ikigai:shape:practice-statement:claim> ,
+                <urn:ikigai:shape:practice-statement:kept-until> .
 
 <urn:ikigai:shape:practice-statement:check> a sh:PropertyShape ;
     sh:path ik:practiceCheck ;
@@ -554,6 +565,18 @@
     sh:maxCount 1 ;
     sh:datatype xsd:string ;
     sh:message "ik:practiceSubject is at most one string" .
+
+<urn:ikigai:shape:practice-statement:claim> a sh:PropertyShape ;
+    sh:path [ sh:alternativePath ( ik:keptFor ik:keptUntil ik:neverRecorded ik:rotatesWithin ik:honoredWithin ik:storeKind ik:disclosureProcess ) ] ;
+    sh:minCount 1 ;
+    sh:maxCount 1 ;
+    sh:message "a practice statement has exactly one claim" .
+
+<urn:ikigai:shape:practice-statement:kept-until> a sh:PropertyShape ;
+    sh:path ik:keptUntil ;
+    sh:datatype xsd:string ;
+    sh:minLength 1 ;
+    sh:message "ik:keptUntil is a nonempty string" .
 
 <urn:ikigai:shape:practice-check> a sh:NodeShape ;
     rdfs:label "PracticeCheck" ;

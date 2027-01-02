@@ -424,6 +424,7 @@
       "@id": "ik:keptFor",
       "@type": "xsd:duration"
     },
+    "keptUntil": "ik:keptUntil",
     "kernelStarted": {
       "@id": "ik:kernelStarted",
       "@type": "xsd:dateTime"

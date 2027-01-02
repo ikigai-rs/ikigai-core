@@ -35,6 +35,7 @@ fn every_term_the_note_names_is_declared() {
         "practiceArea a rdf:Property",
         "practiceSubject a rdf:Property",
         "keptFor a rdf:Property",
+        "keptUntil a rdf:Property",
         "neverRecorded a rdf:Property",
         "rotatesWithin a rdf:Property",
         "honoredWithin a rdf:Property",
@@ -199,4 +200,36 @@ fn a_blocked_check_needs_no_date() {
         );
     let report = report(&data);
     assert!(report.conforms, "{report:#?}");
+}
+
+#[test]
+fn a_statement_with_both_retention_claims_is_refused() {
+    let data = EXAMPLE.replace(
+        "ik:keptFor \"P30D\"^^xsd:duration ;",
+        "ik:keptFor \"P30D\"^^xsd:duration ; ik:keptUntil \"a person deletes the item\" ;",
+    );
+    assert_ne!(data, EXAMPLE);
+    assert!(!report(&data).conforms);
+}
+
+#[test]
+fn a_statement_needs_exactly_one_claim_even_when_values_match() {
+    let no_claim = EXAMPLE.replace("    ik:keptFor \"P30D\"^^xsd:duration ;\n", "");
+    assert!(!report(&no_claim).conforms);
+    let duplicate_value = EXAMPLE.replace(
+        "ik:keptFor \"P30D\"^^xsd:duration ;",
+        "ik:keptUntil \"same\" ; ik:storeKind \"same\" ;",
+    );
+    assert!(!report(&duplicate_value).conforms);
+}
+
+#[test]
+fn kept_until_requires_a_nonempty_string_in_the_graph() {
+    for value in ["\"\"", "42"] {
+        let data = EXAMPLE.replace(
+            "ik:keptFor \"P30D\"^^xsd:duration",
+            &format!("ik:keptUntil {value}"),
+        );
+        assert!(!report(&data).conforms, "{data}");
+    }
 }
