@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased: needs a patch release (0.5.20)
+## 0.5.20
 
 ### Added
 
