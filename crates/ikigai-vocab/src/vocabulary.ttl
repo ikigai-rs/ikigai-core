@@ -2075,6 +2075,11 @@ ik:keptFor a rdf:Property ;
     rdfs:label "keptFor" ;
     rdfs:comment "The longest a host keeps what a statement is about before deleting it." .
 
+ik:keptUntil a rdf:Property ;
+    rdfs:range xsd:string ;
+    rdfs:label "keptUntil" ;
+    rdfs:comment "What ends keeping when there is no time limit, in words, for example a person deletes the item. A statement with this property says keeping has no time limit." .
+
 ik:neverRecorded a rdf:Property ;
     rdfs:range xsd:boolean ;
     rdfs:label "neverRecorded" ;

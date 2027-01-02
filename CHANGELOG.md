@@ -4,6 +4,12 @@
 
 ### Added
 
+- `ik:keptUntil` and `Claim::KeptUntil` state what ends retention with no time limit
+  (ledger #5742). Adding this variant to the exhaustive public `Claim` enum breaks callers
+  that match every variant without a wildcard; update those matches. Organization code search
+  found exhaustive matches only in this crate's renderer. Consider marking `Claim`
+  `#[non_exhaustive]` in a future breaking release to permit growth; this change does not.
+
 - Shared handler capability vectors computed through the kernel pin the caller view and
   reference path ACL for the Python and TypeScript faces (ledger #4393).
 

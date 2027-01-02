@@ -175,6 +175,8 @@ impl CheckResult {
 pub enum Claim {
     /// `ik:keptFor`: the longest it is kept before it is deleted.
     KeptFor(Duration),
+    /// `ik:keptUntil`: what ends keeping when there is no time limit.
+    KeptUntil(String),
     /// `ik:neverRecorded true`: no record per party, only aggregate counts.
     NeverRecorded,
     /// `ik:rotatesWithin`: the longest a key or certificate is used before it is replaced.
@@ -527,6 +529,12 @@ pub fn validate(set: &PracticeSet) -> Result<(), PracticeError> {
             Claim::KeptFor(d) | Claim::RotatesWithin(d) | Claim::HonoredWithin(d) => {
                 duration("a claim's duration", *d)?
             }
+            Claim::KeptUntil(t) => {
+                text("kept-until text", t).map_err(|_| PracticeError::BadText {
+                    field: "kept-until text of statement",
+                    value: s.id.clone(),
+                })?
+            }
             Claim::NeverRecorded => {}
             Claim::StoreKind(t) => text("store kind", t)?,
             Claim::DisclosureProcess(t) => text("disclosure process", t)?,
@@ -646,6 +654,7 @@ fn nodes(set: &PracticeSet) -> Vec<Node> {
         ];
         props.push(match &s.claim {
             Claim::KeptFor(d) => ("ik:keptFor", Typed(duration_forms(*d).0, "xsd:duration")),
+            Claim::KeptUntil(t) => ("ik:keptUntil", Str(t.clone())),
             Claim::NeverRecorded => ("ik:neverRecorded", Bool(true)),
             Claim::RotatesWithin(d) => (
                 "ik:rotatesWithin",
@@ -803,6 +812,7 @@ pub fn to_text(set: &PracticeSet) -> Result<String, PracticeError> {
     for s in &set.statements {
         let claim = match &s.claim {
             Claim::KeptFor(d) => format!("kept at most {}, then deleted", duration_forms(*d).1),
+            Claim::KeptUntil(t) => format!("kept with no time limit, until {}", sentence_end(t)),
             Claim::NeverRecorded => {
                 "never recorded per party; only aggregate counts are kept".to_string()
             }

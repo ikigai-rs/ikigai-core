@@ -403,3 +403,42 @@ fn render_serves_each_face_and_refuses_others() {
          text/turtle, application/ld+json and text/plain"
     );
 }
+
+#[test]
+fn kept_until_is_rendered_in_all_faces() {
+    let mut set = example();
+    set.statements[0].subject = "ledger items".into();
+    set.statements[0].config_key = None;
+    set.statements[0].claim = Claim::KeptUntil("a person deletes the item".into());
+    let ttl = to_turtle(&set).unwrap();
+    assert!(
+        ttl.contains("ik:keptUntil \"a person deletes the item\""),
+        "{ttl}"
+    );
+    conforms(&ttl);
+    let json = to_json_ld(&set).unwrap();
+    assert!(json.contains("\"keptUntil\""), "{json}");
+    assert_eq!(json_ld_triples(&json), turtle_triples(&ttl));
+    let text = to_text(&set).unwrap();
+    assert!(
+        text.contains(
+            "Retention, ledger items: kept with no time limit, until a person deletes the item."
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn empty_kept_until_names_the_statement_in_every_face() {
+    for bad in ["", "  ", "bad\ntext"] {
+        let mut set = example();
+        set.statements[0].claim = Claim::KeptUntil(bad.into());
+        let err = to_text(&set).unwrap_err();
+        assert!(
+            err.to_string().contains("statement \"log-retention\""),
+            "{err}"
+        );
+        assert_eq!(to_turtle(&set).unwrap_err(), err);
+        assert_eq!(to_json_ld(&set).unwrap_err(), err);
+    }
+}
