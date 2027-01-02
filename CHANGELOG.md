@@ -140,6 +140,18 @@
 
 ### Changed
 
+- **A store into a full cache no longer looks at every entry under `Lru` or `Fifo`** (ledger
+  #60). The cache keeps those policies' entries in eviction order and finds a victim in
+  `O(log n)` amortized time instead of building the full `EntryFacts` list. With the cache
+  full, one store under `Lru` took 14 µs at 1,024 entries, 53 µs at 4,096 and 964 µs at 65,536;
+  it now takes 0.35 µs, 0.36 µs and 0.71 µs (`cargo run -p ikigai-core --release --example
+  full_cache_store`). A hit does no new work: the order is repaired only when something is
+  dropped. The same entries are dropped in the same order as before, and a tie is still
+  decided by the policy. Each record costs 64 bytes, with up to about two records per entry
+  before the index is rebuilt. New: `CachePolicy::eviction_order`, with a default of `None`,
+  and `EvictionOrder`. A custom policy is still given the full list unless it opts in.
+  `CostAware`, `DecayingCostAware`, `ScanResistant` and `Partitioned` are unchanged.
+
 - **A door whose description could not be obtained is no longer floored, described or
   rendered from a stand-in** (ledger #5554, step 5 of `docs/design/describe-outcomes.md`).
   The capability floor now reads `Endpoint::describe_outcome`. It never remembers an

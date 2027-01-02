@@ -173,7 +173,8 @@ pub use body::{Body, ByteStream, Replay};
 pub use bytes::Bytes;
 pub use cache::{
     CacheBound, CacheCounts, CacheEntry, CacheKey, CachePolicy, CacheRow, CostAware, CutSnapshot,
-    DecayingCostAware, EntryFacts, EntryState, Fifo, Lru, Partitioned, ReprCache, ScanResistant,
+    DecayingCostAware, EntryFacts, EntryState, EvictionOrder, Fifo, Lru, Partitioned, ReprCache,
+    ScanResistant,
 };
 pub use cache_config::{CacheConfig, CacheConfigError, PartitionConfig, CACHE_POLICIES};
 pub use capability::{

@@ -60,7 +60,8 @@
 //!   in between may have been forgotten, and the store is declined rather than
 //!   guessed at.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -898,6 +899,82 @@ pub trait CachePolicy: Send + Sync {
     fn describe(&self) -> String {
         "custom".to_string()
     }
+
+    /// Whether this policy's victim is always the resident entry with the smallest
+    /// tick of one kind (ledger #60), so the cache may keep the entries in that order
+    /// and find a victim without building the list [`victim`](Self::victim) reads.
+    ///
+    /// The default, `None`, keeps the full list: [`victim`](Self::victim),
+    /// [`contest`](Self::contest) and the rest are asked exactly as they always were.
+    /// [`Lru`] answers [`EvictionOrder::LeastRecentlyUsed`] and [`Fifo`]
+    /// [`EvictionOrder::FirstStored`].
+    ///
+    /// Answering `Some` is a promise the cache acts on without checking: `victim` picks
+    /// the entry with the smallest tick of that kind, [`contest`](Self::contest) is
+    /// always `true`, and the policy is not [`partitioned`](Self::partitioned). The
+    /// cache reads this once, when it is built. Ticks are unique while the cache runs;
+    /// if two entries ever share the smallest one, the cache asks `victim` over the full
+    /// list, so a tie is decided as `victim` decides it.
+    fn eviction_order(&self) -> Option<EvictionOrder> {
+        None
+    }
+}
+
+/// The order a policy evicts in, when it is one the cache can keep an index of
+/// ([`CachePolicy::eviction_order`], ledger #60).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EvictionOrder {
+    /// The smallest [`EntryFacts::last_used_tick`] goes first: [`Lru`].
+    LeastRecentlyUsed,
+    /// The smallest [`EntryFacts::stored_tick`] goes first: [`Fifo`].
+    FirstStored,
+}
+
+impl EvictionOrder {
+    /// The tick of `slot` this order ranks by.
+    fn tick(self, slot: &Slot) -> u64 {
+        match self {
+            EvictionOrder::LeastRecentlyUsed => slot.last_used_tick,
+            EvictionOrder::FirstStored => slot.stored_tick,
+        }
+    }
+}
+
+/// One entry's place in the eviction order (ledger #60): the tick it was ranked by when
+/// the record was made, and which stored entry under `key` it belongs to. A hit moves an
+/// entry's tick without touching its record; the record is brought up to date only when
+/// it reaches the front of the order, which is when something is being dropped.
+#[derive(Clone, Copy, Debug)]
+struct Ranked {
+    tick: u64,
+    stored: u64,
+    key: CacheKey,
+}
+
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        (self.tick, self.stored) == (other.tick, other.stored)
+    }
+}
+impl Eq for Ranked {}
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.tick, self.stored).cmp(&(other.tick, other.stored))
+    }
+}
+
+/// What the ordered index found at its front.
+enum Front {
+    /// The entry the policy would pick.
+    Victim(CacheKey),
+    /// Two entries share the smallest tick, or the index has nothing: ask the policy.
+    Ask,
 }
 
 /// Evict the least recently served entry. **The default policy.**
@@ -927,6 +1004,10 @@ impl CachePolicy for Lru {
     fn victim(&self, resident: &[EntryFacts<'_>]) -> Option<usize> {
         argmin(resident, |facts| facts.last_used_tick)
     }
+
+    fn eviction_order(&self) -> Option<EvictionOrder> {
+        Some(EvictionOrder::LeastRecentlyUsed)
+    }
 }
 
 /// Evict the oldest entry, however recently it was served.
@@ -951,6 +1032,10 @@ impl CachePolicy for Fifo {
 
     fn victim(&self, resident: &[EntryFacts<'_>]) -> Option<usize> {
         argmin(resident, |facts| facts.stored_tick)
+    }
+
+    fn eviction_order(&self) -> Option<EvictionOrder> {
+        Some(EvictionOrder::FirstStored)
     }
 }
 
@@ -1544,6 +1629,9 @@ pub struct ReprCache {
     #[cfg(test)]
     legacy_enforcement: AtomicBool,
     policy: Arc<dyn CachePolicy>,
+    /// The policy's [`eviction_order`](CachePolicy::eviction_order), read once: when it is
+    /// `Some`, `CacheState::ranked` keeps the entries in that order (ledger #60).
+    order: Option<EvictionOrder>,
     /// The cut counter, mirrored out of the lock so [`snapshot`](Self::snapshot) —
     /// taken on every request — costs one atomic load.
     ///
@@ -1590,6 +1678,11 @@ struct CacheState {
     request_tick: u64,
     /// Running total of `entries`' payload bytes.
     bytes: usize,
+    /// The eviction order, smallest first, when the policy has one the cache can index
+    /// (ledger #60); empty otherwise. Every resident entry has a record whose tick is at
+    /// most its current one; a record for an entry since removed or replaced, or whose
+    /// tick a hit has moved, is set right when it reaches the front.
+    ranked: BinaryHeap<Reverse<Ranked>>,
     /// Lifetime representation removals, excluding replacements and failures.
     evictions: u64,
     /// Lifetime lookup outcomes (ledger #4740): plain counters, bumped under the lock the
@@ -1699,6 +1792,7 @@ impl ReprCache {
                 tick: 0,
                 request_tick: 0,
                 bytes: 0,
+                ranked: BinaryHeap::new(),
                 evictions: 0,
                 counts: CacheCounts::default(),
                 in_flight: None,
@@ -1711,6 +1805,7 @@ impl ReprCache {
                 #[cfg(test)]
                 sweeps: 0,
             }),
+            order: policy.eviction_order().filter(|_| !policy.partitioned()),
             policy,
             cut_seq: AtomicU64::new(0),
             failed_once: AtomicBool::new(false),
@@ -2491,7 +2586,7 @@ impl ReprCache {
             let bound = self.policy.capacity();
             let over = state.entries.len() >= bound.max_entries
                 || state.bytes.saturating_add(candidate.bytes) > bound.max_bytes;
-            if over || self.policy.partitioned() {
+            if self.order.is_none() && (over || self.policy.partitioned()) {
                 let resident: Vec<EntryFacts<'_>> = state
                     .entries
                     .iter()
@@ -2526,10 +2621,14 @@ impl ReprCache {
         // An answer supersedes a failure cached under the same key (ledger #2657).
         state.failures.remove(&key);
         state.evicted_keys.remove(&key);
+        let stored = entry.stored_tick;
         if let Some(replaced) = state.entries.insert(key, entry) {
             state.bytes = state.bytes.saturating_sub(replaced.bytes());
         }
         state.bytes = state.bytes.saturating_add(bytes);
+        if let Some(order) = self.order {
+            state.rank(order, key, stored);
+        }
         if counted_leaf {
             state.counts.leaf_stores += 1;
         }
@@ -2941,6 +3040,29 @@ impl ReprCache {
         if !over && !partitioned {
             return;
         }
+        if let Some(order) = self.order {
+            // The indexed order (ledger #60): the victim is the front of `ranked`, the
+            // same entry the policy would pick from the full list.
+            loop {
+                let over = state.entries.len() > bound.max_entries || state.bytes > bound.max_bytes;
+                if !over {
+                    return;
+                }
+                let Front::Victim(key) = state.front(order) else {
+                    break;
+                };
+                let evicted = state
+                    .entries
+                    .remove(&key)
+                    .expect("a ranked victim is resident");
+                state.bytes = state.bytes.saturating_sub(evicted.bytes());
+                state.evictions = state.evictions.saturating_add(1);
+                if state.evicted_keys.len() >= EVICTED_KEYS {
+                    state.evicted_keys.clear();
+                }
+                state.evicted_keys.insert(key);
+            }
+        }
 
         // Keep the map intact while the policy reads borrowed facts. The slices start
         // in map iteration order and shrink in lockstep, preserving the first-in-slice
@@ -3142,6 +3264,70 @@ pub(crate) struct Dependent<'a> {
 }
 
 impl CacheState {
+    /// Record a newly stored entry's place in the eviction order (ledger #60), and
+    /// rebuild the order from the entries once stale records outnumber live ones.
+    fn rank(&mut self, order: EvictionOrder, key: CacheKey, stored: u64) {
+        let tick = self
+            .entries
+            .get(&key)
+            .map_or(stored, |slot| order.tick(slot));
+        self.ranked.push(Reverse(Ranked { tick, stored, key }));
+        if self.ranked.len() > 2 * self.entries.len() + 64 {
+            self.rerank(order);
+        }
+    }
+
+    /// Rebuild the eviction order from the resident entries: one record each, at its
+    /// current tick. Linear, and run only after as many stale records have piled up.
+    fn rerank(&mut self, order: EvictionOrder) {
+        let records: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(key, slot)| {
+                Reverse(Ranked {
+                    tick: order.tick(slot),
+                    stored: slot.stored_tick,
+                    key: *key,
+                })
+            })
+            .collect();
+        self.ranked = BinaryHeap::from(records);
+    }
+
+    /// The entry with the smallest tick, setting right the stale records in front of it:
+    /// a record for an entry since removed or replaced is dropped, and one whose tick a
+    /// hit moved is put back at the tick it has now. Each hit causes at most one such
+    /// move, so a store pays `O(log n)` amortized.
+    fn front(&mut self, order: EvictionOrder) -> Front {
+        while let Some(Reverse(record)) = self.ranked.pop() {
+            let Some(slot) = self
+                .entries
+                .get(&record.key)
+                .filter(|slot| slot.stored_tick == record.stored)
+            else {
+                continue;
+            };
+            let tick = order.tick(slot);
+            if tick != record.tick {
+                self.ranked.push(Reverse(Ranked { tick, ..record }));
+                continue;
+            }
+            // Ticks are unique while the cache runs, so this never holds outside a test
+            // that sets them; when it does, the policy breaks the tie as it always has.
+            let tied = self
+                .ranked
+                .peek()
+                .is_some_and(|Reverse(next)| next.tick == tick);
+            self.ranked.push(Reverse(record));
+            if tied {
+                return Front::Ask;
+            }
+            self.ranked.pop();
+            return Front::Victim(record.key);
+        }
+        Front::Ask
+    }
+
     /// Record a cut of `thread` as the next sequence and log it; returns the sequence,
     /// the thread's handle, and the sequence of its previous cut (`0` if none is tracked).
     /// The sequence an entry stored or re-checked now is valid at: the cut counter, or with
@@ -4326,6 +4512,136 @@ mod tests {
         );
     }
 
+    /// Ledger #60: the ordered index drops the same entries, in the same order, as the
+    /// full-list enforcement it replaced, under long random runs of stores (of every
+    /// size, including too large), hits, cuts, expiries and replacements, for every
+    /// built-in policy, indexed or not.
+    #[test]
+    fn indexed_eviction_matches_legacy_for_random_sequences() {
+        fn policy(kind: usize) -> Arc<dyn CachePolicy> {
+            let bound = CacheBound::new(8, 96);
+            match kind {
+                0 => Arc::new(Lru::with_bound(bound)),
+                1 => Arc::new(Fifo::with_bound(bound)),
+                2 => Arc::new(CostAware::with_bound(bound)),
+                3 => Arc::new(ScanResistant::with_bound(bound)),
+                4 => Arc::new(DecayingCostAware::new(bound, 16)),
+                5 => Arc::new(
+                    Partitioned::new(Arc::new(Lru::with_bound(bound)))
+                        .partition("urn:test:a", Arc::new(Fifo::with_bound(bound))),
+                ),
+                _ => Arc::new(Lru::with_bound(CacheBound::new(1, 96))),
+            }
+        }
+        fn next(seed: &mut u64) -> u64 {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        }
+        let threads = ["urn:t:0", "urn:t:1", "urn:t:2", "urn:t:3"];
+        let mut indexed_evictions = 0;
+        for kind in 0..7 {
+            for run in 0..4u64 {
+                let old = ReprCache::new(policy(kind));
+                let new = ReprCache::new(policy(kind));
+                old.legacy_enforcement.store(true, Ordering::Relaxed);
+                let hasher = old.state.lock().unwrap().entries.hasher().clone();
+                new.state.lock().unwrap().entries = HashMap::with_hasher(hasher);
+                let mut seed = 0x9e37_79b9_7f4a_7c15 ^ (run * 7919 + kind as u64 + 1);
+                let mut now = 0u64;
+                for step in 0..5_000 {
+                    let roll = next(&mut seed) % 100;
+                    let id = (next(&mut seed) % 24) as u8;
+                    let at = Some(Time::from_millis(now));
+                    if roll < 45 {
+                        // A hit (or a miss that drops a cut or expired entry).
+                        let a = old.get(&key(id), at).map(|r| r.bytes);
+                        let b = new.get(&key(id), at).map(|r| r.bytes);
+                        assert_eq!(a, b, "kind {kind} run {run} step {step}: lookup");
+                    } else if roll < 90 {
+                        let bytes = [4, 8, 8, 16, 40, 97][(next(&mut seed) % 6) as usize];
+                        let mut r = repr(bytes);
+                        if next(&mut seed).is_multiple_of(2) {
+                            r = r.depends_on(threads[(next(&mut seed) % 4) as usize]);
+                        }
+                        if next(&mut seed).is_multiple_of(3) {
+                            r = r.cacheable_until(Time::from_millis(now + next(&mut seed) % 40));
+                        }
+                        let side = if id.is_multiple_of(2) { "a" } else { "b" };
+                        let target = format!("urn:test:{side}:{id}");
+                        let cost = Some(next(&mut seed) % 5);
+                        let a = old.store(key(id), target.clone(), r.clone(), old.snapshot(), cost);
+                        let b = new.store(key(id), target, r, new.snapshot(), cost);
+                        assert_eq!(a, b, "kind {kind} run {run} step {step}: admission");
+                    } else if roll < 95 {
+                        let thread = threads[(next(&mut seed) % 4) as usize];
+                        old.cut(Thread::new(thread));
+                        new.cut(Thread::new(thread));
+                    } else {
+                        now += next(&mut seed) % 20;
+                    }
+                    let a = old.state.lock().unwrap();
+                    let b = new.state.lock().unwrap();
+                    let residents =
+                        |s: &CacheState| s.entries.keys().copied().collect::<HashSet<_>>();
+                    assert_eq!(
+                        residents(&a),
+                        residents(&b),
+                        "kind {kind} run {run} step {step}"
+                    );
+                    assert_eq!((a.bytes, a.evictions), (b.bytes, b.evictions));
+                    assert_eq!(a.evicted_keys, b.evicted_keys);
+                    let bound = new.policy.capacity();
+                    assert!(b.entries.len() <= bound.max_entries && b.bytes <= bound.max_bytes);
+                    if new.order.is_some() {
+                        // Stale records never pile up past the rebuild threshold.
+                        assert!(b.ranked.len() <= 2 * b.entries.len() + 65);
+                        indexed_evictions += b.evictions;
+                    }
+                }
+            }
+        }
+        assert!(indexed_evictions > 0, "the index never evicted");
+        assert_eq!(
+            policy(0).eviction_order(),
+            Some(EvictionOrder::LeastRecentlyUsed)
+        );
+        assert_eq!(policy(1).eviction_order(), Some(EvictionOrder::FirstStored));
+        for kind in 2..6 {
+            assert_eq!(ReprCache::new(policy(kind)).order, None, "kind {kind}");
+        }
+    }
+
+    /// Ledger #60: what the ordered index costs per entry, as the hand-back states it.
+    #[test]
+    fn a_ranked_record_costs_sixty_four_bytes() {
+        assert_eq!(std::mem::size_of::<Reverse<Ranked>>(), 64);
+    }
+
+    /// Ledger #60: a custom policy that does not say otherwise is still handed the full list.
+    #[test]
+    fn a_custom_policy_is_still_given_every_resident() {
+        use std::sync::Mutex;
+        struct Oldest(Mutex<Vec<usize>>);
+        impl CachePolicy for Oldest {
+            fn capacity(&self) -> CacheBound {
+                CacheBound::new(4, usize::MAX)
+            }
+            fn victim(&self, resident: &[EntryFacts<'_>]) -> Option<usize> {
+                self.0.lock().unwrap().push(resident.len());
+                argmin(resident, |facts| facts.last_used_tick)
+            }
+        }
+        let policy = Arc::new(Oldest(Mutex::new(Vec::new())));
+        let cache = ReprCache::new(policy.clone());
+        assert_eq!(cache.order, None);
+        for n in 0..6u8 {
+            assert!(cache.store(key(n), n.to_string(), repr(8), cache.snapshot(), None));
+        }
+        assert_eq!(*policy.0.lock().unwrap(), vec![5, 5]);
+    }
+
     #[test]
     fn snapshot_enforcement_matches_legacy_for_operation_sequences() {
         struct Trace {
@@ -4413,9 +4729,14 @@ mod tests {
                 if n == 50 {
                     // Equal scores force the policy's first-in-slice tie rule.
                     for cache in [&old, &new] {
-                        for slot in cache.state.lock().unwrap().entries.values_mut() {
+                        let mut state = cache.state.lock().unwrap();
+                        for slot in state.entries.values_mut() {
                             slot.stored_tick = 0;
                             slot.last_used_tick = 0;
+                        }
+                        // The ordered index is derived from the ticks just set by hand.
+                        if let Some(order) = cache.order {
+                            state.rerank(order);
                         }
                     }
                 }
